@@ -335,7 +335,11 @@ message(STATUS "===========================================")
 # SDK install/export rules (skipped when consumed as a subdirectory)
 if(PROJECT_IS_TOP_LEVEL)
     include(cmake/rexglue_devenv.cmake)
-    include(cmake/rexglue_install.cmake)
+    # FH1-nx: a standalone Switch build of the SDK (a build check) installs nothing: there is no codegen tool to
+    # install, and titles consume the Switch SDK with add_subdirectory().
+    if(NOT REXGLUE_PLATFORM_SWITCH)
+        include(cmake/rexglue_install.cmake)
+    endif()
 else()
     # When consumed via add_subdirectory(), provide the same interface as find_package().
     # This sets REXGLUE_SHARE_DIR and makes rexglue_configure_target() available.

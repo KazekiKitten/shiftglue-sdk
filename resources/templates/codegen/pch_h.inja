@@ -82,6 +82,16 @@ extern const PPCFuncMapping PPCFuncMappings[];
     [[clang::musttail]] return __imp__##name(ctx, base);                            \
   }                                                                                 \
   extern "C" void __imp__##name([[maybe_unused]] PPCContext& __restrict ctx, uint8_t* base)
+#elif defined(__GNUC__) && !defined(__clang__)
+// sa2-nx (the Switch, devkitA64's GCC): GCC rejects attributes ahead of extern "C"
+// ("attributes are not permitted in this position") and drops them silently: the
+// weak alias is never emitted and the link fails much later with thousands of
+// undefined sub_ symbols. After the declarator it emits both, __imp__ as the
+// entry and the bare name as its weak alias.
+#define DEFINE_REX_FUNC(name)                                       \
+  extern "C" REX_FUNC(name)                                         \
+      __attribute__((alias("__imp__" #name), weak, noinline));      \
+  REX_EXTERN(__imp__##name)
 #else
 #define DEFINE_REX_FUNC(name)                                       \
   __attribute__((alias("__imp__" #name)))                           \
@@ -95,6 +105,9 @@ extern const PPCFuncMapping PPCFuncMappings[];
 // boundaries cannot retain one host stack frame per guest iteration.
 #if defined(__clang__) && !defined(REXGLUE_PROFILE_GUEST_FUNCTIONS)
 #define REX_TAIL_CALL(name) [[clang::musttail]] return name(ctx, base)
+#elif defined(__GNUC__) && __GNUC__ >= 15 && !defined(REXGLUE_PROFILE_GUEST_FUNCTIONS)
+// FH1-nx (the Switch, devkitA64's GCC 16): GCC 15 and later guarantee the tail call too.
+#define REX_TAIL_CALL(name) [[gnu::musttail]] return name(ctx, base)
 #else
 #define REX_TAIL_CALL(name) \
   do {                      \

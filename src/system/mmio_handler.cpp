@@ -19,7 +19,7 @@
 #include <rex/logging.h>
 #include <rex/memory.h>
 #include <rex/platform.h>
-#if REX_PLATFORM_LINUX
+#if REX_PLATFORM_LINUX && !REX_PLATFORM_SWITCH
 #include <dlfcn.h>
 #endif
 #include <rex/system/mmio_handler.h>
@@ -460,8 +460,12 @@ bool MMIOHandler::ExceptionCallback(arch::Exception* ex) {
         // Where the faulting access was, as a library and offset to
         // symbolize: the guest link register only names the last guest
         // call, and host code reading guest memory reports the same way.
-        Dl_info info = {};
         const auto pc = reinterpret_cast<uintptr_t>(ex->pc());
+#if REX_PLATFORM_SWITCH
+        // Horizon has no dladdr: the address alone (symbolize it with the NRO's ELF).
+        REXSYS_ERROR("Unhandled fault at host 0x{:X}", pc);
+#else
+        Dl_info info = {};
         if (dladdr(reinterpret_cast<const void*>(pc), &info) && info.dli_fname) {
           REXSYS_ERROR("Unhandled fault at host {} +0x{:X} ({} +0x{:X})", info.dli_fname,
                        pc - reinterpret_cast<uintptr_t>(info.dli_fbase),
@@ -470,6 +474,7 @@ bool MMIOHandler::ExceptionCallback(arch::Exception* ex) {
         } else {
           REXSYS_ERROR("Unhandled fault at host 0x{:X}", pc);
         }
+#endif
       }
       return handled;
     }

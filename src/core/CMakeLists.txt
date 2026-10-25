@@ -64,7 +64,6 @@ elseif(REXGLUE_PLATFORM_SWITCH)
         clock_posix.cpp
         dbg_posix.cpp
         filesystem_posix.cpp          # patched: 64-bit off_t without *64 variants
-        math_gcc.cpp
         platform/console_posix.cpp
         platform/env_posix.cpp
         socket_posix.cpp

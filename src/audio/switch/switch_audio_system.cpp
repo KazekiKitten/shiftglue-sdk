@@ -86,9 +86,15 @@ SwitchAudioDriver::~SwitchAudioDriver() {
 }
 
 void SwitchAudioDriver::SubmitFrame(uint32_t frame_ptr) {
+  SubmitHostFrame(memory_->TranslateVirtual<const uint32_t*>(frame_ptr));
+}
+
+// ShiftGlue's AudioDriver API: a frame already in host memory (the host music player's, or a guest frame translated
+// above), in the guest frame layout.
+void SwitchAudioDriver::SubmitHostFrame(const uint32_t* frame) {
   // Runs inside the guest callback while it holds the global critical region:
   // copy and return, never block on the device.
-  const auto input_frame = memory_->TranslateVirtual<float*>(frame_ptr);
+  const auto* input_frame = frame;
   float* output_frame;
   {
     std::lock_guard<std::mutex> guard(frames_mutex_);

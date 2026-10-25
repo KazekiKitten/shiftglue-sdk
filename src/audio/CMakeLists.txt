@@ -6,7 +6,6 @@ add_library(rexaudio OBJECT
     audio_driver.cpp
     audio_system.cpp
     downmix.cpp
-    host_music.cpp
     xma_context.cpp
     xma_decoder.cpp
     xma_register_file.cpp
@@ -15,11 +14,11 @@ add_library(rexaudio OBJECT
 )
 add_library(rex::audio ALIAS rexaudio)
 if(REXGLUE_PLATFORM_SWITCH)
-    # libnx audout backend
-    target_sources(rexaudio PRIVATE switch/switch_audio_system.cpp)
+    # libnx audout backend; the host music player has no SDL stream there (FH1-nx: a stub).
+    target_sources(rexaudio PRIVATE switch/switch_audio_system.cpp host_music_switch.cpp)
 else()
     # SDL backend
-    target_sources(rexaudio PRIVATE sdl/sdl_audio_system.cpp sdl/sdl_audio_driver.cpp)
+    target_sources(rexaudio PRIVATE host_music.cpp sdl/sdl_audio_system.cpp sdl/sdl_audio_driver.cpp)
 endif()
 
 rex_target_pch(rexaudio

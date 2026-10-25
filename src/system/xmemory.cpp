@@ -14,7 +14,7 @@
 #include <cstring>
 #include <utility>
 
-#if REX_PLATFORM_MAC || REX_PLATFORM_LINUX
+#if (REX_PLATFORM_MAC || REX_PLATFORM_LINUX) && !REX_PLATFORM_SWITCH
 #include <fcntl.h>
 #include <sys/mman.h>
 #include <cerrno>
@@ -205,7 +205,7 @@ bool Memory::Initialize() {
   }
 #endif
 
-#if REX_PLATFORM_MAC || REX_PLATFORM_LINUX
+#if (REX_PLATFORM_MAC || REX_PLATFORM_LINUX) && !REX_PLATFORM_SWITCH
   // Reserve a contiguous host range first, then carve guest views into it with
   // MAP_SHARED|MAP_FIXED so all views share the same backing fd. MAP_FIXED at a
   // guessed address would silently replace whatever is mapped there (on
@@ -399,7 +399,7 @@ static const struct {
         0x0000000100000000ull,
     },
 };
-#if REX_PLATFORM_MAC || REX_PLATFORM_LINUX
+#if (REX_PLATFORM_MAC || REX_PLATFORM_LINUX) && !REX_PLATFORM_SWITCH
 int Memory::MapViewsReserved() {
   assert_true(rex::countof(map_info) == rex::countof(views_.all_views));
 
@@ -556,7 +556,7 @@ uint32_t Memory::GetPhysicalAddress(uint32_t address) const {
 }
 
 bool Memory::RetireImageRange(uint32_t address, uint32_t size, bool release) {
-#if REX_PLATFORM_LINUX || REX_PLATFORM_MAC
+#if (REX_PLATFORM_LINUX || REX_PLATFORM_MAC) && !REX_PLATFORM_SWITCH
   const uint32_t page = system_page_size_ ? system_page_size_ : 4096;
   const uint32_t begin = (address + page - 1) & ~(page - 1);
   const uint32_t end = (address + size) & ~(page - 1);

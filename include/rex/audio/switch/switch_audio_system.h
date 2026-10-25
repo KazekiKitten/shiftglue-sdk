@@ -33,6 +33,7 @@ class SwitchAudioDriver final : public AudioDriver {
   ~SwitchAudioDriver() override;
 
   void SubmitFrame(uint32_t frame_ptr) override;
+  void SubmitHostFrame(const uint32_t* frame) override;
 
   // Output thread only. Folds the oldest queued frame to stereo and adds it to
   // stereo_out (kChannelSamples interleaved pairs), then releases the guest
