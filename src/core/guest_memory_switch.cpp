@@ -15,6 +15,8 @@
 #include <mutex>
 #include <vector>
 
+#include <rex/logging.h>
+
 namespace {
 
 constexpr size_t kPageSize  = 0x1000;
@@ -618,9 +620,27 @@ bool RexGmFaultIn(uint64_t window_address) {
                        static_cast<size_t>(window_address -
                                            reinterpret_cast<uint64_t>(s.views[vi].base));
     Chunk* c = ChunkAt(s, off);
-    if (!c) return false;                                       /* not committed */
+    /*
+     * FH1-nx: the first failures are logged (they were silent). A fault this cannot resolve is retried without end
+     * by the access that made it, which then hangs (2026-10-25: NtReadFile filling a 1.1 MB FMOD bank stopped at a
+     * page of the 0x40000000 heap, on a black screen).
+     */
+    static std::atomic<uint32_t> fallos{0};
+    if (!c) {
+        if (fallos.fetch_add(1, std::memory_order_relaxed) < 8)
+            REXLOG_ERROR("[guest memory] fault at window +0x{:X} (view {}, offset 0x{:X}): not committed",
+                         win_off, vi, off);
+        return false;
+    }
     if (s.view_mapped.count({vi, c->offset}) != 0) return false; /* already there */
-    return MapChunkIntoView(s, vi, *c);
+    if (!MapChunkIntoView(s, vi, *c)) {
+        if (fallos.fetch_add(1, std::memory_order_relaxed) < 8)
+            REXLOG_ERROR("[guest memory] fault at window +0x{:X} (view {}, offset 0x{:X}): mapping its chunk "
+                         "(0x{:X} bytes) failed with 0x{:X}; {} MB committed, {} MB mapped in views",
+                         win_off, vi, off, c->length, uint32_t(s.last_result), s.committed >> 20, s.mapped >> 20);
+        return false;
+    }
+    return true;
 }
 
 bool RexGmDecommit(size_t offset, size_t length) {

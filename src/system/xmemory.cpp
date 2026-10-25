@@ -10,6 +10,7 @@
  */
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cstring>
 #include <utility>
@@ -762,6 +763,19 @@ bool Memory::AccessViolationCallback(std::unique_lock<std::recursive_mutex> glob
     // link register: it names the function the faulting code was called from.
     const auto* thread_state = runtime::ThreadState::Get();
     const PPCContext* context = thread_state ? thread_state->context() : nullptr;
+    // FH1-nx: a fault the handler cannot resolve may be retried without end (5034 identical ~80-line reports
+    // rotated a whole run's log away, its start included, 2026-10-25). The full report the first 3 times, then
+    // one line every 1000.
+    static std::atomic<uint64_t> reports{0};
+    const uint64_t report = reports.fetch_add(1, std::memory_order_relaxed);
+    if (report >= 3) {
+      if (report % 1000 == 0) {
+        REXSYS_ERROR("Unhandled guest access violation repeated ({} so far): {} of guest 0x{:08X}, guest lr 0x{:08X}",
+                     report + 1, is_write ? "write" : "read", virtual_address,
+                     context ? uint32_t(context->lr) : 0u);
+      }
+      return false;
+    }
     REXSYS_ERROR(
         "Unhandled guest access violation: {} of guest 0x{:08X} (host 0x{:016X}) on thread "
         "0x{:X}, guest lr 0x{:08X}",
