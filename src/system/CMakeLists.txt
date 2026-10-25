@@ -91,6 +91,11 @@ target_include_directories(rexruntime PRIVATE
     ${REXGLUE_ROOT}/thirdparty
 )
 
+# FH1-nx: presenter.h's class layout depends on REX_HAS_FIDELITYFX_SDK (src/ui/CMakeLists.txt sets it PUBLIC on
+# rexui), and rexui reaches a title only through rexruntime, privately. A title that included presenter.h without it
+# reserved a smaller GuestOutputPaintFlow than GetGuestOutputPaintFlow writes: the deko3d presenter's stack was
+# overwritten and the first paint jumped to 0 (2026-10-25). Every consumer of the runtime now sees it.
+target_compile_definitions(rexruntime PUBLIC REX_HAS_FIDELITYFX_SDK=1)
 target_link_libraries(rexruntime
     PUBLIC
         simde
