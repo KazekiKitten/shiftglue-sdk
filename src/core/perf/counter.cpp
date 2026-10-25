@@ -501,7 +501,12 @@ struct InjectWorker {
   std::condition_variable wake;
   int64_t pending_ns = 0;
   InjectWorker() {
+    // FH1-nx: libnx has no thread detach (std::thread::detach throws ENOSYS); on the Switch the object is kept.
+#if REX_PLATFORM_SWITCH
+    new std::thread([this]() {
+#else
     std::thread([this]() {
+#endif
       for (;;) {
         int64_t target_ns;
         {
@@ -512,7 +517,11 @@ struct InjectWorker {
         }
         SpinCpu(target_ns);
       }
+#if REX_PLATFORM_SWITCH
+    });
+#else
     }).detach();
+#endif
   }
 };
 }  // namespace
