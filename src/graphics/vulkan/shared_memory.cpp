@@ -27,6 +27,13 @@ REXCVAR_DEFINE_BOOL(vulkan_sparse_shared_memory, true, "GPU/Vulkan",
                     "Use sparse shared memory on Vulkan")
     .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
 
+#include <rex/platform.h>
+#if REX_PLATFORM_SWITCH
+// Counters for the Switch profiler (switch_perf.cpp).
+extern "C" void RexSwitchPerfCount(unsigned id);
+extern "C" void RexSwitchPerfAdd(unsigned id, uint64_t value);
+#endif
+
 namespace rex::graphics::vulkan {
 
 VulkanSharedMemory::VulkanSharedMemory(VulkanCommandProcessor& command_processor,
@@ -273,6 +280,15 @@ bool VulkanSharedMemory::UploadRanges(
   if (upload_page_ranges.empty()) {
     return true;
   }
+#if REX_PLATFORM_SWITCH
+  {
+    uint64_t pages = 0;
+    for (const auto& range : upload_page_ranges) {
+      pages += range.second;
+    }
+    RexSwitchPerfAdd(15, pages << page_size_log2());
+  }
+#endif
   // upload_page_ranges are sorted, use them to determine the range for the
   // ordering barrier.
   Use(Usage::kTransferDestination,
@@ -337,7 +353,8 @@ void VulkanSharedMemory::GetUsageMasks(Usage usage, VkPipelineStageFlags& stage_
   switch (usage) {
     case Usage::kComputeWrite:
       stage_mask = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
-      access_mask = VK_ACCESS_SHADER_READ_BIT;
+      // The resolve writes here: make those writes visible before the next use.
+      access_mask = VK_ACCESS_SHADER_WRITE_BIT;
       return;
     case Usage::kTransferDestination:
       stage_mask = VK_PIPELINE_STAGE_TRANSFER_BIT;

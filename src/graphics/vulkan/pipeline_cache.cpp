@@ -49,6 +49,10 @@
 #include <rex/types.h>
 #include <rex/ui/vulkan/util.h>
 
+#if REX_PLATFORM_SWITCH
+#include "../../core/threading_switch.h"
+#endif
+
 REXCVAR_DEFINE_INT32(
     vulkan_pipeline_creation_threads, -1, "GPU/Vulkan",
     "Number of pipeline creation threads for Vulkan async pipeline creation (-1 for auto)")
@@ -58,6 +62,13 @@ REXCVAR_DEFINE_INT32(
 REXCVAR_DEFINE_BOOL(vulkan_tessellation_wireframe, false, "GPU/Vulkan",
                     "Render tessellation as wireframe")
     .lifecycle(rex::cvar::Lifecycle::kHotReload);
+
+#include <rex/platform.h>
+#if REX_PLATFORM_SWITCH
+// Counters for the Switch profiler (switch_perf.cpp).
+extern "C" void RexSwitchPerfCount(unsigned id);
+extern "C" void RexSwitchPerfAdd(unsigned id, uint64_t value);
+#endif
 
 namespace rex::graphics::vulkan {
 
@@ -669,7 +680,16 @@ void VulkanPipelineCache::InitializeShaderStorage(const std::filesystem::path& c
       creation_threads.reserve(creation_thread_count);
       for (size_t i = 0; i < creation_thread_count; ++i) {
         std::unique_ptr<rex::thread::Thread> creation_thread =
+#if REX_PLATFORM_SWITCH
+            // The priority goes on the spawned threads only: with a single
+            // thread, creation_worker runs on the caller, which keeps its own.
+            rex::thread::Thread::Create({}, [&creation_worker]() {
+              RexSwitchSetCurrentThreadPriority(REX_SWITCH_PRIO_GUEST);
+              creation_worker();
+            });
+#else
             rex::thread::Thread::Create({}, creation_worker);
+#endif
         assert_not_null(creation_thread);
         creation_thread->set_name("Vulkan Pipelines");
         creation_threads.push_back(std::move(creation_thread));
@@ -1326,15 +1346,37 @@ void VulkanPipelineCache::WritePipelineRenderTargetDescription(
         /* 15 */ PipelineBlendFactor::kOneMinusConstantAlpha,
         /* 16 */ PipelineBlendFactor::kSrcAlphaSaturate,
     };
+    // Alpha is scalar on Xenos. Color factors selected in the alpha slot are
+    // therefore evaluated using the corresponding alpha channel rather than
+    // being passed to Vulkan as vector color factors.
+    static const PipelineBlendFactor kBlendFactorAlphaMap[32] = {
+        /*  0 */ PipelineBlendFactor::kZero,
+        /*  1 */ PipelineBlendFactor::kOne,
+        /*  2 */ PipelineBlendFactor::kZero,  // ?
+        /*  3 */ PipelineBlendFactor::kZero,  // ?
+        /*  4 */ PipelineBlendFactor::kSrcAlpha,
+        /*  5 */ PipelineBlendFactor::kOneMinusSrcAlpha,
+        /*  6 */ PipelineBlendFactor::kSrcAlpha,
+        /*  7 */ PipelineBlendFactor::kOneMinusSrcAlpha,
+        /*  8 */ PipelineBlendFactor::kDstAlpha,
+        /*  9 */ PipelineBlendFactor::kOneMinusDstAlpha,
+        /* 10 */ PipelineBlendFactor::kDstAlpha,
+        /* 11 */ PipelineBlendFactor::kOneMinusDstAlpha,
+        /* 12 */ PipelineBlendFactor::kConstantAlpha,
+        /* 13 */ PipelineBlendFactor::kOneMinusConstantAlpha,
+        /* 14 */ PipelineBlendFactor::kConstantAlpha,
+        /* 15 */ PipelineBlendFactor::kOneMinusConstantAlpha,
+        /* 16 */ PipelineBlendFactor::kSrcAlphaSaturate,
+    };
     render_target_out.src_color_blend_factor =
         kBlendFactorMap[uint32_t(blend_control.color_srcblend)];
     render_target_out.dst_color_blend_factor =
         kBlendFactorMap[uint32_t(blend_control.color_destblend)];
     render_target_out.color_blend_op = blend_control.color_comb_fcn;
     render_target_out.src_alpha_blend_factor =
-        kBlendFactorMap[uint32_t(blend_control.alpha_srcblend)];
+        kBlendFactorAlphaMap[uint32_t(blend_control.alpha_srcblend)];
     render_target_out.dst_alpha_blend_factor =
-        kBlendFactorMap[uint32_t(blend_control.alpha_destblend)];
+        kBlendFactorAlphaMap[uint32_t(blend_control.alpha_destblend)];
     render_target_out.alpha_blend_op = blend_control.alpha_comb_fcn;
     if (!command_processor_.GetVulkanDevice()->properties().constantAlphaColorBlendFactors) {
       if (blend_control.color_srcblend == xenos::BlendFactor::kConstantAlpha) {
@@ -3480,6 +3522,9 @@ bool VulkanPipelineCache::EnsurePipelineCreated(const PipelineCreationArguments&
   const ui::vulkan::VulkanDevice::Functions& dfn = vulkan_device->functions();
   const VkDevice device = vulkan_device->device();
   VkPipeline pipeline;
+#if REX_PLATFORM_SWITCH
+  RexSwitchPerfCount(16);
+#endif
   VkResult create_result = dfn.vkCreateGraphicsPipelines(device, VK_NULL_HANDLE, 1,
                                                          &pipeline_create_info, nullptr, &pipeline);
   if (create_result != VK_SUCCESS) {
@@ -3518,6 +3563,12 @@ bool VulkanPipelineCache::EnsurePipelineCreated(const PipelineCreationArguments&
 }
 
 void VulkanPipelineCache::CreationThread(size_t thread_index) {
+#if REX_PLATFORM_SWITCH
+  // Bulk work: with the guest in the time-sliced band (see xthread.cpp), not at
+  // the presenter's cooperative priority, where a long compile would hold the
+  // core from the presenter.
+  RexSwitchSetCurrentThreadPriority(REX_SWITCH_PRIO_GUEST);
+#endif
   while (true) {
     PipelineCreationArguments creation_arguments;
     {
@@ -3623,6 +3674,9 @@ void VulkanPipelineCache::ProcessDeferredPipelineDestructions(bool force_all) {
 }
 
 void VulkanPipelineCache::StorageWriteThread() {
+#if REX_PLATFORM_SWITCH
+  RexSwitchSetCurrentThreadPriority(REX_SWITCH_PRIO_GUEST);  // bulk I/O, see CreationThread
+#endif
   ShaderStoredHeader shader_header;
   // Don't leak anything in unused bits.
   std::memset(&shader_header, 0, sizeof(shader_header));

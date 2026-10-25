@@ -16,15 +16,38 @@
 
 #include <fmt/format.h>
 
+#include <rex/cvar.h>
 #include <rex/filesystem.h>
 #include <rex/filesystem/devices/host_path_device.h>
 #include <rex/filesystem/devices/stfs_container_device.h>
+#include <rex/logging.h>
 #include <rex/string.h>
+#include <rex/string/utf8.h>
 #include <rex/system/kernel_state.h>
 #include <rex/system/xam/content_device.h>
 #include <rex/system/xam/content_manager.h>
 #include <rex/system/xfile.h>
 #include <rex/system/xobject.h>
+
+/*
+ * Readable copy of the saves and a trace of what happens to them.
+ *
+ * All of the game's saves go through here: XamContentCreate opens a container, the game writes inside it
+ * as if it were a drive (SAV:, for example) and XamContentClose closes it. Where they end up is opaque
+ * (content_root/xuid/title/type/name), so the player cannot see the saves and, when one comes out
+ * "damaged", there is no way to tell whether the failure was in writing or in reading.
+ *
+ * Two additions:
+ *   - A "[save]" trace in the log: every create, open and close, with the real path and the files
+ *     inside with their sizes. A 0-byte save, or one that never gets written, shows at a glance.
+ *   - content_backup_root: if it is not empty, when a container is closed it is copied whole to
+ *     <content_backup_root>/<profile>/current, and whatever was there before moves to <profile>/previous.
+ *     Besides giving readable copies of the saves, sorted by profile, it always keeps a previous
+ *     version to recover a profile that got corrupted.
+ */
+REXCVAR_DEFINE_STRING(content_backup_root, "", "Kernel",
+                      "Folder where a copy of each save is left, with one subfolder per profile. "
+                      "Empty = nothing is copied");
 
 namespace rex {
 namespace system {
@@ -37,6 +60,141 @@ static const char* kGameUserContentDirName = "profile";
 static const char* kGameContentHeaderDirName = "Headers";
 
 static int content_device_id_ = 0;
+
+namespace {
+
+// A folder name the SD accepts, derived from the one the player sees.
+std::string SafeName(const std::string_view original) {
+  std::string clean;
+  for (const char c : original) {
+    const unsigned char u = static_cast<unsigned char>(c);
+    if (u < 0x20 || u == 0x7F) {
+      continue;
+    }
+    // 0x5C is the backslash.
+    if (c == '/' || c == ':' || c == '*' || c == '?' || c == '"' || c == '<' || c == '>' ||
+        c == '|' || u == 0x5C) {
+      continue;
+    }
+    clean.push_back(c);
+  }
+  while (!clean.empty() && (clean.back() == ' ' || clean.back() == '.')) {
+    clean.pop_back();
+  }
+  return clean.empty() ? std::string("no_name") : clean;
+}
+
+// What is inside a container, for the log. It is the line that says whether the save has data or not.
+std::string ThatHasInside(const std::filesystem::path& folder) {
+  std::string text;
+  uint64_t total = 0;
+  uint32_t how_many = 0;
+  for (const auto& f : rex::filesystem::ListFiles(folder)) {
+    if (f.type != rex::filesystem::FileInfo::Type::kFile) {
+      continue;
+    }
+    if (!text.empty()) {
+      text += ", ";
+    }
+    text += fmt::format("{} ({} B)", rex::path_to_utf8(f.name), f.total_size);
+    total += f.total_size;
+    ++how_many;
+  }
+  if (how_many == 0) {
+    return "EMPTY";
+  }
+  return fmt::format("{} file(s), {} B: {}", how_many, total, text);
+}
+
+bool CopyFile(const std::filesystem::path& source, const std::filesystem::path& target) {
+  FILE* entry = rex::filesystem::OpenFile(source, "rb");
+  if (!entry) {
+    return false;
+  }
+  FILE* output = rex::filesystem::OpenFile(target, "wb");
+  if (!output) {
+    fclose(entry);
+    return false;
+  }
+  std::vector<uint8_t> buffer(64 * 1024);
+  bool ok = true;
+  while (true) {
+    const size_t read = fread(buffer.data(), 1, buffer.size(), entry);
+    if (read == 0) {
+      break;
+    }
+    if (fwrite(buffer.data(), 1, read, output) != read) {
+      ok = false;
+      break;
+    }
+  }
+  if (ferror(entry)) {
+    ok = false;
+  }
+  fclose(entry);
+  if (fclose(output) != 0) {
+    ok = false;
+  }
+  return ok;
+}
+
+// Saves are small, so copying them by hand is cheaper than fighting std::filesystem on Horizon.
+bool CopyFolder(const std::filesystem::path& source, const std::filesystem::path& target,
+                   uint32_t& files) {
+  std::error_code ec;
+  std::filesystem::create_directories(target, ec);
+  bool ok = true;
+  for (const auto& f : rex::filesystem::ListFiles(source)) {
+    if (f.type == rex::filesystem::FileInfo::Type::kDirectory) {
+      ok = CopyFolder(source / f.name, target / f.name, files) && ok;
+      continue;
+    }
+    if (CopyFile(source / f.name, target / f.name)) {
+      ++files;
+    } else {
+      ok = false;
+    }
+  }
+  return ok;
+}
+
+// The readable copy: <content_backup_root>/<profile>/current, and the previous one to <profile>/previous.
+void CopyForTheUser(const std::string_view name, const std::filesystem::path& source) {
+  const std::string root = REXCVAR_GET(content_backup_root);
+  if (root.empty()) {
+    return;
+  }
+  const std::string profile = SafeName(name);
+  const std::filesystem::path base = std::filesystem::path(root) / profile;
+  const std::filesystem::path actual = base / "current";
+  const std::filesystem::path previous = base / "previous";
+
+  std::error_code ec;
+  if (std::filesystem::exists(actual, ec)) {
+    std::filesystem::remove_all(previous, ec);
+    ec.clear();
+    std::filesystem::rename(actual, previous, ec);
+    if (ec) {
+      // If renaming is not allowed, copy and delete: what matters is not losing the previous version.
+      uint32_t n = 0;
+      CopyFolder(actual, previous, n);
+      std::filesystem::remove_all(actual, ec);
+      ec.clear();
+    }
+  }
+
+  uint32_t files = 0;
+  const bool ok = CopyFolder(source, actual, files);
+  if (ok) {
+    REXSYS_INFO("[save] copy of '{}': {} file(s) in {}", profile, files,
+                rex::path_to_utf8(actual));
+  } else {
+    REXSYS_WARN("[save] the copy of '{}' failed halfway ({} file(s) in {})", profile,
+                files, rex::path_to_utf8(actual));
+  }
+}
+
+}  // namespace
 
 ContentPackage::ContentPackage(KernelState* kernel_state, const std::string_view root_name,
                                const XCONTENT_AGGREGATE_DATA& data,
@@ -170,6 +328,16 @@ std::vector<XCONTENT_AGGREGATE_DATA> ContentManager::ListContent(uint32_t device
     }
   }
 
+  // What the game sees when it asks for the list of saves. If a profile that exists on disk does not show
+  // up here, the problem is the enumeration; if it shows up and is then reported as damaged, the problem
+  // is its contents.
+  REXSYS_INFO("[save] list type {:08X} in {}: {} entry(ies)", uint32_t(content_type),
+              rex::path_to_utf8(package_root), result.size());
+  for (const auto& entry : result) {
+    REXSYS_INFO("[save]   '{}' (displayed as '{}')", entry.file_name(),
+                rex::string::to_utf8(entry.display_name()));
+  }
+
   return result;
 }
 
@@ -218,7 +386,9 @@ X_RESULT ContentManager::WriteContentHeaderFile(uint64_t xuid, XCONTENT_AGGREGAT
   if (license_mask != 0) {
     fwrite(&license_mask, 1, sizeof(license_mask), file);
   }
-  fclose(file);
+  const bool ok = fclose(file) == 0;
+  REXSYS_INFO("[save] header of '{}' {} in {}", data.file_name(),
+              ok ? "written" : "FAILED on close", rex::path_to_utf8(header_path));
   return X_ERROR_SUCCESS;
 }
 
@@ -265,10 +435,15 @@ X_RESULT ContentManager::CreateContent(const std::string_view root_name, uint64_
   }
 
   auto package_path = ResolvePackagePath(xuid, data);
+  REXSYS_INFO("[save] create '{}' (root {}) in {}", data.file_name(), root_name,
+              rex::path_to_utf8(package_path));
   if (std::filesystem::exists(package_path)) {
+    REXSYS_WARN("[save] create '{}': it already existed, returning ALREADY_EXISTS", data.file_name());
     return X_ERROR_ALREADY_EXISTS;
   }
   if (!std::filesystem::create_directories(package_path)) {
+    REXSYS_ERROR("[save] create '{}': could NOT create {}", data.file_name(),
+                 rex::path_to_utf8(package_path));
     return X_ERROR_ACCESS_DENIED;
   }
   auto package = ResolvePackage(root_name, xuid, data);
@@ -296,8 +471,15 @@ X_RESULT ContentManager::OpenContent(const std::string_view root_name, uint64_t 
 
   auto package_path = ResolvePackagePath(xuid, data);
   if (!std::filesystem::exists(package_path)) {
+    REXSYS_WARN("[save] open '{}': {} does not exist", data.file_name(),
+                rex::path_to_utf8(package_path));
     return X_ERROR_FILE_NOT_FOUND;
   }
+  // What the game will find inside. If this says EMPTY and the profile is then reported as damaged, the
+  // failure was in saving; if it lists the files with their sizes, the failure is in reading them or in
+  // the contents themselves.
+  REXSYS_INFO("[save] open '{}' (root {}) in {} -> {}", data.file_name(), root_name,
+              rex::path_to_utf8(package_path), ThatHasInside(package_path));
   auto package = ResolvePackage(root_name, xuid, data);
   assert_not_null(package);
   package->LoadPackageLicenseMask(ResolvePackageHeaderPath(
@@ -325,7 +507,14 @@ X_RESULT ContentManager::CloseContent(const std::string_view root_name) {
     }
     package = DetachPackage(it);
   }
-  delete package;
+  // The path and name are recorded before destroying the package, which is what holds them.
+  const std::filesystem::path path = package->package_path();
+  const std::string name = package->GetPackageContentData().file_name();
+  delete package;  // unmounts the guest drive: from here on the files are in place
+
+  REXSYS_INFO("[save] close '{}' (root {}) in {} -> {}", name, root_name,
+              rex::path_to_utf8(path), ThatHasInside(path));
+  CopyForTheUser(name, path);
   return X_ERROR_SUCCESS;
 }
 

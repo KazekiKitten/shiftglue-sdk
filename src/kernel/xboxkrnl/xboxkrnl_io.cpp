@@ -12,7 +12,14 @@
 // Disable warnings about unused parameters for kernel functions
 #pragma GCC diagnostic ignored "-Wunused-parameter"
 
+#include <atomic>
+#include <chrono>
+#include <thread>
+
+#include <rex/cvar.h>
 #include <rex/filesystem/device.h>
+#include <rex/filesystem/devices/host_path_device.h>
+#include <rex/filesystem/devices/host_path_file.h>
 #include <rex/kernel/xboxkrnl/private.h>
 #include <rex/logging.h>
 #include <rex/memory.h>
@@ -29,8 +36,341 @@
 #include <rex/system/xtypes.h>
 #include <rex/thread/mutex.h>
 
+#include <cctype>
+#include <mutex>
+#include <string>
+#include <utility>
+#include <vector>
+
+/*
+ * I/O measurement.
+ *
+ * The log only showed failures (they are WARN); everything else (how many opens there are, how long
+ * each one takes, how much is read) went to TRACE and did not show. And that is where the time was:
+ * failing opens cost 32 ms each. So every open and every read is timed, the ones over the limit are
+ * reported, and a summary is written every few seconds.
+ *
+ * A monotonic clock read per call is a few nanoseconds next to a trip to the SD. It is on.
+ */
+REXCVAR_DEFINE_INT32(sa2_io_warning_ms, 8, "Filesystem",
+                     "Logs a warning for every open or read that takes more than this many ms (0 = never).");
+REXCVAR_DEFINE_INT32(sa2_io_us_per_kb, 0, "Filesystem",
+                     "Diagnostic (Mac): every NtReadFile sleeps this many microseconds per KiB read after the read, to "
+                     "emulate the Switch SD card (~100 = 13 ms per 128 KiB); 0 = off.");
+REXCVAR_DEFINE_INT32(sa2_io_summary_s, 15, "Filesystem",
+                     "How many seconds between [io] summaries (0 = never).");
+
 namespace rex::kernel::xboxkrnl {
 using namespace rex::system;
+
+namespace {
+
+struct CountersIo {
+  std::atomic<uint64_t> opens_ok{0};
+  std::atomic<uint64_t> opens_failure{0};
+  std::atomic<uint64_t> us_opens{0};
+  std::atomic<uint64_t> us_opening_worst{0};
+  std::atomic<uint64_t> reads{0};
+  std::atomic<uint64_t> bytes_read{0};
+  std::atomic<uint64_t> us_reads{0};
+  std::atomic<uint64_t> us_read_worst{0};
+};
+
+CountersIo g_io;
+std::atomic<uint32_t> g_io_warnings{0};
+std::atomic<uint64_t> g_io_next_summary{0};
+
+/*
+ * Which part of what is read had already been read, and whether it is read sequentially.
+ *
+ * Logging only how many bytes and from which file, not from where, the most that could be checked
+ * was whether the (file, size) pair repeated, and it did: 270.2 MB of the 364.1 MB of slow reads
+ * were repeats, and a large streaming file repeated the same sizes every ~90 s, which is one pass over the
+ * route. But "same size" is not "same place": the same size also comes from a sequential sweep
+ * (the 31 consecutive 4.00 MB reads at startup are exactly that). Without the offset the two cannot
+ * be told apart, and whether a block cache would remove reads depends on it.
+ *
+ * So the exact range is recorded. Two fixed-size tables, with no allocation or growth:
+ *  - ranges already seen (8,192 slots of 8 bytes = 64 KB), to count rereads of the same place;
+ *  - end of the last read of each file (64 slots), to count the reads that start exactly where the
+ *    previous one ended, which is what tells whether the read-ahead window has anything to do.
+ *
+ * It costs a hash of the name and a lock per read. That is 1,290 reads in 435 s: nothing.
+ */
+struct RangesState {
+  static constexpr size_t kSlots = 8192;  // power of two
+  static constexpr size_t kFiles = 64;
+  static constexpr size_t kPolls = 8;
+
+  std::mutex mutex;
+  uint64_t key[kSlots] = {};
+  uint64_t file_ids[kFiles] = {};
+  uint64_t end[kFiles] = {};
+  // Totals for the whole session; the summary reports the difference from the previous snapshot.
+  uint64_t rereads = 0, bytes_reread = 0;
+  uint64_t distinct = 0, bytes_distinct = 0;
+  uint64_t consecutive = 0, evictions = 0;
+};
+RangesState g_ranges;
+
+inline uint64_t HashPath(const std::string_view s) {
+  uint64_t h = 1469598103934665603ull;
+  for (unsigned char c : s) {
+    h ^= c;
+    h *= 1099511628211ull;
+  }
+  return h;
+}
+
+// Records the range read. Returns true if that exact range had already been read before.
+bool NoteRange(const std::string_view path, uint64_t displacement, uint32_t bytes) {
+  if (!bytes) {
+    return false;
+  }
+  const uint64_t hr = HashPath(path);
+  uint64_t key = hr ^ (displacement * 0x9E3779B97F4A7C15ull) ^ (uint64_t(bytes) << 1);
+  if (key == 0) {
+    key = 1;  // 0 marks a free slot
+  }
+
+  std::lock_guard<std::mutex> lock(g_ranges.mutex);
+
+  // Sequential read: it starts exactly where the previous read of this same file ended.
+  const size_t fi = static_cast<size_t>(hr % RangesState::kFiles);
+  if (g_ranges.file_ids[fi] == hr && g_ranges.end[fi] == displacement) {
+    ++g_ranges.consecutive;
+  }
+  g_ranges.file_ids[fi] = hr;
+  g_ranges.end[fi] = displacement + bytes;
+
+  // Repeated range. Open addressing with a few probes: if it does not fit, a slot is overwritten
+  // and that is counted.
+  const size_t base = static_cast<size_t>((key >> 17) & (RangesState::kSlots - 1));
+  for (size_t p = 0; p < RangesState::kPolls; ++p) {
+    const size_t j = (base + p) & (RangesState::kSlots - 1);
+    if (g_ranges.key[j] == key) {
+      ++g_ranges.rereads;
+      g_ranges.bytes_reread += bytes;
+      return true;
+    }
+    if (g_ranges.key[j] == 0) {
+      g_ranges.key[j] = key;
+      ++g_ranges.distinct;
+      g_ranges.bytes_distinct += bytes;
+      return false;
+    }
+  }
+  g_ranges.key[base] = key;
+  ++g_ranges.distinct;
+  g_ranges.bytes_distinct += bytes;
+  ++g_ranges.evictions;  // if this grows, the table is too small and the figures fall short too
+  return false;
+}
+
+// Snapshot of the previous summary, to report the interval and not the whole-session total.
+struct SnapshotIo {
+  uint64_t opens_ok = 0, opens_failure = 0, us_opens = 0;
+  uint64_t reads = 0, bytes_read = 0, us_reads = 0;
+  uint64_t misses_in_dry = 0, stats_in_sd = 0, swept_in_sd = 0;
+  uint64_t hits = 0, filled = 0, direct = 0, bytes_ram = 0;
+  uint64_t rereads = 0, bytes_reread = 0, distinct = 0, bytes_distinct = 0, consecutive = 0;
+};
+SnapshotIo g_io_snapshot;
+std::mutex g_io_snapshot_mutex;
+
+inline uint64_t NowUs() {
+  return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(
+                                   std::chrono::steady_clock::now().time_since_epoch())
+                                   .count());
+}
+
+inline void MaxAtomic(std::atomic<uint64_t>& target, uint64_t value) {
+  uint64_t seen = target.load(std::memory_order_relaxed);
+  while (value > seen &&
+         !target.compare_exchange_weak(seen, value, std::memory_order_relaxed)) {
+  }
+}
+
+// A single thread writes the summary: whichever wins the exchange of the next deadline.
+void MaybeSummaryIo(uint64_t now_us) {
+  const int32_t period_s = REXCVAR_GET(sa2_io_summary_s);
+  if (period_s <= 0) {
+    return;
+  }
+  uint64_t next = g_io_next_summary.load(std::memory_order_relaxed);
+  const uint64_t step = static_cast<uint64_t>(period_s) * 1000000ull;
+  if (next == 0) {
+    // First call: only the timer is armed, nothing is written yet.
+    g_io_next_summary.compare_exchange_strong(next, now_us + step,
+                                                 std::memory_order_relaxed);
+    return;
+  }
+  if (now_us < next) {
+    return;
+  }
+  if (!g_io_next_summary.compare_exchange_strong(next, now_us + step,
+                                                    std::memory_order_relaxed)) {
+    return;
+  }
+
+  const auto paths = rex::filesystem::ReadStatsPaths();
+  const auto window = rex::filesystem::ReadStatsWindow();
+
+  SnapshotIo now;
+  now.opens_ok = g_io.opens_ok.load(std::memory_order_relaxed);
+  now.opens_failure = g_io.opens_failure.load(std::memory_order_relaxed);
+  now.us_opens = g_io.us_opens.load(std::memory_order_relaxed);
+  now.reads = g_io.reads.load(std::memory_order_relaxed);
+  now.bytes_read = g_io.bytes_read.load(std::memory_order_relaxed);
+  now.us_reads = g_io.us_reads.load(std::memory_order_relaxed);
+  now.misses_in_dry = paths.misses_in_dry;
+  now.stats_in_sd = paths.stats_in_sd;
+  now.swept_in_sd = paths.swept_in_sd;
+  now.hits = window.hits;
+  now.filled = window.filled;
+  now.direct = window.direct;
+  now.bytes_ram = window.bytes_ram;
+  uint64_t evictions = 0;
+  {
+    std::lock_guard<std::mutex> lock(g_ranges.mutex);
+    now.rereads = g_ranges.rereads;
+    now.bytes_reread = g_ranges.bytes_reread;
+    now.distinct = g_ranges.distinct;
+    now.bytes_distinct = g_ranges.bytes_distinct;
+    now.consecutive = g_ranges.consecutive;
+    evictions = g_ranges.evictions;
+  }
+
+  SnapshotIo d;
+  {
+    std::lock_guard<std::mutex> lock(g_io_snapshot_mutex);
+    d.opens_ok = now.opens_ok - g_io_snapshot.opens_ok;
+    d.opens_failure = now.opens_failure - g_io_snapshot.opens_failure;
+    d.us_opens = now.us_opens - g_io_snapshot.us_opens;
+    d.reads = now.reads - g_io_snapshot.reads;
+    d.bytes_read = now.bytes_read - g_io_snapshot.bytes_read;
+    d.us_reads = now.us_reads - g_io_snapshot.us_reads;
+    d.misses_in_dry = now.misses_in_dry - g_io_snapshot.misses_in_dry;
+    d.stats_in_sd = now.stats_in_sd - g_io_snapshot.stats_in_sd;
+    d.swept_in_sd = now.swept_in_sd - g_io_snapshot.swept_in_sd;
+    d.hits = now.hits - g_io_snapshot.hits;
+    d.filled = now.filled - g_io_snapshot.filled;
+    d.direct = now.direct - g_io_snapshot.direct;
+    d.bytes_ram = now.bytes_ram - g_io_snapshot.bytes_ram;
+    d.rereads = now.rereads - g_io_snapshot.rereads;
+    d.bytes_reread = now.bytes_reread - g_io_snapshot.bytes_reread;
+    d.distinct = now.distinct - g_io_snapshot.distinct;
+    d.bytes_distinct = now.bytes_distinct - g_io_snapshot.bytes_distinct;
+    d.consecutive = now.consecutive - g_io_snapshot.consecutive;
+    g_io_snapshot = now;
+  }
+
+  const uint64_t worst_open = g_io.us_opening_worst.exchange(0, std::memory_order_relaxed);
+  const uint64_t worst_read = g_io.us_read_worst.exchange(0, std::memory_order_relaxed);
+  const uint64_t opens = d.opens_ok + d.opens_failure;
+
+  REXKRNL_INFO(
+      "[io] {} s: {} opens ({} failed) {:.1f} ms in total, worst {:.1f} ms, mean {:.2f} ms; "
+      "{} reads {:.1f} MB in {:.1f} ms, worst {:.1f} ms",
+      period_s, opens, d.opens_failure, d.us_opens / 1000.0, worst_open / 1000.0,
+      opens ? (d.us_opens / 1000.0) / double(opens) : 0.0, d.reads,
+      d.bytes_read / (1024.0 * 1024.0), d.us_reads / 1000.0, worst_read / 1000.0);
+  REXKRNL_INFO(
+      "[io] paths: {} resolved without touching the SD, {} stats, {} directory sweeps ({} entries "
+      "in the tree); window: {} hits / {} fills / {} direct, {:.1f} MB from RAM, {} "
+      "files with a window",
+      d.misses_in_dry, d.stats_in_sd, d.swept_in_sd, paths.inputs_in_tree, d.hits,
+      d.filled, d.direct, d.bytes_ram / (1024.0 * 1024.0), window.live_windows);
+
+  /*
+   * The line that tells whether a block cache is worth it and whether the window has anything to do.
+   *  - "rereads"   = reads whose exact range (file+offset+size) had already been read before.
+   *                  A cache would remove those bytes entirely; not the rest.
+   *  - "sequential" = reads that start exactly where the previous one of the same file ended. If
+   *                  this is high, read-ahead helps; if it is low, the game jumps around and the
+   *                  window only gets in the way.
+   *  - "evictions" = times the range table ran out of room. If it grows, the figures fall short.
+   */
+  const uint64_t reads_span = d.rereads + d.distinct;
+  REXKRNL_INFO(
+      "[io] ranges: {} rereads of {} ({:.0f} %), {:.1f} MB already read before out of {:.1f} MB ({:.0f} %); {} "
+      "sequential ({:.0f} %); {} evictions",
+      d.rereads, reads_span,
+      reads_span ? 100.0 * double(d.rereads) / double(reads_span) : 0.0,
+      d.bytes_reread / (1024.0 * 1024.0),
+      (d.bytes_reread + d.bytes_distinct) / (1024.0 * 1024.0),
+      (d.bytes_reread + d.bytes_distinct)
+          ? 100.0 * double(d.bytes_reread) / double(d.bytes_reread + d.bytes_distinct)
+          : 0.0,
+      d.consecutive, reads_span ? 100.0 * double(d.consecutive) / double(reads_span) : 0.0,
+      evictions);
+
+  /*
+   * The cache of large reads by exact range (sa2_io_ranges_mb).
+   *
+   * It is accumulated since startup, not per interval: there are few events and what matters is
+   * the session total. And it is always printed, whether it is on or not and whether there was
+   * activity or not: there was already a counter that existed and was never printed, and without
+   * the line there is no way to tell whether it works.
+   *
+   * How to read it:
+   *  - "evictions" at 0 is what is expected. If it grows, the cap is too small and the LRU
+   *    drops entries before reusing them, which is exactly how the block cache died.
+   *  - "from the SD" against "from RAM" is the amplification. By exact range it must be 1:1 on
+   *    the first lap and go down from there; if more SD were read than delivered, something is
+   *    wrong (the block cache read 318 for 304 delivered, and that is why it was turned off).
+   */
+  const auto ranges = rex::filesystem::ReadStatsRanges();
+  const uint64_t ranges_total = ranges.hits + ranges.failures;
+  REXKRNL_INFO(
+      "[io] range-cache: {} hits / {} misses ({:.0f} %), {:.1f} MB from RAM against {:.1f} MB "
+      "from the SD; {} live entries ({:.1f} MB of {} cap), {} evictions; not cached: {} below the "
+      "floor of {} KB, {} above the ceiling, {} from the load sweep ({:.1f} MB){}",
+      ranges.hits, ranges.failures,
+      ranges_total ? 100.0 * double(ranges.hits) / double(ranges_total) : 0.0,
+      ranges.bytes_ram / (1024.0 * 1024.0), ranges.bytes_disk / (1024.0 * 1024.0), ranges.inputs,
+      ranges.bytes_live / (1024.0 * 1024.0), ranges.cap_mb, ranges.cap_drops, ranges.low_floor,
+      ranges.floor_kb, ranges.over_ceiling, ranges.sequential,
+      ranges.sequential_bytes / (1024.0 * 1024.0), ranges.no_memory ? " [OFF: out of memory]" : "");
+}
+
+// Always measured: reading the monotonic clock on Horizon is a processor register read, not a system call.
+inline void NoteOpening(uint64_t us, bool ok, const std::string_view path) {
+  if (ok) {
+    g_io.opens_ok.fetch_add(1, std::memory_order_relaxed);
+  } else {
+    g_io.opens_failure.fetch_add(1, std::memory_order_relaxed);
+  }
+  g_io.us_opens.fetch_add(us, std::memory_order_relaxed);
+  MaxAtomic(g_io.us_opening_worst, us);
+
+  const int32_t warning_ms = REXCVAR_GET(sa2_io_warning_ms);
+  if (warning_ms > 0 && us >= static_cast<uint64_t>(warning_ms) * 1000ull &&
+      g_io_warnings.fetch_add(1, std::memory_order_relaxed) < 300) {
+    REXKRNL_WARN("[io] SLOW: open '{}' took {:.1f} ms ({})", path, us / 1000.0,
+                 ok ? "opened" : "does not exist");
+  }
+}
+
+inline void NoteRead(uint64_t us, uint32_t bytes, const std::string_view path,
+                          uint64_t displacement) {
+  g_io.reads.fetch_add(1, std::memory_order_relaxed);
+  g_io.bytes_read.fetch_add(bytes, std::memory_order_relaxed);
+  g_io.us_reads.fetch_add(us, std::memory_order_relaxed);
+  MaxAtomic(g_io.us_read_worst, us);
+
+  const bool reread = NoteRange(path, displacement, bytes);
+
+  const int32_t warning_ms = REXCVAR_GET(sa2_io_warning_ms);
+  if (warning_ms > 0 && us >= static_cast<uint64_t>(warning_ms) * 1000ull &&
+      g_io_warnings.fetch_add(1, std::memory_order_relaxed) < 300) {
+    // The offset is included. Without it a sequential sweep cannot be told apart from a reread.
+    REXKRNL_WARN("[io] SLOW: read {} bytes of '{}' at {} took {:.1f} ms{}", bytes, path,
+                 displacement, us / 1000.0, reread ? " (REREAD)" : "");
+  }
+}
+
+}  // namespace
 
 struct CreateOptions {
   // https://processhacker.sourceforge.io/doc/ntioapi_8h.html
@@ -145,10 +485,14 @@ u32 NtCreateFile_entry(mapped_u32 handle_out, u32 desired_access,
   // Attempt open (or create).
   rex::filesystem::File* vfs_file;
   rex::filesystem::FileAction file_action;
+  const uint64_t io_us_start = NowUs();
   X_STATUS result = REX_KERNEL_FS()->OpenFile(
       root_entry, target_path, rex::filesystem::FileDisposition((uint32_t)creation_disposition),
       desired_access, (create_options & CreateOptions::FILE_DIRECTORY_FILE) != 0,
       (create_options & CreateOptions::FILE_NON_DIRECTORY_FILE) != 0, &vfs_file, &file_action);
+  const uint64_t io_us_end = NowUs();
+  NoteOpening(io_us_end - io_us_start, XSUCCEEDED(result), target_path);
+  MaybeSummaryIo(io_us_end);
   object_ref<XFile> file = nullptr;
 
   X_HANDLE handle = X_INVALID_HANDLE_VALUE;
@@ -210,12 +554,47 @@ u32 NtReadFile_entry(u32 file_handle, u32 event_handle, mapped_void apc_routine_
   }
 
   if (XSUCCEEDED(result)) {
+    /*
+     * Why the "true ||" stays, and what happens if it is removed.
+     *
+     * It was not added by this port: it comes unchanged from Xenia and upstream ReXGlue, in
+     * NtReadFile, NtReadFileScatter and NtWriteFile. The else branch below is Xenia's unfinished gap
+     * ("TODO(benvanik): async."): it reads nothing, it only writes PENDING to the status block and
+     * returns PENDING. Removing the "true ||" does not make the I/O asynchronous, it makes every
+     * file opened without FILE_SYNCHRONOUS_IO return zero bytes.
+     *
+     * And games open files that way. In the game this was measured on, NtReadFile was called from three places:
+     *   site A: event=0, apc=0, ctx=0, 64 KB per iteration in a loop. Right after, it reads
+     *               information from the status block without waiting for anything. It expects an
+     *               already completed answer.
+     *   site B: event=0, apc=0, ctx=0. Compares the result with 259 (0x103 = PENDING) and has a
+     *               path for that case.
+     *   site C: event = [r31+16], apc=0, ctx, status block = r31, and before the call it writes
+     *               259 to r31+0. That one is a real asynchronous path, OVERLAPPED style.
+     *
+     * Honoring the asynchrony (an I/O thread that, on completion, writes the status block, signals
+     * the event and queues the APC) was evaluated and rejected, because measured it gains nothing:
+     * reads already run on a thread other than the render thread, and outside loading screens there
+     * is no correlation between slow reads and stutters (1 of 17 stutters over 150 ms falls within
+     * 0.25 s of a slow read, against a base rate of 5 %). The only place it could gain is inside
+     * loading, if the game overlaps; that is 29.7 s out of 483. Not worth the risk.
+     */
     if (true || file->is_synchronous()) {
       // Synchronous.
       uint32_t bytes_read = 0;
+      // Where the read starts. If no offset is given, the game reads from the file position.
+      const uint64_t displacement =
+          byte_offset_ptr ? static_cast<uint64_t>(*byte_offset_ptr) : file->position();
+      const uint64_t io_us_start = NowUs();
       result = file->Read(buffer.guest_address(), buffer_length,
                           byte_offset_ptr ? static_cast<uint64_t>(*byte_offset_ptr) : -1,
                           &bytes_read, apc_context.guest_address());
+      if (const int32_t us_kb = REXCVAR_GET(sa2_io_us_per_kb); us_kb > 0 && bytes_read) {
+        std::this_thread::sleep_for(std::chrono::microseconds(uint64_t(us_kb) * bytes_read / 1024));
+      }
+      const uint64_t io_us_end = NowUs();
+      NoteRead(io_us_end - io_us_start, bytes_read, file->path(), displacement);
+      MaybeSummaryIo(io_us_end);
       if (io_status_block) {
         io_status_block->status = result;
         io_status_block->information = bytes_read;
@@ -597,8 +976,29 @@ u32 NtQueryDirectoryFile_entry(u32 file_handle, u32 event_handle, u32 apc_routin
   return result;
 }
 
+/*
+ * This used to lie: it returned SUCCESS without even looking at the handle.
+ *
+ * The game calls it right after saving: it is its way of saying "this must be on disk now". If
+ * nobody honors it, what was written is at the mercy of whenever the file system decides to flush
+ * it, and on the Switch that means that leaving through the HOME menu or turning the console off
+ * right after saving can leave the save half written on the SD. It shows up as the game's
+ * damaged-profile message ("it looks like <profile> is damaged and cannot be used").
+ */
 u32 NtFlushBuffersFile_entry(u32 file_handle, ppc_ptr_t<X_IO_STATUS_BLOCK> io_status_block_ptr) {
   auto result = X_STATUS_SUCCESS;
+
+  auto file = REX_KERNEL_OBJECTS()->LookupObject<XFile>(file_handle);
+  if (!file) {
+    result = X_STATUS_INVALID_HANDLE;
+  } else {
+    result = file->Flush();
+    static std::atomic<uint32_t> warnings{0};
+    if (warnings.fetch_add(1, std::memory_order_relaxed) < 16) {
+      REXKRNL_INFO("[save] NtFlushBuffersFile: {} flushed to disk (result {:08X})",
+                   file->path(), uint32_t(result));
+    }
+  }
 
   if (io_status_block_ptr) {
     io_status_block_ptr->status = result;

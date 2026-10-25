@@ -77,12 +77,25 @@ endfunction()
 function(rexglue_configure_target target_name)
     cmake_parse_arguments(ARG "" "" "GPU_PLUGINS" ${ARGN})
 
+    if(REXGLUE_PLATFORM_SWITCH)
+        # Single static NRO: see cmake/rexglue_switch.cmake.
+        rexglue_switch_configure_target(${target_name} ${ARGN})
+        return()
+    endif()
+
     target_sources(${target_name} PRIVATE
         ${REXGLUE_SHARE_DIR}/windowed_app_main_sdl.cpp
         ${REXGLUE_SHARE_DIR}/rex_app.cpp)
 
     target_compile_definitions(${target_name} PRIVATE
         REXGLUE_BUILD_CONFIG="$<CONFIG>")
+
+    # rex_app.cpp includes imgui.h, but rexruntime links imgui privately, so its include path does not reach the
+    # title (the same fix as rexglue_switch_configure_target). In-tree builds only: an installed SDK ships the headers.
+    if(TARGET imgui)
+        target_include_directories(${target_name} PRIVATE
+            $<TARGET_PROPERTY:imgui,INTERFACE_INCLUDE_DIRECTORIES>)
+    endif()
 
     if(UNIX AND NOT APPLE)
         set_target_properties(${target_name} PROPERTIES

@@ -11,6 +11,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>  // present_wait_acquisition_in_cpu
 #include <cstddef>
 #include <cstdint>
 #include <cmath>
@@ -45,18 +46,163 @@
 #if REX_PLATFORM_MAC
 #include <rex/ui/surface_mac.h>
 #endif
+#if REX_PLATFORM_SWITCH
+#include <rex/ui/surface_switch.h>
+// Only the NWindow header: switch.h drags typedefs (Thread, Mutex, Event) that
+// collide with rex::thread. The individual libnx headers carry no extern "C"
+// of their own; switch.h normally provides it.
+extern "C" {
+#include <switch/types.h>
+#include <switch/result.h>
+#include <switch/display/native_window.h>
+}
+#endif
 
 REXCVAR_DEFINE_BOOL(present_render_pass_clear, true, "UI/Presenter",
                     "Clear render pass during presentation");
 
-REXCVAR_DEFINE_BOOL(vulkan_allow_present_mode_immediate, true, "UI/Vulkan",
+// On NVK for Horizon, the acquire semaphore as a wait for the paint becomes a wait inside the GPU
+// channel (GPFIFO), which stalls everything behind it until the compositor releases the buffer. With
+// this, acquisition uses a fence that is waited on the CPU, without the queue lock, and the paint
+// goes without a semaphore.
+REXCVAR_DEFINE_BOOL(present_wait_acquisition_in_cpu, false, "UI/Presenter",
+                    "Wait for the swapchain image on the CPU (fence) instead of with a semaphore in the "
+                    "paint, so the GPU channel is not stalled (FPS test on the Switch)")
+    .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
+
+#if REX_PLATFORM_SWITCH
+// MAILBOX does not exist on the NVK VI surface: wsi_common_switch.c only exposes FIFO and IMMEDIATE.
+#define REX_VULKAN_ALLOW_UNSYNCED_PRESENT_DEFAULT false
+// On the Switch IMMEDIATE is on even though MAILBOX is not (see the comment below).
+#define REX_VULKAN_ALLOW_PRESENT_MODE_IMMEDIATE_DEFAULT true
+#else
+#define REX_VULKAN_ALLOW_UNSYNCED_PRESENT_DEFAULT true
+#define REX_VULKAN_ALLOW_PRESENT_MODE_IMMEDIATE_DEFAULT REX_VULKAN_ALLOW_UNSYNCED_PRESENT_DEFAULT
+#endif
+
+/*
+ * IMMEDIATE is on for the console, and it does not mean "no vsync".
+ *
+ * An earlier comment here said that with IMMEDIATE the UI loop painted at 120 Hz on a 60 Hz
+ * panel. That was uiprobe, where the UI paints on its own. In the game, presentation is triggered by
+ * the frame (one Swap per frame), so it never paints too much.
+ *
+ * And on Horizon IMMEDIATE does not tear: nwindowSetSwapInterval(0) only makes the queue not block.
+ * nvnflinger keeps composing at 60 Hz on its own surface and the game never scans out directly, so
+ * it behaves like triple buffering, not like a PC immediate mode.
+ *
+ * Why it is needed. Measured in a race:
+ *   - GPU work 32.62 ms real = 1.96 vblanks of 16.67: it fits in 33.3.
+ *   - gap (GPU idle) 7.81 ms = 0.47 vblanks. Total 2.43 -> 39.08 ms -> 25.6 FPS.
+ *   - measured vblanks/swaps: 2.45. It matches.
+ * With FIFO a frame lasts 33.3 or 50.0 or 66.7, there is nothing in between, and with the mean at
+ * 38.8 we are just above the step: any variation jumps and shows as a stutter (8.20 % of frames
+ * above 50 ms). Worse, the quantization feeds back into the producer: the thread stays 5.54-6.82 ms
+ * inside presentation (measured as "RefreshGuestOutput after") and is not recording meanwhile, so
+ * the GPU runs dry. That is the gap.
+ *
+ * With interval 0 the producer does not block: the frame lasts as long as the work and the gap
+ * closes. The panel stays at 60 Hz, but it no longer drags us along.
+ *
+ * (The default value comes from a macro instead of an #if inside the arguments of
+ *  REXCVAR_DEFINE_BOOL. The value is the same, true on the Switch, but preprocessor directives inside
+ *  the invocation of a function-like macro are undefined behavior according to the standard; GCC
+ *  accepts it, but there is no reason to gamble with the switch all of this depends on.)
+ */
+REXCVAR_DEFINE_BOOL(vulkan_allow_present_mode_immediate,
+                    REX_VULKAN_ALLOW_PRESENT_MODE_IMMEDIATE_DEFAULT, "UI/Vulkan",
                     "Allow immediate present mode (no vsync)");
 
-REXCVAR_DEFINE_BOOL(vulkan_allow_present_mode_mailbox, true, "UI/Vulkan",
-                    "Allow mailbox present mode (triple buffering)");
+REXCVAR_DEFINE_BOOL(vulkan_allow_present_mode_mailbox, REX_VULKAN_ALLOW_UNSYNCED_PRESENT_DEFAULT,
+                    "UI/Vulkan", "Allow mailbox present mode (triple buffering)");
 
 REXCVAR_DEFINE_BOOL(vulkan_allow_present_mode_fifo_relaxed, true, "UI/Vulkan",
                     "Allow FIFO relaxed present mode");
+
+#if REX_PLATFORM_SWITCH
+#define REX_PRESENT_PAINTED_DEFAULT_PROFILE true
+#else
+#define REX_PRESENT_PAINTED_DEFAULT_PROFILE false
+#endif
+
+/*
+ * Fine-grained breakdown of PaintAndPresent, piece by piece.
+ *
+ * What is known (measured in a race). The game profile measures the time the thread that feeds the
+ * GPU spends inside Presenter::RefreshGuestOutput after the refresh call returns (the "after"
+ * column): 5.13 / 6.80 / 7.59 / 13.15 / 12.61 / 12.19 / 12.93 / 13.92 / 9.31 / ... / 5.54 / 6.82 ms
+ * in the reports over ten minutes of play; mean ~8.6 ms. While the thread is there it is not
+ * recording the next frame, and that is why the GPU sits idle for 7.81 ms (measured gap) even though
+ * its work (32.62 ms real) does fit in 33.3.
+ *
+ * That "after" is almost entirely PaintAndPresentImpl, and which piece takes the time was unknown.
+ * The only thing ruled out is acquisition: the anticipated one succeeds 5999 times out of 6000, so
+ * vkAcquireNextImageKHR with a wait is practically never called, and even so the frame did not
+ * improve (38.78 -> 39.08) and the gap grew (6.73 -> 7.81).
+ *
+ * Suspects, in order of cost according to the code:
+ *   1. vkQueuePresentKHR. Mesa's common WSI opens the present with a throttle: WaitForFences (fence
+ *      of the last present of that image, infinite wait) and then ResetFences (Mesa
+ *      src/vulkan/wsi/wsi_common.c, wsi_common_queue_present). With three images that waits for the
+ *      frame from three frames ago. Besides, the Horizon backend (wsi_common_switch.c,
+ *      wsi_switch_swapchain_queue_present) blocks on the CPU with another WaitForFences if it cannot
+ *      get a native NvMultiFence out of the kickoff.
+ *   2. AwaitSubmissionCompletion(current - kSubmissionCount) on entry. Tried with 4 instead of 3:
+ *      the gap got worse (5.65 -> 5.85), so it does not look like the bulk.
+ *   3. vkResetCommandPool, the recording and the vkQueueSubmit of the paint: microseconds in theory.
+ *
+ * How it is measured. The pieces are chained: the end mark of one is the start mark of the next,
+ * from the first line of the function to the last. So the sum of the pieces is exactly the total and
+ * no time can escape through an unmeasured gap. It is dumped every 600 frames, like the anticipated
+ * acquisition, with the mean and the worst of each piece.
+ *
+ * Cost when not in use: none. The switch is read only once and, when off, the clock is not read even
+ * once. When on it is 13 steady_clock reads per frame; on Horizon that is the system counter
+ * (armGetSystemTick, no syscall): on the order of 1 us out of 39,000.
+ */
+REXCVAR_DEFINE_BOOL(present_painted_profile, REX_PRESENT_PAINTED_DEFAULT_PROFILE, "UI/Presenter",
+                    "Measure piece by piece the time the painting thread spends inside "
+                    "PaintAndPresent (wait for the old submission, pool reset, acquisition, mailbox, "
+                    "recording, queue locks, vkQueueSubmit and vkQueuePresentKHR) and dump it "
+                    "every 600 frames. When off it costs nothing")
+    .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
+
+/*
+ * Dropping the empty submission of every frame (present_sealed_lazy_refresh).
+ *
+ * What there was. At the end of every RefreshGuestOutputImpl a vkQueueSubmit without a single command
+ * (0 command buffers, only a fence) sealed the refresh work: that way it was known at which point of
+ * the queue the game's output image had been left. That is a whole submission per frame, on a single
+ * queue (Maxwell: NVK only exposes one graphics queue), and on this machine every submission costs:
+ * splitting the scene into two submissions made the gap 3.61 ms worse. On top of that it paid for the
+ * queue lock (kChunkRefreshPadlock) and a vkResetFences per frame inside
+ * AcquireFenceToAdvanceSubmission, all of it inside the "after" the game profile measures, with
+ * the ring thread stopped instead of recording the next frame.
+ *
+ * What it was for. A single thing: not destroying the guest image while the GPU is still using it.
+ * The index it produced is only read in two places, both of them destruction:
+ *   1. RefreshGuestOutputImpl itself, when the frontbuffer size changes and the image has to be
+ *      dropped (never during a race; only when the video mode changes);
+ *   2. the tracker's Shutdown in ~VulkanPresenter.
+ * That is: one submission per frame, forever, for a case that almost never happens.
+ *
+ * What is done with the switch on. Nothing per frame, only a mark that there are unsealed refreshes.
+ * The seal (the same empty submission as before, plus the wait on its fence) is done lazily, in those
+ * two destruction places, right before releasing the image. Since the queue is unique, that seal
+ * covers everything submitted up to that point, so it is more conservative than the per-image fence
+ * (it honors the case in the comment above: even if the refresh returns false, it may have submitted
+ * commands that touch the image).
+ *
+ * Off, it behaves exactly as before, per-image fence included.
+ */
+// Off as a precaution. A build that broke the image also carried this change; the culprit identified
+// was the sky deferral, but this one touches output synchronization, so it was turned off to return
+// to known ground.
+REXCVAR_DEFINE_BOOL(present_sealed_lazy_refresh, false, "UI/Presenter",
+                    "Remove the empty vkQueueSubmit that was done on every refresh of the game "
+                    "output and seal only when that image has to be destroyed (resize or "
+                    "shutdown). When off it goes back to one submission per frame")
+    .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
 
 namespace rex {
 namespace ui {
@@ -121,6 +267,143 @@ namespace shaders {
 #include "../shaders/vulkan_spirv/guest_output_triangle_strip_rect_vs.h"
 }  // namespace shaders
 
+namespace {
+
+// Fine-grained breakdown of PaintAndPresentImpl. See the present_painted_profile comment.
+// The pieces are in execution order and chained, so their sum is the total.
+enum PaintedChunk : size_t {
+  kChunkWaitOldSend,  // AwaitSubmissionCompletion(actual - kSubmissionCount)
+  kChunkResetPool,           // vkResetCommandPool + vkBeginCommandBuffer
+  kChunkAcquire,            // the image: the anticipated one (free) or vkAcquireNextImageKHR with a wait
+  kChunkMailbox,               // ConsumeGuestOutput: the lock of the game output mailbox
+  /*
+   * `record` takes 12.24 ms on average on the ring thread, which has CPU to spare, with peaks
+   * of 78.67. It is about twenty Vulkan calls: they should take microseconds. Since it is not
+   * preemption, there is a wait in there, and to find which one the stretch is split into four.
+   */
+  kChunkRecordDescriptor,    // the vkUpdateDescriptorSets of the game image
+  kChunkRecordIntermediate,   // create/recreate intermediate images and their framebuffers
+  /*
+   * And `effects` takes all of `record` (mean 5.9-38.5 ms, peaks of 103). It is split in two:
+   * the composition pipeline (check / wait / destroy / create) and the actual recording. The
+   * first should be zero except when the chain format changes.
+   */
+  kChunkRecordPipeline,       // the final effect pipeline: wait + vkCreateGraphicsPipelines
+  kChunkRecordEffects,       // the effect passes and the composition quad
+  kChunkRecord,              // the rest until vkEndCommandBuffer
+  kChunkPrepareSend,       // closing the UI setup buffer and AcquireFenceToAdvance...
+  kChunkPadlockSend,        // AcquireQueue before the paint vkQueueSubmit
+  kChunkSend,              // the paint vkQueueSubmit calls and closing their fences
+  kChunkPadlockPresent,    // AcquireQueue before vkQueuePresentKHR
+  kChunkPresent,           // vkQueuePresentKHR
+  kChunkAnticipate,           // vkAcquireNextImageKHR with timeout 0 for the next frame
+  kChunkClosing,              // the rest until the function returns
+  kChunksOfPaint,           // up to here, and only up to here, they add up to the PaintAndPresent total
+
+  // And these two belong to RefreshGuestOutputImpl, which runs right before on the same thread and
+  // also falls inside the "after" the game profile measures. Nothing else measures them.
+  // With present_sealed_lazy_refresh on, these two must read 0.00 in the report (the empty
+  // submission is no longer made per frame, only when the image is destroyed). If they show a value,
+  // lazy sealing is off or something is dropping images every frame.
+  kChunkRefreshPadlock = kChunksOfPaint,  // AcquireQueue for the refresh fence
+  kChunkRefreshSend,                     // empty vkQueueSubmit that signals that fence
+  kPaintedChunks,
+};
+
+// Only the painting thread touches these, and there are never two at once (paint_mode_mutex_
+// guarantees it), so no atomics or locks are needed.
+uint64_t g_painted_ns[kPaintedChunks] = {};
+uint64_t g_painted_ns_worst[kPaintedChunks] = {};
+uint64_t g_painted_frames = 0;
+/*
+ * Times the final effect pipeline was created in these 600 frames. It must be 1 in the first
+ * report and 0 in all the others. If it says 600, the swapchain_format bug is back.
+ */
+uint64_t g_painted_redone_pipelines = 0;
+
+// The switch is read only once, on the first painted frame (with the configuration already
+// loaded). When off, not a single clock read.
+bool PaintedActiveProfile() {
+  static const bool active = REXCVAR_GET(present_painted_profile);
+  return active;
+}
+
+// Like the one above, read only once (on the first refresh, with the configuration already loaded)
+// so the hot path queries nothing. See present_sealed_lazy_refresh.
+bool SealedLazyActive() {
+  static const bool active = REXCVAR_GET(present_sealed_lazy_refresh);
+  return active;
+}
+
+uint64_t PaintedNow() {
+  if (!PaintedActiveProfile()) {
+    return 0;
+  }
+  return uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                      std::chrono::steady_clock::now().time_since_epoch())
+                      .count());
+}
+
+// Closes the piece that ends here and returns the mark the next one starts with.
+uint64_t PaintedSpan(size_t chunk, uint64_t from) {
+  if (!PaintedActiveProfile()) {
+    return 0;
+  }
+  const uint64_t now = PaintedNow();
+  const uint64_t ns = now > from ? now - from : 0;
+  g_painted_ns[chunk] += ns;
+  g_painted_ns_worst[chunk] = std::max(g_painted_ns_worst[chunk], ns);
+  return now;
+}
+
+void PaintedDumpIfTouches(uint32_t sends_in_flight) {
+  if (!PaintedActiveProfile() || ++g_painted_frames % 600 != 0) {
+    return;
+  }
+  uint64_t sum = 0;
+  for (size_t i = 0; i < kChunksOfPaint; ++i) {
+    sum += g_painted_ns[i];
+  }
+  const auto media = [](uint64_t ns) { return double(ns) / 1e6 / 600.0; };
+  const auto worst = [](uint64_t ns) { return double(ns) / 1e6; };
+  REXLOG_INFO(
+      "[presenter] PaintAndPresent breakdown, 600 frames (mean/worst in ms): "
+      "wait for the send from {} ago {:.2f}/{:.2f} | pool reset {:.2f}/{:.2f} | "
+      "acquire {:.2f}/{:.2f} | mailbox {:.2f}/{:.2f} | descriptor {:.2f}/{:.2f} | intermediates {:.2f}/{:.2f} | pipeline {:.2f}/{:.2f} (rebuilt {} times) | effects {:.2f}/{:.2f} | record {:.2f}/{:.2f} | "
+      "prepare the submit {:.2f}/{:.2f} | queue lock {:.2f}/{:.2f} | "
+      "vkQueueSubmit {:.2f}/{:.2f} | present lock {:.2f}/{:.2f} | "
+      "vkQueuePresentKHR {:.2f}/{:.2f} | early {:.2f}/{:.2f} | close {:.2f}/{:.2f} "
+      "|| TOTAL {:.2f} || and before that, in the refresh: lock {:.2f}/{:.2f}, "
+      "empty vkQueueSubmit {:.2f}/{:.2f}",
+      sends_in_flight, media(g_painted_ns[kChunkWaitOldSend]),
+      worst(g_painted_ns_worst[kChunkWaitOldSend]), media(g_painted_ns[kChunkResetPool]),
+      worst(g_painted_ns_worst[kChunkResetPool]), media(g_painted_ns[kChunkAcquire]),
+      worst(g_painted_ns_worst[kChunkAcquire]), media(g_painted_ns[kChunkMailbox]),
+      worst(g_painted_ns_worst[kChunkMailbox]), media(g_painted_ns[kChunkRecordDescriptor]),
+      worst(g_painted_ns_worst[kChunkRecordDescriptor]), media(g_painted_ns[kChunkRecordIntermediate]),
+      worst(g_painted_ns_worst[kChunkRecordIntermediate]), media(g_painted_ns[kChunkRecordPipeline]),
+      worst(g_painted_ns_worst[kChunkRecordPipeline]), g_painted_redone_pipelines,
+      media(g_painted_ns[kChunkRecordEffects]),
+      worst(g_painted_ns_worst[kChunkRecordEffects]), media(g_painted_ns[kChunkRecord]),
+      worst(g_painted_ns_worst[kChunkRecord]), media(g_painted_ns[kChunkPrepareSend]),
+      worst(g_painted_ns_worst[kChunkPrepareSend]), media(g_painted_ns[kChunkPadlockSend]),
+      worst(g_painted_ns_worst[kChunkPadlockSend]), media(g_painted_ns[kChunkSend]),
+      worst(g_painted_ns_worst[kChunkSend]), media(g_painted_ns[kChunkPadlockPresent]),
+      worst(g_painted_ns_worst[kChunkPadlockPresent]), media(g_painted_ns[kChunkPresent]),
+      worst(g_painted_ns_worst[kChunkPresent]), media(g_painted_ns[kChunkAnticipate]),
+      worst(g_painted_ns_worst[kChunkAnticipate]), media(g_painted_ns[kChunkClosing]),
+      worst(g_painted_ns_worst[kChunkClosing]), media(sum),
+      media(g_painted_ns[kChunkRefreshPadlock]), worst(g_painted_ns_worst[kChunkRefreshPadlock]),
+      media(g_painted_ns[kChunkRefreshSend]), worst(g_painted_ns_worst[kChunkRefreshSend]));
+  for (size_t i = 0; i < kPaintedChunks; ++i) {
+    g_painted_ns[i] = 0;
+    g_painted_ns_worst[i] = 0;
+  }
+  g_painted_redone_pipelines = 0;
+}
+
+}  // namespace
+
 VulkanPresenter::PaintContext::Submission::~Submission() {
   const VulkanDevice::Functions& dfn = vulkan_device_->functions();
   const VkDevice device = vulkan_device_->device();
@@ -134,6 +417,9 @@ VulkanPresenter::PaintContext::Submission::~Submission() {
   }
   if (acquire_semaphore_ != VK_NULL_HANDLE) {
     dfn.vkDestroySemaphore(device, acquire_semaphore_, nullptr);
+  }
+  if (acquire_fence_ != VK_NULL_HANDLE) {
+    dfn.vkDestroyFence(device, acquire_fence_, nullptr);
   }
 }
 
@@ -157,6 +443,15 @@ bool VulkanPresenter::PaintContext::Submission::Initialize() {
     REXLOG_ERROR(
         "VulkanPresenter: Failed to create a swapchain image presentation "
         "semaphore");
+    return false;
+  }
+  // Acquire fence for present_wait_acquisition_in_cpu (unsignaled).
+  VkFenceCreateInfo fence_create_info;
+  fence_create_info.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
+  fence_create_info.pNext = nullptr;
+  fence_create_info.flags = 0;
+  if (dfn.vkCreateFence(device, &fence_create_info, nullptr, &acquire_fence_) != VK_SUCCESS) {
+    REXLOG_ERROR("VulkanPresenter: could not create the acquisition fence");
     return false;
   }
 
@@ -190,6 +485,16 @@ bool VulkanPresenter::PaintContext::Submission::Initialize() {
 }
 
 VulkanPresenter::~VulkanPresenter() {
+  /*
+   * First of all, stop the presentation thread.
+   *
+   * That thread calls PaintAndPresentImpl, which is ours. As soon as the body of this destructor
+   * starts running, this object stops being a valid VulkanPresenter, and by the time ~Presenter() is
+   * reached the implementation it would call no longer exists. So it is stopped and joined here,
+   * before touching anything at all. It is idempotent; ~Presenter() repeats it just in case.
+   */
+  ShutdownPaintThread();
+
   // Destroy the swapchain after its images are not used for drawing anymore.
   // This is a confusing part in Vulkan, as vkQueuePresentKHR doesn't signal a
   // fence clearly indicating when it's safe to destroy a swapchain, so we
@@ -206,6 +511,13 @@ VulkanPresenter::~VulkanPresenter() {
   // From most likely the latest to most likely the earliest to be signaled, so
   // just one sleep will likely be needed.
   ui_submission_tracker_.Shutdown();
+  /*
+   * With lazy sealing, the refresh fence is not armed on every frame, so the Shutdown below would
+   * have nothing to wait for. It is sealed and waited for now, before the guest images are destroyed
+   * (they are members of this class and go away right after this body). With the switch off this does
+   * nothing: there is nothing unsealed.
+   */
+  SealRefreshesAndWait();
   guest_output_image_refresher_submission_tracker_.Shutdown();
 #if defined(REX_HAS_FIDELITYFX_RUNTIME) && REX_HAS_FIDELITYFX_RUNTIME
   DestroyTemporalUpscalerContext();
@@ -444,6 +756,11 @@ Surface::TypeFlags VulkanPresenter::GetSurfaceTypesSupportedByInstance(
 #if REX_PLATFORM_MAC
   if (instance_extensions.ext_EXT_metal_surface) {
     type_flags |= Surface::kTypeFlag_CAMetalLayer;
+  }
+#endif
+#if REX_PLATFORM_SWITCH
+  if (instance_extensions.ext_NN_vi_surface) {
+    type_flags |= Surface::kTypeFlag_ViNWindow;
   }
 #endif
   return type_flags;
@@ -858,6 +1175,27 @@ VulkanPresenter::ConnectOrReconnectPaintingToSurfaceFromUIThread(Surface& new_su
             instance, &surface_create_info, nullptr, &paint_context_.vulkan_surface);
       } break;
 #endif
+#if REX_PLATFORM_SWITCH
+      case Surface::kTypeIndex_ViNWindow: {
+        auto& vi_surface = static_cast<const ViNWindowSurface&>(new_surface);
+        // Nothing is registered with the NWindow before its first swapchain,
+        // the only point where libnx accepts new dimensions. Later resizes go
+        // through oldSwapchain, and the WSI resizes the NWindow itself.
+        Result dimensions_result =
+            nwindowSetDimensions(vi_surface.window(), new_surface_width, new_surface_height);
+        if (R_FAILED(dimensions_result)) {
+          REXLOG_WARN("VulkanPresenter: nwindowSetDimensions({}x{}) failed: 0x{:08X}",
+                      new_surface_width, new_surface_height, dimensions_result);
+        }
+        VkViSurfaceCreateInfoNN surface_create_info;
+        surface_create_info.sType = VK_STRUCTURE_TYPE_VI_SURFACE_CREATE_INFO_NN;
+        surface_create_info.pNext = nullptr;
+        surface_create_info.flags = 0;
+        surface_create_info.window = vi_surface.window();
+        vulkan_surface_create_result = ifn.vkCreateViSurfaceNN(
+            instance, &surface_create_info, nullptr, &paint_context_.vulkan_surface);
+      } break;
+#endif
       default:
         assert_unhandled_case(surface_type);
         REXLOG_ERROR(
@@ -961,6 +1299,21 @@ VulkanPresenter::ConnectOrReconnectPaintingToSurfaceFromUIThread(Surface& new_su
         render_pass_attachment.loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR;
   }
 
+  // The anticipated acquisition semaphores, one more than Submissions (see presenter.h). They are
+  // created once and survive swapchain recreation; what does have to be invalidated here is the
+  // anticipated image, because it belonged to the old chain.
+  {
+    VkSemaphoreCreateInfo info{};
+    info.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO;
+    for (VkSemaphore& sem : paint_context_.early_semaphores) {
+      if (sem == VK_NULL_HANDLE && dfn.vkCreateSemaphore(device, &info, nullptr, &sem) != VK_SUCCESS) {
+        sem = VK_NULL_HANDLE;  // without it, there is simply no anticipation
+      }
+    }
+    paint_context_.early_valid = false;
+    paint_context_.early_next = 0;
+  }
+
   // Get the swapchain images.
   paint_context_.swapchain_images.clear();
   VkResult swapchain_images_get_result;
@@ -1044,6 +1397,46 @@ void VulkanPresenter::DisconnectPaintingFromSurfaceFromUIThreadImpl() {
   paint_context_.DestroySwapchainAndVulkanSurface();
 }
 
+void VulkanPresenter::SealRefreshesAndWait() {
+  if (!refreshes_no_seal_.exchange(false, std::memory_order_relaxed)) {
+    // Nothing is unsealed: either there has been no refresh since the last seal, or lazy sealing is
+    // off and every refresh already carried its own fence.
+    return;
+  }
+  /*
+   * It is the same empty submission as always, but paid only here. The queue is unique (Maxwell: NVK
+   * only exposes one graphics queue), so its fence covers everything submitted earlier in submission
+   * order, refreshes included:
+   * "Fence signal operations that are defined by vkQueueSubmit additionally include in the first
+   *  synchronization scope all commands that occur earlier in submission order."
+   * The queue lock is released before waiting on the fence: waiting with the lock held would block
+   * the painting thread for no reason.
+   */
+  const VulkanDevice::Functions& dfn = vulkan_device_->functions();
+  uint64_t profile = PaintedNow();
+  {
+    VulkanSubmissionTracker::FenceAcquisition fence_acqusition(
+        guest_output_image_refresher_submission_tracker_.AcquireFenceToAdvanceSubmission());
+    {
+      const VulkanDevice::Queue::Acquisition queue_acquisition =
+          vulkan_device_->AcquireQueue(vulkan_device_->queue_family_graphics_compute(), 0);
+      profile = PaintedSpan(kChunkRefreshPadlock, profile);
+      if (dfn.vkQueueSubmit(queue_acquisition.queue(), 0, nullptr, fence_acqusition.fence()) !=
+          VK_SUCCESS) {
+        // Same as before: the refresh commands will still run, but this fence stays
+        // unsignaled and there is nothing to wait for. It is reported because here it is
+        // not a per-frame case but the seal that protects the image destruction.
+        REXLOG_ERROR("VulkanPresenter: Failed to submit the guest output refresh sealing fence");
+        fence_acqusition.SubmissionSucceededSignalFailed();
+      }
+    }
+    PaintedSpan(kChunkRefreshSend, profile);
+  }
+  // Now outside the fence scope, which on closing left it in the tracker's pending list with this
+  // submission's index: AwaitAll waits for exactly that one.
+  guest_output_image_refresher_submission_tracker_.AwaitAllSubmissionsCompletion();
+}
+
 bool VulkanPresenter::RefreshGuestOutputImpl(
     uint32_t mailbox_index, uint32_t frontbuffer_width, uint32_t frontbuffer_height,
     std::function<bool(GuestOutputRefreshContext& context)> refresher, bool& is_8bpc_out_ref) {
@@ -1060,8 +1453,18 @@ bool VulkanPresenter::RefreshGuestOutputImpl(
   GuestOutputImageInstance& image_instance = guest_output_images_[mailbox_index];
   if (image_instance.image && (image_instance.image->extent().width != frontbuffer_width ||
                                image_instance.image->extent().height != frontbuffer_height)) {
-    guest_output_image_refresher_submission_tracker_.AwaitSubmissionCompletion(
-        image_instance.last_refresher_submission);
+    if (SealedLazyActive()) {
+      /*
+       * With lazy sealing, this is where the empty submission is paid: only when the frontbuffer
+       * changes size and the image has to be dropped. It seals everything submitted to the queue up
+       * to this point, which includes the refreshes of this image (the queue is unique), so it covers
+       * the same as the per-image fence and more.
+       */
+      SealRefreshesAndWait();
+    } else {
+      guest_output_image_refresher_submission_tracker_.AwaitSubmissionCompletion(
+          image_instance.last_refresher_submission);
+    }
     image_instance.image.reset();
   }
   if (!image_instance.image) {
@@ -1084,23 +1487,38 @@ bool VulkanPresenter::RefreshGuestOutputImpl(
   // some commands referencing the image. It's better to put an excessive
   // signal and wait slightly longer, for nothing important, while shutting down
   // than to destroy the image while it's still in use.
-  image_instance.last_refresher_submission =
-      guest_output_image_refresher_submission_tracker_.GetCurrentSubmission();
-  // No need to make the refresher signal the fence by itself - signal it here
-  // instead to have more control:
-  // "Fence signal operations that are defined by vkQueueSubmit additionally
-  //  include in the first synchronization scope all commands that occur earlier
-  //  in submission order."
-  const VulkanDevice::Functions& dfn = vulkan_device_->functions();
-  {
+  if (SealedLazyActive()) {
+    /*
+     * Nothing is submitted per frame; it only records that there are unsealed refresh commands. It
+     * is recorded also when the refresh returned false, which is exactly the case in the comment
+     * above: even if it failed, it may have submitted commands that touch the image. The real seal
+     * (the same empty submission, plus its wait) is in SealRefreshesAndWait, which is called in
+     * the only two places where the image can be destroyed.
+     */
+    refreshes_no_seal_.store(true, std::memory_order_relaxed);
+  } else {
+    image_instance.last_refresher_submission =
+        guest_output_image_refresher_submission_tracker_.GetCurrentSubmission();
+    // No need to make the refresher signal the fence by itself - signal it here
+    // instead to have more control:
+    // "Fence signal operations that are defined by vkQueueSubmit additionally
+    //  include in the first synchronization scope all commands that occur earlier
+    //  in submission order."
+    const VulkanDevice::Functions& dfn = vulkan_device_->functions();
+    // This empty submit comes right after the refresh call and inside the "after" the game
+    // profile measures, and nothing else measured it. See the present_painted_profile comment; off,
+    // it costs nothing.
+    uint64_t profile = PaintedNow();
     VulkanSubmissionTracker::FenceAcquisition fence_acqusition(
         guest_output_image_refresher_submission_tracker_.AcquireFenceToAdvanceSubmission());
     const VulkanDevice::Queue::Acquisition queue_acquisition =
         vulkan_device_->AcquireQueue(vulkan_device_->queue_family_graphics_compute(), 0);
+    profile = PaintedSpan(kChunkRefreshPadlock, profile);
     if (dfn.vkQueueSubmit(queue_acquisition.queue(), 0, nullptr, fence_acqusition.fence()) !=
         VK_SUCCESS) {
       fence_acqusition.SubmissionSucceededSignalFailed();
     }
+    PaintedSpan(kChunkRefreshSend, profile);
   }
 
   return refresher_succeeded;
@@ -1140,12 +1558,21 @@ VkSwapchainKHR VulkanPresenter::PaintContext::CreateSwapchainForVulkanSurface(
   // create until the surface becomes smaller).
   VkExtent2D max_framebuffer_extent = util::GetMax2DFramebufferExtent(vulkan_device->properties());
   VkExtent2D image_extent;
+#if REX_PLATFORM_SWITCH
+  // The VI surface reports the NWindow's current dimensions as both the
+  // minimum and the maximum, so clamping would pin a resize to the old size.
+  // Measured on console (vimodo): creating the new swapchain at the requested
+  // size with oldSwapchain succeeds and the WSI resizes the NWindow itself.
+  image_extent.width = std::min(width, max_framebuffer_extent.width);
+  image_extent.height = std::min(height, max_framebuffer_extent.height);
+#else
   image_extent.width = std::min(std::max(std::min(width, max_framebuffer_extent.width),
                                          surface_capabilities.minImageExtent.width),
                                 surface_capabilities.maxImageExtent.width);
   image_extent.height = std::min(std::max(std::min(height, max_framebuffer_extent.height),
                                           surface_capabilities.minImageExtent.height),
                                  surface_capabilities.maxImageExtent.height);
+#endif
   if (!image_extent.width || !image_extent.height ||
       image_extent.width > max_framebuffer_extent.width ||
       image_extent.height > max_framebuffer_extent.height) {
@@ -1221,8 +1648,8 @@ VkSwapchainKHR VulkanPresenter::PaintContext::CreateSwapchainForVulkanSurface(
     // specification violation).
     surface_formats.clear();
   }
-#if REX_PLATFORM_ANDROID
-  // Android uses R8G8B8A8.
+#if REX_PLATFORM_ANDROID || REX_PLATFORM_SWITCH
+  // Android and the Switch NWindow use R8G8B8A8 (NVK lists it first there).
   static const VkFormat kFormat8888Primary = VK_FORMAT_R8G8B8A8_UNORM;
   static const VkFormat kFormat8888Secondary = VK_FORMAT_B8G8R8A8_UNORM;
 #else
@@ -1322,8 +1749,24 @@ VkSwapchainKHR VulkanPresenter::PaintContext::CreateSwapchainForVulkanSurface(
   swapchain_create_info.pNext = nullptr;
   swapchain_create_info.flags = 0;
   swapchain_create_info.surface = surface;
+  /*
+   * One more image in the chain.
+   *
+   * Measured on the console: the ring thread (the one that records and feeds the GPU) spent 21.1 ms per
+   * frame inside presentation, and the GPU, already finished, sat idle for 6.02 ms of wall time waiting
+   * for it. That block is vkAcquireNextImageKHR with an infinite wait: there is no free image because
+   * the compositor still holds all three.
+   *
+   * With four, while the compositor shows one and has another queued, two are left for us and
+   * acquisition stops blocking in the normal case. It costs one 1280x720x4 = 3.5 MB image of video
+   * memory (not part of the 3185/3189 MB of the guest, which is something else). The Horizon WSI clamps
+   * the request to three images (see docs/platform-notes.md, Presentation).
+   *
+   * The alternative, acquiring the next frame's image in advance, pays off more; it is implemented
+   * below (acquisition with a zero timeout after presenting).
+   */
   swapchain_create_info.minImageCount =
-      std::max(kSubmissionCount, surface_capabilities.minImageCount);
+      std::max(kSubmissionCount + 1, surface_capabilities.minImageCount);
   if (surface_capabilities.maxImageCount) {
     swapchain_create_info.minImageCount =
         std::min(swapchain_create_info.minImageCount, surface_capabilities.maxImageCount);
@@ -1410,12 +1853,32 @@ VkSwapchainKHR VulkanPresenter::PaintContext::CreateSwapchainForVulkanSurface(
     REXLOG_ERROR("VulkanPresenter: Failed to create a swapchain");
     return VK_NULL_HANDLE;
   }
+  // The mode with its name. The whole frame pacing depends on it, and a bare number in the log
+  // (2 = FIFO) cannot be understood at a glance.
+  const char* name_mode = "unknown";
+  switch (swapchain_create_info.presentMode) {
+    case VK_PRESENT_MODE_IMMEDIATE_KHR:
+      name_mode = "IMMEDIATE (interval 0)";
+      break;
+    case VK_PRESENT_MODE_MAILBOX_KHR:
+      name_mode = "MAILBOX";
+      break;
+    case VK_PRESENT_MODE_FIFO_KHR:
+      name_mode = "FIFO (vsync)";
+      break;
+    case VK_PRESENT_MODE_FIFO_RELAXED_KHR:
+      name_mode = "FIFO_RELAXED";
+      break;
+    default:
+      break;
+  }
   REXLOG_INFO(
       "VulkanPresenter: Created {}x{} swapchain with format {}, color space "
-      "{}, presentation mode {}",
+      "{}, presentation mode {} ({}), {} images requested",
       swapchain_create_info.imageExtent.width, swapchain_create_info.imageExtent.height,
       uint32_t(swapchain_create_info.imageFormat), uint32_t(swapchain_create_info.imageColorSpace),
-      uint32_t(swapchain_create_info.presentMode));
+      uint32_t(swapchain_create_info.presentMode), name_mode,
+      swapchain_create_info.minImageCount);
 
   present_queue_family_out = queue_family_index_present;
   image_format_out = swapchain_create_info.imageFormat;
@@ -1446,6 +1909,14 @@ VkSwapchainKHR VulkanPresenter::PaintContext::PrepareForSwapchainRetirement() {
 }
 
 void VulkanPresenter::PaintContext::DestroySwapchainAndVulkanSurface() {
+  // The anticipated acquisition semaphores. Nothing is in flight here anymore.
+  for (VkSemaphore& sem : early_semaphores) {
+    if (sem != VK_NULL_HANDLE) {
+      vulkan_device->functions().vkDestroySemaphore(vulkan_device->device(), sem, nullptr);
+      sem = VK_NULL_HANDLE;
+    }
+  }
+  early_valid = false;
   VkSwapchainKHR old_swapchain = PrepareForSwapchainRetirement();
   if (old_swapchain != VK_NULL_HANDLE) {
     vulkan_device->functions().vkDestroySwapchainKHR(vulkan_device->device(), old_swapchain,
@@ -1529,6 +2000,9 @@ bool VulkanPresenter::GuestOutputImage::Initialize() {
 }
 
 Presenter::PaintResult VulkanPresenter::PaintAndPresentImpl(bool execute_ui_drawers) {
+  // First mark of the fine-grained breakdown. With the switch off this is just a bool.
+  uint64_t profile = PaintedNow();
+
   // Begin the submission in place of the one not currently potentially used on
   // the GPU.
   uint64_t current_paint_submission_index =
@@ -1538,6 +2012,7 @@ Presenter::PaintResult VulkanPresenter::PaintAndPresentImpl(bool execute_ui_draw
     paint_context_.submission_tracker.AwaitSubmissionCompletion(current_paint_submission_index -
                                                                 paint_submission_count);
   }
+  profile = PaintedSpan(kChunkWaitOldSend, profile);
   const PaintContext::Submission& paint_submission =
       *paint_context_.submissions[current_paint_submission_index % paint_submission_count];
 
@@ -1566,12 +2041,36 @@ Presenter::PaintResult VulkanPresenter::PaintAndPresentImpl(bool execute_ui_draw
   }
   // vkResetCommandPool resets from both initial and recording states, still
   // safe to return early from this function in case of an error.
+  profile = PaintedSpan(kChunkResetPool, profile);
 
   VkSemaphore acquire_semaphore = paint_submission.acquire_semaphore();
+#if REX_PLATFORM_SWITCH
+  const bool acquisition_in_cpu = REXCVAR_GET(present_wait_acquisition_in_cpu);
+#else
+  const bool acquisition_in_cpu = false;
+#endif
+  const VkFence acquire_fence = paint_submission.acquire_fence();
+  {
+    static std::atomic<bool> recorded{false};
+    if (!recorded.exchange(true)) {  // every test switch logs its value
+      REXLOG_INFO("[presenter] acquisition waited on the CPU (present_wait_acquisition_in_cpu) = {}",
+                  acquisition_in_cpu ? "SI" : "no");
+    }
+  }
   uint32_t swapchain_image_index;
-  VkResult acquire_result =
-      dfn.vkAcquireNextImageKHR(device, paint_context_.swapchain, UINT64_MAX, acquire_semaphore,
-                                VK_NULL_HANDLE, &swapchain_image_index);
+  VkResult acquire_result = VK_SUCCESS;
+  if (paint_context_.early_valid && !acquisition_in_cpu) {
+    // It was already requested when presenting the previous frame and it was ready. Zero wait.
+    swapchain_image_index = paint_context_.early_image;
+    acquire_semaphore = paint_context_.early_semaphore;
+    paint_context_.early_valid = false;
+    ++paint_context_.early_hits;
+  } else {
+    ++paint_context_.early_failures;
+    acquire_result = dfn.vkAcquireNextImageKHR(
+        device, paint_context_.swapchain, UINT64_MAX, acquisition_in_cpu ? VK_NULL_HANDLE : acquire_semaphore,
+        acquisition_in_cpu ? acquire_fence : VK_NULL_HANDLE, &swapchain_image_index);
+  }
   switch (acquire_result) {
     case VK_SUCCESS:
     case VK_SUBOPTIMAL_KHR:
@@ -1594,6 +2093,24 @@ Presenter::PaintResult VulkanPresenter::PaintAndPresentImpl(bool execute_ui_draw
       REXLOG_ERROR("VulkanPresenter: Failed to acquire the swapchain image");
       return PaintResult::kNotPresented;
   }
+  if (acquisition_in_cpu) {
+    // Here, on the presenter thread and without the queue lock, instead of inside the GPU channel.
+    const auto before = std::chrono::steady_clock::now();
+    dfn.vkWaitForFences(device, 1, &acquire_fence, VK_TRUE, UINT64_MAX);
+    dfn.vkResetFences(device, 1, &acquire_fence);
+    const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - before).count();
+    static uint64_t waits = 0;
+    static double ms_total = 0.0, ms_max = 0.0;
+    ++waits;
+    ms_total += ms;
+    ms_max = std::max(ms_max, ms);
+    if (waits % 600 == 0) {
+      REXLOG_INFO("[presenter] acquisition wait on the CPU: {} waits, mean {:.2f} ms, max {:.2f} ms",
+                  waits, ms_total / double(waits), ms_max);
+      ms_max = 0.0;
+    }
+  }
+  profile = PaintedSpan(kChunkAcquire, profile);
 
   // Non-zero extents needed for both the viewport (width must not be zero) and
   // the guest output rectangle.
@@ -1644,6 +2161,7 @@ Presenter::PaintResult VulkanPresenter::PaintAndPresentImpl(bool execute_ui_draw
     // the new reference or is exclusively owned by main target painting (and
     // multiple threads can't paint the main target at the same time).
   }
+  profile = PaintedSpan(kChunkMailbox, profile);
 
   if (guest_output_image) {
     VkExtent2D max_framebuffer_extent =
@@ -1717,6 +2235,7 @@ Presenter::PaintResult VulkanPresenter::PaintAndPresentImpl(bool execute_ui_draw
         guest_output_image_descriptor_write.pTexelBufferView = nullptr;
         dfn.vkUpdateDescriptorSets(device, 1, &guest_output_image_descriptor_write, 0, nullptr);
       }
+      profile = PaintedSpan(kChunkRecordDescriptor, profile);
 
       // Make sure intermediate textures of the needed size are available, and
       // unneeded intermediate textures are destroyed.
@@ -1807,6 +2326,7 @@ Presenter::PaintResult VulkanPresenter::PaintAndPresentImpl(bool execute_ui_draw
           }
         }
       }
+      profile = PaintedSpan(kChunkRecordIntermediate, profile);
 
       if (guest_output_flow.effect_count) {
         // Check if all the intermediate effects are supported by the
@@ -1840,10 +2360,25 @@ Presenter::PaintResult VulkanPresenter::PaintAndPresentImpl(bool execute_ui_draw
                 swapchain_effect, paint_context_.swapchain_render_pass);
             if (swapchain_effect_pipeline.swapchain_pipeline == VK_NULL_HANDLE) {
               guest_output_flow.effect_count = 0;
+            } else {
+              /*
+               * The `effects` hole. swapchain_format is declared in presenter.h as
+               * VK_FORMAT_UNDEFINED and nothing in the whole tree wrote it (it was only read
+               * here above). With the chain in format 37 (R8G8B8A8_UNORM), UNDEFINED != 37 was
+               * always true, so from the second frame on every paint did:
+               *   AwaitSubmissionCompletion -> vkWaitForFences(UINT64_MAX) on the GPU
+               *   vkDestroyPipeline + vkCreateGraphicsPipelines (without a VkPipelineCache)
+               * per frame, with the chain created only once in the whole session. Recording
+               * the format keeps the pipeline alive until the format really changes.
+               */
+              swapchain_effect_pipeline.swapchain_format =
+                  paint_context_.swapchain_render_pass_format;
+              ++g_painted_redone_pipelines;
             }
           }
         }
       }
+      profile = PaintedSpan(kChunkRecordPipeline, profile);
 
       if (guest_output_flow.effect_count) {
         // Actually draw the guest output.
@@ -2110,6 +2645,8 @@ Presenter::PaintResult VulkanPresenter::PaintAndPresentImpl(bool execute_ui_draw
   // anymore (this is done after various potential guest-output-related main
   // target submission tracker waits so the completed submission value is the
   // most actual).
+  profile = PaintedSpan(kChunkRecordEffects, profile);
+
   uint64_t completed_paint_submission =
       paint_context_.submission_tracker.UpdateAndGetCompletedSubmission();
   for (std::pair<uint64_t, std::shared_ptr<GuestOutputImage>>& guest_output_image_paint_ref :
@@ -2154,6 +2691,7 @@ Presenter::PaintResult VulkanPresenter::PaintAndPresentImpl(bool execute_ui_draw
   dfn.vkCmdEndRenderPass(draw_command_buffer);
 
   dfn.vkEndCommandBuffer(draw_command_buffer);
+  profile = PaintedSpan(kChunkRecord, profile);
 
   VkPipelineStageFlags acquire_semaphore_wait_stage = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
   VkCommandBuffer command_buffers[2];
@@ -2178,9 +2716,10 @@ Presenter::PaintResult VulkanPresenter::PaintAndPresentImpl(bool execute_ui_draw
   VkSubmitInfo submit_info;
   submit_info.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
   submit_info.pNext = nullptr;
-  submit_info.waitSemaphoreCount = 1;
-  submit_info.pWaitSemaphores = &acquire_semaphore;
-  submit_info.pWaitDstStageMask = &acquire_semaphore_wait_stage;
+  // With present_wait_acquisition_in_cpu the image is already available: no wait semaphore.
+  submit_info.waitSemaphoreCount = acquisition_in_cpu ? 0 : 1;
+  submit_info.pWaitSemaphores = acquisition_in_cpu ? nullptr : &acquire_semaphore;
+  submit_info.pWaitDstStageMask = acquisition_in_cpu ? nullptr : &acquire_semaphore_wait_stage;
   submit_info.commandBufferCount = command_buffer_count;
   submit_info.pCommandBuffers = command_buffers;
   submit_info.signalSemaphoreCount = 1;
@@ -2194,10 +2733,12 @@ Presenter::PaintResult VulkanPresenter::PaintAndPresentImpl(bool execute_ui_draw
     if (execute_ui_drawers) {
       ui_fence_acquisition = ui_submission_tracker_.AcquireFenceToAdvanceSubmission();
     }
+    profile = PaintedSpan(kChunkPrepareSend, profile);
     VkResult submit_result;
     {
       const VulkanDevice::Queue::Acquisition queue_acquisition =
           vulkan_device_->AcquireQueue(vulkan_device_->queue_family_graphics_compute(), 0);
+      profile = PaintedSpan(kChunkPadlockSend, profile);
       submit_result =
           dfn.vkQueueSubmit(queue_acquisition.queue(), 1, &submit_info, fence_acqusition.fence());
       if (ui_fence_acquisition.fence() != VK_NULL_HANDLE && submit_result == VK_SUCCESS) {
@@ -2226,6 +2767,7 @@ Presenter::PaintResult VulkanPresenter::PaintAndPresentImpl(bool execute_ui_draw
       return PaintResult::kNotPresentedConnectionOutdated;
     }
   }
+  profile = PaintedSpan(kChunkSend, profile);
 
   VkPresentInfoKHR present_info;
   present_info.sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR;
@@ -2240,8 +2782,54 @@ Presenter::PaintResult VulkanPresenter::PaintAndPresentImpl(bool execute_ui_draw
   {
     const VulkanDevice::Queue::Acquisition queue_acquisition =
         vulkan_device_->AcquireQueue(paint_context_.present_queue_family, 0);
+    profile = PaintedSpan(kChunkPadlockPresent, profile);
     present_result = dfn.vkQueuePresentKHR(queue_acquisition.queue(), &present_info);
+    profile = PaintedSpan(kChunkPresent, profile);
   }
+  /*
+   * Request the next frame's image right now, with a zero timeout.
+   *
+   * If the compositor has a free one we keep it and the next frame waits for nothing. If not,
+   * vkAcquireNextImageKHR returns VK_NOT_READY immediately and nothing at all happens: the next frame
+   * requests it with a wait, as always. That is why this cannot make the bad case worse, only the good
+   * case better.
+   *
+   * The semaphore has to be one of ours and not the Submission's: that one is waited on by its
+   * frame's submit and may still be in flight.
+   */
+  if ((present_result == VK_SUCCESS || present_result == VK_SUBOPTIMAL_KHR) && !acquisition_in_cpu &&
+      !paint_context_.early_valid) {
+    const uint32_t slot = paint_context_.early_next;
+    const VkSemaphore semaphore = paint_context_.early_semaphores[slot];
+    if (semaphore != VK_NULL_HANDLE) {
+      uint32_t early_index = 0;
+      const VkResult r = dfn.vkAcquireNextImageKHR(device, paint_context_.swapchain, 0, semaphore,
+                                                   VK_NULL_HANDLE, &early_index);
+      if (r == VK_SUCCESS || r == VK_SUBOPTIMAL_KHR) {
+        paint_context_.early_image = early_index;
+        paint_context_.early_semaphore = semaphore;
+        paint_context_.early_valid = true;
+        paint_context_.early_next =
+            (slot + 1) % uint32_t(paint_context_.early_semaphores.size());
+      }
+      // VK_NOT_READY or VK_TIMEOUT: there was no free image and the semaphore stays untouched. Nothing
+      // to clean up; the next frame will request it with a wait.
+    }
+  }
+  profile = PaintedSpan(kChunkAnticipate, profile);
+  {
+    static uint64_t last = 0;
+    const uint64_t total = paint_context_.early_hits + paint_context_.early_failures;
+    if (total >= last + 600) {
+      last = total;
+      REXLOG_INFO("[presenter] early acquisition: {} of {} frames without waiting ({:.1f} %)",
+                  paint_context_.early_hits, total,
+                  100.0 * double(paint_context_.early_hits) / double(total));
+    }
+  }
+  PaintedSpan(kChunkClosing, profile);
+  PaintedDumpIfTouches(PaintContext::kSubmissionCount);
+
   switch (present_result) {
     case VK_SUCCESS:
       return PaintResult::kPresented;

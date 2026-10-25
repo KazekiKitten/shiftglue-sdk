@@ -16,6 +16,11 @@
 
 #include <rex/ui/vulkan/instance.h>
 
+// This SDK enables VK_EXT_extended_dynamic_state3 (this fork's dynamic-state-3 patch). The
+// native renderer checks this marker to read Extensions::ext_EXT_extended_dynamic_state3 and its
+// three properties.
+#define REX_UI_VULKAN_DYNAMIC_STATE3 1
+
 namespace rex {
 namespace ui {
 namespace vulkan {
@@ -90,6 +95,8 @@ class VulkanDevice {
     VkSampleCountFlags sampledImageStencilSampleCounts =
         VK_SAMPLE_COUNT_1_BIT | VK_SAMPLE_COUNT_4_BIT;
     bool standardSampleLocations = false;
+    // sa2-nx: the native renderer draws guest lines lineWidth = render scale wide (wideLines).
+    float lineWidthRange[2] = {1.0f, 1.0f};
     VkDeviceSize optimalBufferCopyOffsetAlignment = 1;
     VkDeviceSize optimalBufferCopyRowPitchAlignment = 1;
     VkDeviceSize nonCoherentAtomSize = 256;
@@ -100,16 +107,27 @@ class VulkanDevice {
     bool geometryShader = false;
     bool tessellationShader = false;
     bool sampleRateShading = false;
+    bool wideLines = false;  // sa2-nx: lines wider than 1 (the native renderer's scaled render resolution)
     bool depthClamp = false;
     bool fillModeNonSolid = false;
     bool samplerAnisotropy = false;
     bool occlusionQueryPrecise = false;
+    bool pipelineStatisticsQuery = false;
     bool vertexPipelineStoresAndAtomics = false;
     bool fragmentStoresAndAtomics = false;
     bool shaderClipDistance = false;
     bool shaderCullDistance = false;
     bool sparseBinding = false;
     bool sparseResidencyBuffer = false;
+
+    // Features enabled for native shaders, if requested at initialization.
+    bool shaderInt64 = false;
+    bool shaderSampledImageArrayDynamicIndexing = false;
+    bool bufferDeviceAddress = false;
+    bool runtimeDescriptorArray = false;
+    bool descriptorBindingPartiallyBound = false;
+    bool descriptorBindingSampledImageUpdateAfterBind = false;
+    bool descriptorBindingUpdateUnusedWhilePending = false;
 
     // VK_KHR_sampler_mirror_clamp_to_edge (#15, promoted to 1.2)
 
@@ -168,6 +186,13 @@ class VulkanDevice {
     // VK_EXT_robustness2
 
     bool nullDescriptor = false;
+
+    // VK_EXT_extended_dynamic_state3 (#456). Only what the native renderer uses (dynamic blend
+    // enable, blend equation and color write mask).
+
+    bool extendedDynamicState3ColorBlendEnable = false;
+    bool extendedDynamicState3ColorBlendEquation = false;
+    bool extendedDynamicState3ColorWriteMask = false;
   };
 
   // Properties of the core API and enabled extensions, and enabled features.
@@ -199,6 +224,8 @@ class VulkanDevice {
     bool ext_1_3_KHR_maintenance4 = false;  // #414
     // Has optional features not implied by this being true.
     bool ext_1_3_KHR_dynamic_rendering = false;  // #55
+    // Native renderer (dynamic blending and color write masks).
+    bool ext_EXT_extended_dynamic_state3 = false;  // #456
   };
 
   const Extensions& extensions() const { return extensions_; }

@@ -33,6 +33,13 @@ constexpr memory::fourcc_t kAudioSaveSignature = memory::make_fourcc("XAUD");
 class AudioDriver;
 class XmaDecoder;
 
+// Hook before each audio frame requested from the game (robotic audio in the alley crashes): the app
+// can wait there until the game's audio server thread has its packet, instead of letting the frame go
+// out with that voice silent. Called by the Audio Worker thread right before the client callback, with
+// no game locks held. nullptr = none.
+using HookBeforeFrame = void (*)(size_t client_index);
+void SetHookBeforeFrame(HookBeforeFrame hook);
+
 class AudioSystem : public system::IAudioSystem {
  public:
   virtual ~AudioSystem();

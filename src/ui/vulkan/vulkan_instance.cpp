@@ -9,6 +9,7 @@
  * @modified    Tom Clay, 2026 - Adapted for ReXGlue runtime
  */
 
+#include <mutex>
 #include <sstream>
 #include <string>
 #include <unordered_map>
@@ -26,6 +27,17 @@
 #endif
 
 REXCVAR_DEFINE_BOOL(vulkan_log_debug_messages, true, "UI/Vulkan", "Log Vulkan debug messages");
+
+#if REX_PLATFORM_SWITCH
+// NVK for Horizon is linked statically (Mesa's libvulkan.a) and exports the
+// entry points directly. api.h defines VK_NO_PROTOTYPES, so they have to be
+// declared by hand.
+extern "C" {
+VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL vkGetInstanceProcAddr(VkInstance instance, const char* pName);
+VKAPI_ATTR void VKAPI_CALL vkDestroyInstance(VkInstance instance,
+                                             const VkAllocationCallbacks* pAllocator);
+}
+#endif  // REX_PLATFORM_SWITCH
 
 namespace rex {
 namespace ui {
@@ -74,6 +86,13 @@ std::unique_ptr<VulkanInstance> VulkanInstance::Create(const bool with_surface,
     }
     return nullptr;
   }
+#elif REX_PLATFORM_SWITCH
+  // There is no loader to open: NVK is inside the executable, and there is no
+  // dlopen in an NRO either. The entry functions are taken directly. Verified on
+  // the console: vkCreateInstance called this way returns VK_SUCCESS on the GM20B.
+  ifn.vkGetInstanceProcAddr = &::vkGetInstanceProcAddr;
+  ifn.vkDestroyInstance = &::vkDestroyInstance;
+  loader_loaded = true;
 #else
   loader_loaded = vulkan_instance->loader_.Load(platform::lib_names::kVulkanLoader);
   if (!loader_loaded) {
@@ -82,11 +101,13 @@ std::unique_ptr<VulkanInstance> VulkanInstance::Create(const bool with_surface,
   }
 #endif
 
+#if !REX_PLATFORM_SWITCH
 #define XE_VULKAN_LOAD_LOADER_FUNCTION(name) \
   functions_loaded &= (ifn.name = vulkan_instance->loader_.GetSymbol<PFN_##name>(#name)) != nullptr;
   XE_VULKAN_LOAD_LOADER_FUNCTION(vkGetInstanceProcAddr);
   XE_VULKAN_LOAD_LOADER_FUNCTION(vkDestroyInstance);
 #undef XE_VULKAN_LOAD_LOADER_FUNCTION
+#endif  // !REX_PLATFORM_SWITCH
   if (!functions_loaded) {
     REXLOG_ERROR("Failed to get Vulkan loader function pointers");
     return nullptr;
@@ -164,6 +185,11 @@ std::unique_ptr<VulkanInstance> VulkanInstance::Create(const bool with_surface,
     // #217.
     requested_extensions.emplace("VK_EXT_metal_surface",
                                  &vulkan_instance->extensions_.ext_EXT_metal_surface);
+#endif
+#ifdef VK_USE_PLATFORM_VI_NN
+    // #63.
+    requested_extensions.emplace("VK_NN_vi_surface",
+                                 &vulkan_instance->extensions_.ext_NN_vi_surface);
 #endif
   }
 
@@ -438,6 +464,11 @@ std::unique_ptr<VulkanInstance> VulkanInstance::Create(const bool with_surface,
 #include <rex/ui/vulkan/functions/instance_ext_metal_surface.inc>
   }
 #endif
+#ifdef VK_USE_PLATFORM_VI_NN
+  if (vulkan_instance->extensions_.ext_NN_vi_surface) {
+#include <rex/ui/vulkan/functions/instance_nn_vi_surface.inc>
+  }
+#endif
   if (vulkan_instance->extensions_.ext_KHR_surface) {
 #include <rex/ui/vulkan/functions/instance_khr_surface.inc>
   }
@@ -563,6 +594,24 @@ VkBool32 VulkanInstance::DebugUtilsMessengerCallback(
     VkDebugUtilsMessageSeverityFlagBitsEXT message_severity,
     VkDebugUtilsMessageTypeFlagsEXT message_types,
     const VkDebugUtilsMessengerCallbackDataEXT* callback_data, [[maybe_unused]] void* user_data) {
+  // Some implementation warnings (such as MoltenVK's per-pipeline primitive
+  // restart notice) repeat for every object and flood the log, rotating away
+  // the context of real failures. Log each distinct message a few times only.
+  if (callback_data->pMessage &&
+      !(message_severity & VK_DEBUG_UTILS_MESSAGE_SEVERITY_ERROR_BIT_EXT)) {
+    static std::mutex repeat_mutex;
+    static std::unordered_map<std::string, uint32_t> repeat_counts;
+    constexpr uint32_t kMaxRepeats = 3;
+    std::lock_guard<std::mutex> lock(repeat_mutex);
+    uint32_t& count = repeat_counts[callback_data->pMessage];
+    if (++count > kMaxRepeats) {
+      return VK_FALSE;
+    }
+    if (count == kMaxRepeats) {
+      REXLOG_INFO("Further repeats of the next Vulkan message are suppressed");
+    }
+  }
+
   std::ostringstream log_str;
 
   log_str << "Vulkan " << vk::to_string(vk::DebugUtilsMessageSeverityFlagBitsEXT(message_severity))

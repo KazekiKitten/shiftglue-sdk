@@ -12,6 +12,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -281,6 +282,8 @@ class VulkanPresenter final : public Presenter {
       ~Submission();
 
       VkSemaphore acquire_semaphore() const { return acquire_semaphore_; }
+      // present_wait_acquisition_in_cpu (vulkan_presenter.cpp).
+      VkFence acquire_fence() const { return acquire_fence_; }
       VkSemaphore present_semaphore() const { return present_semaphore_; }
       VkCommandPool draw_command_pool() const { return draw_command_pool_; }
       VkCommandBuffer draw_command_buffer() const { return draw_command_buffer_; }
@@ -292,11 +295,32 @@ class VulkanPresenter final : public Presenter {
 
       const VulkanDevice* vulkan_device_;
       VkSemaphore acquire_semaphore_ = VK_NULL_HANDLE;
+      VkFence acquire_fence_ = VK_NULL_HANDLE;
       VkSemaphore present_semaphore_ = VK_NULL_HANDLE;
       VkCommandPool draw_command_pool_ = VK_NULL_HANDLE;
       VkCommandBuffer draw_command_buffer_ = VK_NULL_HANDLE;
     };
 
+    /*
+     * Four frames in flight instead of three (tried and reverted, see below).
+     *
+     * Measured on the console with a 33 ms configuration: GPU work already fits (33.35 ms real), and
+     * so does the ring CPU (27.3 ms of work), and yet the frame takes 38.5. The difference is 5.65 ms of
+     * stalled GPU, because the thread that feeds it spends 11.7 ms per frame blocked in presentation,
+     * and not waiting for the GPU: our own wait counter shows 0.03 ms per Swap.
+     *
+     * Part of that blocking is AwaitSubmissionCompletion on entering PaintAndPresentImpl, which waits
+     * for the paint from kSubmissionCount frames ago to finish. With 4 instead of 3 there is one more
+     * frame of margin before having to wait for anyone.
+     *
+     * It costs one more command pool, semaphore and fence, and one more image in the swapchain
+     * (minImageCount is tied to this).
+     */
+    /*
+     * Tried and reverted. With 4 the stalled-GPU gap went from 5.65 to 5.85 ms: it did not help, and
+     * each frame in flight adds ~40 ms of input latency. The presentation blocking was not
+     * AwaitSubmissionCompletion. The extra swapchain image (minImageCount = kSubmissionCount + 1) stays.
+     */
     static constexpr uint32_t kSubmissionCount = 3;
 
     struct GuestOutputPaintPipeline {
@@ -369,6 +393,34 @@ class VulkanPresenter final : public Presenter {
     std::array<std::unique_ptr<PaintContext::Submission>, kSubmissionCount> submissions;
     VulkanSubmissionTracker submission_tracker;
 
+    /*
+     * Early acquisition, without ever blocking.
+     *
+     * Measured on the console: GPU work already fits in 33.3 ms (33.03), but the frame takes 38.8
+     * because the GPU spends 6.73 ms stalled. And it is not waiting for the CPU to finish recording (our
+     * counter of ring waits for the GPU shows 0.03 ms per Swap): it is waiting for the thread to leave
+     * presentation, where it stays 11.7 ms per frame.
+     *
+     * That blocking is vkAcquireNextImageKHR with an infinite timeout, called at the end of the frame.
+     *
+     * How it works. The image for the next frame is requested right after presenting the current one,
+     * with a zero timeout. If one is free it is kept and the coming frame waits for nothing; if not,
+     * nothing happens: things continue as usual and the image is requested with a wait at the start of
+     * the next frame. So the early acquisition can never block or make the bad case worse.
+     *
+     * Why dedicated semaphores are needed. Each Submission's semaphore is waited on by its frame's
+     * submit, and that submit may still be in flight: reusing it would be a validation error. With
+     * kSubmissionCount + 1 and rotation, the semaphore in use was last used kSubmissionCount + 1 frames
+     * ago, and AwaitSubmissionCompletion has already guaranteed completion up to kSubmissionCount back.
+     */
+    std::array<VkSemaphore, kSubmissionCount + 1> early_semaphores{};
+    uint32_t early_next = 0;
+    uint32_t early_image = UINT32_MAX;
+    VkSemaphore early_semaphore = VK_NULL_HANDLE;
+    bool early_valid = false;
+    uint64_t early_hits = 0;
+    uint64_t early_failures = 0;
+
     std::array<GuestOutputPaintPipeline, size_t(GuestOutputPaintEffect::kCount)>
         guest_output_paint_pipelines;
 
@@ -432,6 +484,15 @@ class VulkanPresenter final : public Presenter {
 
   bool InitializeSurfaceIndependent();
 
+  /*
+   * Seals with an empty submission everything the refresh has sent to the queue since last time and
+   * waits for the GPU to reach that point. This used to be done once per frame at the end of
+   * RefreshGuestOutputImpl; now it is only called where it is really needed: when the guest image has
+   * to be destroyed (frontbuffer size change) and at shutdown. It does nothing if there has been no
+   * refresh since the last seal. See present_sealed_lazy_refresh in vulkan_presenter.cpp.
+   */
+  void SealRefreshesAndWait();
+
   [[nodiscard]] VkPipeline CreateGuestOutputPaintPipeline(GuestOutputPaintEffect effect,
                                                           VkRenderPass render_pass);
 
@@ -470,6 +531,13 @@ class VulkanPresenter final : public Presenter {
   uint64_t guest_output_image_next_version_ = 0;
   std::array<GuestOutputImageInstance, kGuestOutputMailboxSize> guest_output_images_;
   VulkanSubmissionTracker guest_output_image_refresher_submission_tracker_;
+  /*
+   * With present_sealed_lazy_refresh, instead of sealing with an empty submission on every
+   * refresh, this only marks that there are unsealed refresh commands. The refreshing thread (the
+   * ring) sets it and the UI thread also reads it in the destructor, hence the atomic; relaxed is
+   * enough because the queue submission itself provides the real synchronization.
+   */
+  std::atomic<bool> refreshes_no_seal_{false};
 
   // UI submission tracker with the submission index that can be given to UI
   // drawers (accessible from the UI thread only, at any time).

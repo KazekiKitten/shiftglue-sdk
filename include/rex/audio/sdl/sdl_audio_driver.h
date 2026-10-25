@@ -11,9 +11,12 @@
 
 #pragma once
 
+#include <atomic>
 #include <mutex>
 #include <queue>
 #include <stack>
+#include <thread>
+#include <vector>
 
 #include <rex/audio/audio_driver.h>
 #include <rex/thread.h>
@@ -49,6 +52,15 @@ class SDLAudioDriver : public AudioDriver {
   std::queue<float*> frames_queued_ = {};
   std::stack<float*> frames_unused_ = {};
   std::mutex frames_mutex_ = {};
+  // Diagnostic audio_sdl_burst_frames: already converted samples from the last burst still to be
+  // delivered to SDL. Only SDL's audio thread uses them.
+  std::vector<float> burst_ = {};
+  size_t read_burst_ = 0;
+  // Diagnostic audio_sdl_pump: a thread that requests a frame every 5.333 ms while the queue holds at
+  // most 6, like the Switch driver's pump; with it, SDL does not release the semaphore when consuming.
+  void Pump();
+  std::thread pump_ = {};
+  std::atomic<bool> active_pump_{false};
 };
 
 }  // namespace rex::audio::sdl

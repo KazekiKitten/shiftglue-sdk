@@ -224,6 +224,16 @@ u32 xeXamContentCreate(u32 user_index, mapped_string root_name, mapped_void cont
       *disposition_ptr = static_cast<uint32_t>(disposition);
     }
 
+    // What the game asks for and what we answer, in one line. It is the only place where both paths
+    // are visible: the one that gets to create or open (which also leaves its own trace) and the one
+    // cut short because the content "does not exist", which used to be silent.
+    REXKRNL_INFO("[save] XamContentCreate root '{}' content '{}' type {:08X} mode {} -> {} (result {:08X})",
+                 root_name, content_data.file_name(), static_cast<uint32_t>(content_data.content_type.get()), flags & 0xF,
+                 disposition == kDispositionState::Create  ? "create"
+                 : disposition == kDispositionState::Open  ? "open"
+                                                           : "none",
+                 uint32_t(result));
+
     extended_error = X_HRESULT_FROM_WIN32(result);
     length = static_cast<uint32_t>(disposition);
     return result;
@@ -281,6 +291,10 @@ u32 XamContentFlush_entry(mapped_string root_name, mapped_void overlapped_ptr) {
 u32 XamContentClose_entry(mapped_string root_name, mapped_void overlapped_ptr) {
   // Closes a previously opened root from XamContentCreate*.
   auto result = REX_KERNEL_STATE()->content_manager()->CloseContent(root_name.value());
+  if (result != X_ERROR_SUCCESS) {
+    REXKRNL_WARN("[save] XamContentClose root '{}': was not open (result {:08X})",
+                 root_name.value(), uint32_t(result));
+  }
 
   if (overlapped_ptr) {
     REX_KERNEL_STATE()->CompleteOverlappedImmediate(overlapped_ptr.guest_address(), result);

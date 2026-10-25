@@ -18,6 +18,8 @@
 #include <rex/ui/flags.h>
 #include <rex/kernel/crt/heap.h>
 #include <rex/filesystem.h>
+#include <rex/filesystem/devices/pack_device.h>
+#include <rex/filesystem/vfs.h>
 #include <rex/logging/sink.h>
 #include <rex/logging.h>
 #include <rex/ui/overlay/achievement_toast.h>
@@ -26,7 +28,11 @@
 #include <rex/ui/overlay/debug_overlay.h>
 #include <rex/ui/overlay/settings_overlay.h>
 #include <rex/audio/audio_system.h>
+#if REX_PLATFORM_SWITCH
+#include <rex/audio/switch/switch_audio_system.h>
+#else
 #include <rex/audio/sdl/sdl_audio_system.h>
+#endif
 #include <rex/input/input_system.h>
 #include <rex/kernel/init.h>
 #include <rex/string/numeric.h>
@@ -39,11 +45,26 @@
 #include <rex/ui/keybinds.h>
 #include <rex/version.h>
 
+#if REX_PLATFORM_SWITCH
+#include <cstdio>
+#include <rex/ui/switch_imgui_input.h>
+// Only the syscall header: switch.h drags typedefs that collide with rex.
+extern "C" {
+#include <switch/types.h>
+// libnx runtime internals used by the Switch exit in OnClosing.
+extern u32 __nx_applet_exit_mode;
+NX_NORETURN void __libnx_exit(int rc);
+void RexSwitchNeonProbe(void);
+void RexSwitchRedirectStderr(void);  // switch_crash_hooks.c
+}
+#endif
+
 #include <fmt/format.h>
 #include <imgui.h>
 
 #include <algorithm>
 #include <filesystem>
+#include <fstream>
 #include <string_view>
 
 REXCVAR_DEFINE_STRING(gpu_plugin, "", "GPU",
@@ -153,9 +174,22 @@ bool ReXApp::SetupEnvironment() {
   config_path_ = path_config.config_path;
   resolved_defaults_ = std::move(path_config);
 
-  // Load config FIRST so log cvars have final values
+  // Load config FIRST so log cvars have final values. The application's built-in defaults go first; the config
+  // file overrides them key by key. sa2-nx: without a config file, the application's default one is written first,
+  // so the player has a file to edit.
+  if (const std::string_view default_file = DefaultConfigFile();
+      !default_file.empty() && !config_path_.empty() && !std::filesystem::exists(config_path_)) {
+    std::ofstream out(config_path_, std::ios::binary);
+    out.write(default_file.data(), std::streamsize(default_file.size()));
+  }
+  if (const std::string_view built_in = BuiltInConfig(); !built_in.empty())
+    rex::cvar::LoadConfigString(built_in, "built-in defaults");
   if (std::filesystem::exists(config_path_))
     rex::cvar::LoadConfig(config_path_);
+#if defined(__SWITCH__)
+  // sa2-nx: stderr (Mesa's and the SDK's warnings) to logs/rex/rex_stderr.log only with the file log on.
+  if (REXCVAR_GET(log_to_file)) RexSwitchRedirectStderr();
+#endif
 
   // Late-phase logging
   std::string log_file_cvar = REXCVAR_GET(log_file);
@@ -166,7 +200,8 @@ bool ReXApp::SetupEnvironment() {
   auto category_levels = rex::ParseCategoryLevelsFromConfig(config_path_);
   auto log_config = rex::BuildLogConfig(log_file_cvar.empty() ? nullptr : log_file_cvar.c_str(),
                                         log_level_str, category_levels);
-  if (log_file_cvar.empty()) {
+  // sa2-nx: log_to_file = false writes no log file at all (no logs/ folder).
+  if (log_file_cvar.empty() && REXCVAR_GET(log_to_file)) {
     log_config.app_name = std::string(GetName());
     log_config.log_dir = (exe_dir / "logs").string();
   }
@@ -207,7 +242,10 @@ bool ReXApp::ConstructRuntime(const PathConfig& paths) {
     rex::ShowSimpleMessageBox(rex::SimpleMessageBoxType::Error, msg);
     return false;
   }
-  if (!std::filesystem::is_directory(paths.game_data_root)) {
+  // The game data is the folder, or only its asset cache (<folder>.nxpack + .nxidx, see pack_device.h): on the Switch
+  // the folder is usually not on the card at all once the pack is there.
+  if (!std::filesystem::is_directory(paths.game_data_root) &&
+      !rex::filesystem::PackDevice::Exists(std::filesystem::absolute(paths.game_data_root))) {
     auto msg = fmt::format("--game_data_root does not exist: {}", paths.game_data_root.string());
     REXLOG_ERROR("{}", msg);
     rex::ShowSimpleMessageBox(rex::SimpleMessageBoxType::Error, msg);
@@ -254,7 +292,13 @@ bool ReXApp::ConstructRuntime(const PathConfig& paths) {
       input_sys->SetActiveCallback([this]() {
         if (!debug_overlay_ && !console_overlay_ && !settings_overlay_ && !achievements_overlay_)
           return true;
+#if REX_PLATFORM_SWITCH
+        // The menu and the game share the controller: while a menu window
+        // has navigation focus, the buttons belong to the menu.
+        return rex::ui::nx::GameReceivesGamepad(imgui_drawer_->GetIO());
+#else
         return !imgui_drawer_->GetIO().WantCaptureMouse;
+#endif
       });
     }
   }
@@ -275,7 +319,9 @@ bool ReXApp::ConstructRuntime(const PathConfig& paths) {
     std::string host_tail{tail};
     std::replace(host_tail.begin(), host_tail.end(), '\\', '/');
     auto xex_host = paths.game_data_root / host_tail;
-    if (!std::filesystem::is_regular_file(xex_host)) {
+    // Through the mounted file system, not the host folder: with the asset cache the XEX is inside the pack.
+    if (!std::filesystem::is_regular_file(xex_host) &&
+        !(runtime_->file_system() && runtime_->file_system()->ResolvePath(xex_image))) {
       auto msg = fmt::format("Entrypoint XEX not found: {}", xex_host.string());
       REXLOG_ERROR("{}", msg);
       rex::ShowSimpleMessageBox(rex::SimpleMessageBoxType::Error, msg);
@@ -302,12 +348,21 @@ bool ReXApp::ConstructRuntime(const PathConfig& paths) {
 
   OnPostSetup();
 
+#if REX_PLATFORM_SWITCH
+  // Diagnostic only; does nothing unless neon_probe.flag is in the log folder.
+  RexSwitchNeonProbe();
+#endif
+
   return true;
 }
 
 bool ReXApp::SetupPresentation() {
   config_.gpu_plugin = REXCVAR_GET(gpu_plugin);
+#if REX_PLATFORM_SWITCH
+  config_.audio_factory = REX_AUDIO_BACKEND(rex::audio::nx::SwitchAudioSystem);
+#else
   config_.audio_factory = REX_AUDIO_BACKEND(rex::audio::sdl::SDLAudioSystem);
+#endif
   config_.input_factory = REX_INPUT_BACKEND(rex::input::CreateDefaultInputSystem);
   config_.kernel_init = rex::kernel::InitializeKernel;
 
@@ -400,6 +455,10 @@ void ReXApp::SetupOverlays(rex::ui::Presenter* presenter, rex::ui::ImmediateDraw
     } else {
       debug_overlay_ =
           std::make_unique<ui::DebugOverlayDialog>(imgui_drawer_.get(), frame_stats_provider_);
+#if REX_PLATFORM_SWITCH
+      // The position set with L+R and the right stick, stored next to the configuration file.
+      debug_overlay_->SetPositionFile(config_path_.parent_path() / "overlay_debug.txt");
+#endif
     }
   });
   rex::ui::RegisterBind("bind_console", "Backtick", "Toggle console overlay", [this] {
@@ -432,18 +491,32 @@ void ReXApp::LaunchModule() {
     // Register the achievement notification callback now that the runtime and
     // KernelState are guaranteed to exist. Done here (not OnCreateDialogs)
     // because KernelState is null during SetupPresentation.
-    if (!achievement_notification_) {
-      achievement_notification_ =
-          std::shared_ptr<ui::AchievementNotificationDialog>(CreateAchievementNotificationDialog());
-    }
-    if (achievement_notification_ && achievement_notification_listener_ == 0 && runtime_ &&
-        runtime_->kernel_state()) {
-      std::weak_ptr<ui::AchievementNotificationDialog> notification = achievement_notification_;
+    /*
+     * The achievements notification is created when needed, not at startup.
+     *
+     * An ImGuiDialog registers itself in the ImGuiDrawer in its constructor and stays there for its
+     * whole life. And as soon as the Presenter sees one UI drawer registered, it stops presenting from
+     * the game thread and asks the UI thread to paint, which coalesces the requests: the mailbox ends
+     * up discarding half of the frames with their GPU work already done.
+     *
+     * Measured on the console: this dialog (which draws nothing until an achievement pops) was created
+     * 0.7 s after startup and dragged presentation down from ~18 to ~9 images per second for the whole
+     * session. By creating it only when the first event arrives, the game presents every frame it
+     * renders.
+     */
+    if (achievement_notification_listener_ == 0 && runtime_ && runtime_->kernel_state()) {
       achievement_notification_listener_ = achievements().RegisterNotificationCallback(
-          [notification](const rex::system::AchievementEvent& event) {
-            if (auto dialog = notification.lock()) {
-              dialog->Push(event);
-            }
+          [this](const rex::system::AchievementEvent& event) {
+            rex::system::AchievementEvent copy = event;
+            app_context().CallInUIThreadDeferred([this, copy]() {
+              if (!achievement_notification_) {
+                achievement_notification_ = std::shared_ptr<ui::AchievementNotificationDialog>(
+                    CreateAchievementNotificationDialog());
+              }
+              if (achievement_notification_) {
+                achievement_notification_->Push(copy);
+              }
+            });
           });
     }
 
@@ -508,7 +581,19 @@ void ReXApp::OnClosing(ui::UIEvent& e) {
   // reclaims the rest.
   REXLOG_INFO("Title terminated; hard-exiting process.");
   rex::FlushLogging();
+#if REX_PLATFORM_SWITCH
+  // std::_Exit returns the NRO to hbloader with every guest, GPU and audio
+  // thread still alive, and hbmenu then crashes on heap pages those threads'
+  // stacks keep aliased. The process must end, and an application has to ask
+  // the system for it (svcExitProcess is reported as "closed because an error
+  // occurred"): with __nx_applet_exit_mode = 1, libnx closes the services and
+  // sends ISelfController::Exit. See windowed_app_main_switch.cpp.
+  std::fflush(nullptr);
+  __nx_applet_exit_mode = 1;
+  __libnx_exit(0);
+#else
   std::_Exit(0);
+#endif
 }
 
 bool ReXApp::OnCloseRequested(ui::UIEvent& e) {
