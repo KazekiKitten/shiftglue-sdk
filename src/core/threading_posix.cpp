@@ -248,6 +248,25 @@ void SyncMemory() {
   __sync_synchronize();
 }
 
+// ShiftGlue (Pinyon Shift) API the merged SDK keeps: the core topology is not read on POSIX or Horizon, so callers fall
+// back to one logical processor per guest hardware thread.
+uint64_t GuestCpuAffinityMask(uint8_t) {
+  return 0;
+}
+
+// ShiftGlue: sleeps to `spin` before the deadline and yields the rest (high_resolution_timer_waits' pacing).
+void SleepUntil(std::chrono::steady_clock::time_point deadline, std::chrono::microseconds spin) {
+  using Clock = std::chrono::steady_clock;
+  if (Clock::now() < deadline - spin) std::this_thread::sleep_until(deadline - spin);
+  while (Clock::now() < deadline) {
+#if defined(__x86_64__) || defined(__i386__)
+    __builtin_ia32_pause();
+#else
+    sched_yield();
+#endif
+  }
+}
+
 void Sleep(std::chrono::microseconds duration) {
   timespec rqtp = DurationToTimeSpec(duration);
   timespec rmtp = {};

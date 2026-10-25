@@ -140,6 +140,13 @@ REXCVAR_DEFINE_BOOL(clock_nonblocking, true, "Clock",
                     "middle of an update returns that thread's published count (equivalent to waiting for it "
                     "and reading the same value, without the wait). false = the original blocking path");
 
+// ShiftGlue (Pinyon Shift): read by the vblank and presenter pacing (rex::thread::SleepUntil).
+REXCVAR_DEFINE_BOOL(high_resolution_timer_waits, true, "Clock",
+                    "Pace the guest vblank and host presentation with a high-resolution "
+                    "waitable timer that learns its own overshoot and a short spin, instead of "
+                    "a sleep and a 500 us yield spin")
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
+
 namespace rex::chrono {
 
 // Time scalar applied to all time operations.

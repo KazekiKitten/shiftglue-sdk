@@ -88,16 +88,6 @@ bool XObject::ReleaseHandle() {
   return kernel_state_->object_table()->ReleaseHandle(handles_[0]) == X_STATUS_SUCCESS;
 }
 
-void XObject::Retain() {
-  ++pointer_ref_count_;
-}
-
-void XObject::Release() {
-  if (--pointer_ref_count_ == 0) {
-    delete this;
-  }
-}
-
 X_STATUS XObject::Delete() {
   if (kernel_state_ == nullptr) {
     // Fake return value for api-scanner
