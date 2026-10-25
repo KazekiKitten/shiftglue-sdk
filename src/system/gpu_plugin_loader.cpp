@@ -74,8 +74,9 @@ std::vector<platform::DynamicLibrary>& LoadedPlugins() {
 #if REX_PLATFORM_SWITCH
 }  // namespace rex::system
 
-// A NRO cannot load code at run time: rexgpu-xenos is linked into the
-// executable, and its plugin_main.cpp entry points are called directly.
+// A NRO cannot load code at run time: the one GPU plugin (rexgpu-xenos, or
+// rexgpu-fh1 in FH1-nx) is linked into the executable, and its plugin_main.cpp
+// entry points are called directly.
 extern "C" uint32_t rex_gpu_abi_version(void);
 extern "C" rex::system::IGraphicsSystem* rex_gpu_create(uint32_t abi_version,
                                                          const rex::system::GpuCreateInfo* info);
@@ -83,8 +84,8 @@ extern "C" rex::system::IGraphicsSystem* rex_gpu_create(uint32_t abi_version,
 namespace rex::system {
 
 std::unique_ptr<IGraphicsSystem> LoadGpuPlugin(std::string_view name, std::string_view backend) {
-  if (name != "xenos") {
-    REXSYS_ERROR("GPU plugin '{}' is not linked into this executable (only 'xenos' is)", name);
+  if (name != "xenos" && name != "fh1") {
+    REXSYS_ERROR("GPU plugin '{}' is not linked into this executable (only 'xenos' or 'fh1')", name);
     return nullptr;
   }
   uint32_t plugin_abi = rex_gpu_abi_version();
