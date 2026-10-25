@@ -114,6 +114,10 @@ class InputSystem : public system::IInputSystem {
   dualsense::CarTelemetry telemetry_;
   std::chrono::steady_clock::time_point telemetry_time_ = {};
   std::atomic<bool> feedback_driving_{true};
+  // Fork addition: when the controllers were last enumerated, in steady_clock nanoseconds. RefreshDevices used
+  // to be called on every GetState, SetState and GetCapabilities from the game (several per frame),
+  // allocating memory and querying every driver each time. See RefreshDevices.
+  std::atomic<int64_t> last_refresh_ns_{0};
 };
 
 /// Create a default InputSystem with SDL + NOP drivers.

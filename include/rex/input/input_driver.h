@@ -46,6 +46,9 @@ class InputDriver {
                                       X_INPUT_KEYSTROKE* out_keystroke) = 0;
 
   virtual void OnWindowAvailable(rex::ui::Window* /*window*/) {}
+  // sa2-nx: every device after the input system (re)assigned guest players (DeviceInfo::ordinal, 0 = player 1); a
+  // driver with per-player settings picks them up here. Called with all drivers' devices.
+  virtual void OnDevicesAssigned(const std::vector<DeviceInfo>& /*devices*/) {}
 
   /// Trigger effects for a pad with DeviceInfo::adaptive_triggers. Drivers
   /// send only changes, rate-limited; false when the device cannot take them.

@@ -31,7 +31,9 @@ target_include_directories(rexinput PUBLIC
     $<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/include>
     $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>
 )
-if(WIN32)
+if(REXGLUE_PLATFORM_SWITCH)
+    target_sources(rexinput PRIVATE switch/switch_input_driver.cpp)
+elseif(WIN32)
     target_sources(rexinput PRIVATE sdl/sdl_input_driver.cpp sdl/joystick_mapping.cpp
         sdl/wheel.cpp sdl/hid_direct_win.cpp xinput/xinput_input_driver.cpp)
 else()
@@ -39,4 +41,7 @@ else()
         sdl/wheel.cpp)
 endif()
 
-target_link_libraries(rexinput PUBLIC rexcore rexui SDL3::SDL3)
+target_link_libraries(rexinput PUBLIC rexcore rexui)
+if(NOT REXGLUE_PLATFORM_SWITCH)
+    target_link_libraries(rexinput PUBLIC SDL3::SDL3)
+endif()

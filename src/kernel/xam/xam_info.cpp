@@ -29,6 +29,10 @@
 #include <fmt/format.h>
 #include <fmt/xchar.h>
 
+#include <rex/cvar.h>
+
+REXCVAR_DECLARE(uint32_t, user_language);  // defined in xam_user.cpp
+
 namespace rex {
 namespace kernel {
 namespace xam {
@@ -183,6 +187,8 @@ u32 XGetGameRegion_entry() {
   return xeXGetGameRegion();
 }
 
+// sa2-nx: the system language is user_language (the app sets it from its "language" setting; on the Switch "auto"
+// follows the console's language). It was always English, whatever user_language said.
 u32 XGetLanguage_entry() {
   // The console's language setting; titles pick regional variants (UK
   // English, Latin American Spanish, ...) from it together with the locale

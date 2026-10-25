@@ -163,6 +163,11 @@ bool UnmapFileView(FileMappingHandle handle, void* base_address, size_t length);
 // is false the runtime maps it rounded down and adds the offset back on every
 // guest access (PhysicalHeap::host_address_offset).
 bool MapFileViewOffsetsAreExact();
+#if REX_PLATFORM_SWITCH
+// Base where a mapping ended up. Switch only: Horizon picks the address of the guest window and
+// xmemory.cpp has to query it instead of fixing it.
+void* GetFileMappingBase(FileMappingHandle handle);
+#endif  // REX_PLATFORM_SWITCH
 
 inline size_t hash_combine(size_t seed) {
   return seed;

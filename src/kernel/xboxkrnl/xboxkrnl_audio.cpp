@@ -13,6 +13,8 @@
 #pragma GCC diagnostic ignored "-Wunused-parameter"
 
 #include <rex/audio/audio_system.h>
+#include <rex/cvar.h>
+#include <rex/filesystem.h>
 #include <rex/kernel/xboxkrnl/private.h>
 #include <rex/logging.h>
 #include <rex/hook.h>
@@ -20,6 +22,164 @@
 #include <rex/runtime.h>
 #include <rex/system/kernel_state.h>
 #include <rex/system/xtypes.h>
+#include <rex/sys_counters.h>
+
+#include <algorithm>
+#include <condition_variable>
+#include <cstring>
+#include <deque>
+#include <fstream>
+#include <functional>
+#include <mutex>
+#include <system_error>
+#include <thread>
+#include <unordered_map>
+#include <vector>
+
+REXCVAR_DEFINE_INT32(audio_volumemask_sleep_us, 0, "Audio",
+                     "Sleep inside the XAudioGetVoiceCategoryVolumeChangeMask stub. The guest mixer calls it once per "
+                     "frame (not in a poll loop); on Horizon even a 1 us sleep gives the core to another thread for up "
+                     "to a scheduler slice and was measured at ~11 % of the mixer thread's wall time. 0 = no sleep; "
+                     "1 = the original behaviour");
+
+REXCVAR_DEFINE_INT32(audio_dump_s, 0, "Audio",
+                     "Diagnostic: seconds of the audio the game delivers (6 channels, before the "
+                     "driver) that are saved to audio_dump_<client>.wav next to the executable; "
+                     "0 = none");
+REXCVAR_DEFINE_INT32(audio_dump_from_s, 0, "Audio",
+                     "Diagnostic: seconds of audio of each client skipped before the dump");
+
+namespace {
+
+// Diagnostics for the robotic audio: what the game delivers, the same on the PC and on the Switch.
+// Each frame is 6 channels x 256 samples in big-endian float, channel by channel; the WAV is
+// interleaved little-endian float at 48 kHz. It is kept in memory and written in one go.
+struct ClientDump {
+  uint64_t skipped = 0;
+  std::vector<float> samples;
+  bool written = false;
+};
+
+std::mutex dump_mutex;
+std::unordered_map<uint32_t, ClientDump> dump_clients;
+
+// Dumps are written by a single thread that lives until the end of the process: on the Switch SD a
+// file can take seconds and the game's audio thread must not wait for that. No thread is created
+// per file: on the Switch, std::thread::detach() threw std::system_error (the writer thread had
+// already finished) and the game closed. If the thread cannot be created, the file is written on
+// the spot.
+class DumpedWriter {
+ public:
+  static void Enqueue(std::function<void()> work) {
+    static DumpedWriter* const writer = Create();  // never destroyed
+    if (!writer) {
+      work();
+      return;
+    }
+    {
+      std::lock_guard<std::mutex> latch(writer->mutex_);
+      writer->queue_.push_back(std::move(work));
+    }
+    writer->warning_.notify_one();
+  }
+
+ private:
+  DumpedWriter() : thread_([this]() { Loop(); }) {}
+
+  static DumpedWriter* Create() {
+    try {
+      return new DumpedWriter();
+    } catch (const std::system_error&) {
+      return nullptr;
+    }
+  }
+
+  void Loop() {
+    for (;;) {
+      std::function<void()> work;
+      {
+        std::unique_lock<std::mutex> latch(mutex_);
+        warning_.wait(latch, [this]() { return !queue_.empty(); });
+        work = std::move(queue_.front());
+        queue_.pop_front();
+      }
+      work();
+    }
+  }
+
+  std::mutex mutex_;
+  std::condition_variable warning_;
+  std::deque<std::function<void()>> queue_;
+  std::thread thread_;  // last: starts with the other members already constructed
+};
+
+void WriteDump(uint32_t client, std::vector<float> samples) {
+  DumpedWriter::Enqueue([client, samples = std::move(samples)]() {
+    const auto path = rex::filesystem::GetExecutableFolder() /
+                      ("audio_dump_" + std::to_string(client) + ".wav");
+    std::ofstream file(path, std::ios::binary | std::ios::trunc);
+    if (!file) {
+      REXKRNL_WARN("[audio] could not create the dump {}", path.string());
+      return;
+    }
+    const uint32_t bytes = uint32_t(samples.size() * sizeof(float));
+    const auto u32 = [&](uint32_t v) { file.write(reinterpret_cast<const char*>(&v), 4); };
+    const auto u16 = [&](uint16_t v) { file.write(reinterpret_cast<const char*>(&v), 2); };
+    file.write("RIFF", 4);
+    u32(36 + bytes);
+    file.write("WAVEfmt ", 8);
+    u32(16);
+    u16(3);  // IEEE float
+    u16(6);
+    u32(48000);
+    u32(48000 * 6 * 4);
+    u16(6 * 4);
+    u16(32);
+    file.write("data", 4);
+    u32(bytes);
+    file.write(reinterpret_cast<const char*>(samples.data()), bytes);
+    REXKRNL_INFO("[audio] dump of client {}: {} samples per channel in {}", client,
+                 samples.size() / 6, path.string());
+  });
+}
+
+void DumpFrame(uint32_t client, const uint8_t* frame) {
+  const int32_t seconds = REXCVAR_GET(audio_dump_s);
+  if (seconds <= 0 || !frame) {
+    return;
+  }
+  std::lock_guard<std::mutex> latch(dump_mutex);
+  ClientDump& c = dump_clients[client];
+  if (c.written) {
+    return;
+  }
+  const uint64_t skip = uint64_t(std::max(REXCVAR_GET(audio_dump_from_s), 0)) * 48000;
+  if (c.skipped < skip) {
+    c.skipped += 256;
+    return;
+  }
+  const size_t goal = size_t(seconds) * 48000 * 6;
+  if (c.samples.capacity() < goal) {
+    c.samples.reserve(goal);
+  }
+  for (uint32_t i = 0; i < 256; ++i) {
+    for (uint32_t channel = 0; channel < 6; ++channel) {
+      const uint8_t* b = frame + (size_t(channel) * 256 + i) * 4;
+      const uint32_t bits = (uint32_t(b[0]) << 24) | (uint32_t(b[1]) << 16) |
+                            (uint32_t(b[2]) << 8) | uint32_t(b[3]);
+      float value;
+      std::memcpy(&value, &bits, sizeof(value));
+      c.samples.push_back(value);
+    }
+  }
+  if (c.samples.size() >= goal) {
+    c.written = true;
+    WriteDump(client, std::move(c.samples));
+    c.samples = std::vector<float>();
+  }
+}
+
+}  // namespace
 
 namespace rex::kernel::xboxkrnl {
 using namespace rex::system;
@@ -32,7 +192,10 @@ u32 XAudioGetSpeakerConfig_entry(mapped_u32 config_ptr) {
 u32 XAudioGetVoiceCategoryVolumeChangeMask_entry(mapped_void driver_ptr, mapped_u32 out_ptr) {
   assert_true((driver_ptr.guest_address() & 0xFFFF0000) == 0x41550000);
 
-  rex::thread::Sleep(std::chrono::microseconds(1));
+  REX_SYS_COUNT(rex::syscount::kVolumeMask, 1);
+  if (const int32_t sleep_us = REXCVAR_GET(audio_volumemask_sleep_us); sleep_us > 0) {
+    rex::thread::Sleep(std::chrono::microseconds(sleep_us));
+  }
 
   // Checking these bits to see if any voice volume changed.
   // I think.
@@ -97,6 +260,10 @@ u32 XAudioSubmitRenderDriverFrame_entry(mapped_void driver_ptr, mapped_void samp
                   driver_ptr.guest_address(), samples_ptr.guest_address());
     submit_krnl_count++;
   }
+
+  // Diagnostics (audio_dump_s): copy of the frame before the driver; nothing else changes.
+  DumpFrame(driver_ptr.guest_address() & 0x0000FFFF,
+              REX_KERNEL_MEMORY()->TranslateVirtual<const uint8_t*>(samples_ptr.guest_address()));
 
   auto* audio_system =
       static_cast<audio::AudioSystem*>(REX_KERNEL_STATE()->emulator()->audio_system());

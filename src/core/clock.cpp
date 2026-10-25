@@ -11,24 +11,134 @@
 
 #include <algorithm>
 #include <atomic>
+#include <deque>
 #include <limits>
 #include <mutex>
+#include <utility>
+#include <vector>
 
 #include <rex/chrono/clock.h>
 #include <rex/cvar.h>
 #include <rex/math.h>
-#include <rex/perf/counter.h>
+#include <rex/sys_counters.h>
+
+#if !defined(__SWITCH__)
+// The runtime census (sys_counters.h): off the Switch, what REX_SYS_COUNT / REX_SYS_CENSUS count into.
+namespace rex::syscount {
+static std::atomic<uint64_t> g_census[kCensusCount]{};
+
+namespace {
+struct ExportEntry {
+  const char* name;
+  std::atomic<uint64_t> count{0};
+};
+std::mutex g_export_mutex;
+std::deque<ExportEntry>& ExportEntries() {
+  static std::deque<ExportEntry> entries;  // a deque: the counters never move
+  return entries;
+}
+}  // namespace
+
+std::atomic<uint64_t>* ExportCounter(const char* name) {
+  std::lock_guard<std::mutex> lock(g_export_mutex);
+  ExportEntry& entry = ExportEntries().emplace_back();
+  entry.name = name;
+  return &entry.count;
+}
+
+size_t ExportCensus(const char** names, uint64_t* counts, size_t capacity) {
+  std::vector<std::pair<uint64_t, const char*>> all;
+  {
+    std::lock_guard<std::mutex> lock(g_export_mutex);
+    for (const ExportEntry& entry : ExportEntries()) {
+      const uint64_t n = entry.count.load(std::memory_order_relaxed);
+      if (n) all.emplace_back(n, entry.name);
+    }
+  }
+  std::sort(all.begin(), all.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
+  const size_t n = std::min(capacity, all.size());
+  for (size_t i = 0; i < n; ++i) {
+    names[i] = all[i].second;
+    counts[i] = all[i].first;
+  }
+  return n;
+}
+void Census(unsigned id, uint64_t n) {
+  if (id < kCensusCount)
+    g_census[id].store(g_census[id].load(std::memory_order_relaxed) + n, std::memory_order_relaxed);
+}
+uint64_t CensusRead(unsigned id) {
+  return id < kCensusCount ? g_census[id].load(std::memory_order_relaxed) : 0;
+}
+
+namespace {
+struct Site {
+  std::atomic<uint64_t> address{0}, count{0};
+};
+constexpr size_t kSites = size_t(1) << 16;
+Site g_sites[kSites];
+std::atomic<bool> g_sites_on{false};
+}  // namespace
+
+void CensusSitesEnable(bool on) {
+  g_sites_on.store(on, std::memory_order_relaxed);
+}
+
+#if defined(__clang__) || defined(__GNUC__)
+__attribute__((noinline))
+#endif
+void CensusSite(unsigned id) {
+  Census(id, 1);
+  if (!g_sites_on.load(std::memory_order_relaxed)) return;
+#if defined(__clang__) || defined(__GNUC__)
+  const uint64_t a = reinterpret_cast<uint64_t>(__builtin_return_address(0));
+#else
+  const uint64_t a = 1;
+#endif
+  size_t i = size_t((a * 0x9E3779B97F4A7C15ull) >> 48);
+  for (size_t probe = 0; probe < 64; ++probe, i = (i + 1) & (kSites - 1)) {
+    uint64_t have = g_sites[i].address.load(std::memory_order_relaxed);
+    if (have == 0 && g_sites[i].address.compare_exchange_strong(have, a, std::memory_order_relaxed)) have = a;
+    if (have == a) {
+      g_sites[i].count.store(g_sites[i].count.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
+      return;
+    }
+  }
+}
+
+size_t CensusSites(uint64_t* addresses, uint64_t* counts, size_t capacity) {
+  size_t n = 0;
+  for (size_t i = 0; i < kSites; ++i) {
+    const uint64_t c = g_sites[i].count.load(std::memory_order_relaxed);
+    if (!c) continue;
+    const uint64_t a = g_sites[i].address.load(std::memory_order_relaxed);
+    // Insertion into the list sorted by count, largest first.
+    size_t at = n < capacity ? n : capacity;
+    while (at > 0 && counts[at - 1] < c) --at;
+    if (at >= capacity) continue;
+    const size_t last = n < capacity ? n : capacity - 1;
+    for (size_t k = last; k > at; --k) {
+      addresses[k] = addresses[k - 1];
+      counts[k] = counts[k - 1];
+    }
+    addresses[at] = a;
+    counts[at] = c;
+    if (n < capacity) ++n;
+  }
+  return n;
+}
+}  // namespace rex::syscount
+#endif
 
 REXCVAR_DEFINE_BOOL(clock_no_scaling, false, "Clock",
                     "Disable clock scaling (inverted: false = scaling enabled)");
 
 REXCVAR_DEFINE_BOOL(clock_source_raw, false, "Clock", "Use raw clock source without scaling");
 
-REXCVAR_DEFINE_BOOL(high_resolution_timer_waits, true, "Clock",
-                    "Pace the guest vblank and host presentation with a high-resolution "
-                    "waitable timer that learns its own overshoot and a short spin, instead of "
-                    "a sleep and a 500 us yield spin")
-    .lifecycle(rex::cvar::Lifecycle::kHotReload);
+REXCVAR_DEFINE_BOOL(clock_nonblocking, true, "Clock",
+                    "UpdateGuestClock never blocks on the clock mutex: a caller that finds another thread in the "
+                    "middle of an update returns that thread's published count (equivalent to waiting for it "
+                    "and reading the same value, without the wait). false = the original blocking path");
 
 namespace rex::chrono {
 
@@ -43,34 +153,12 @@ uint64_t guest_system_time_base_ = Clock::QueryHostSystemTime();
 // Computed by RecomputeGuestTickScalar.
 std::pair<uint64_t, uint64_t> guest_tick_ratio_ = std::make_pair(1, 1);
 
-// Guest ticks are a linear function of host ticks, piecewise: each segment
-// holds the host and guest ticks where it begins and the tick ratio. Readers
-// load the current segment without a lock; changing the ratio publishes a new
-// segment starting at the current guest time (segments are never freed, and
-// the ratio changes only when the time scale or guest frequency does).
-struct ClockSegment {
-  uint64_t host_base;
-  uint64_t guest_base;
-  uint64_t numerator;
-  uint64_t denominator;
-};
-std::atomic<const ClockSegment*> clock_segment_{
-    new ClockSegment{Clock::QueryHostTickCount(), 0, 1, 1}};
-// Serializes segment changes and guest_tick_ratio_.
-std::mutex tick_mutex_;
-// While set, segments advance no guest ticks (set_guest_time_paused).
-std::atomic<bool> guest_time_paused_{false};
-// Largest guest tick count returned so far, so guest time never runs
-// backwards between threads that sampled the host clock in either order.
+// Native guest ticks. Atomic so that a contended reader can take it without the mutex.
 std::atomic<uint64_t> last_guest_tick_count_{0};
-
-uint64_t GuestTicksAt(const ClockSegment& segment, uint64_t host_tick_count) {
-  const uint64_t host_delta =
-      host_tick_count > segment.host_base ? host_tick_count - segment.host_base : 0;
-  return segment.guest_base + host_delta * segment.numerator / segment.denominator;
-}
-
-uint64_t UpdateGuestClock();
+// Last sampled host tick count.
+uint64_t last_host_tick_count_ = Clock::QueryHostTickCount();
+// Mutex to ensure last_host_tick_count_ and last_guest_tick_count_ are in sync
+std::mutex tick_mutex_;
 
 void RecomputeGuestTickScalar() {
   // Create a rational number with numerator (first) and denominator (second)
@@ -87,17 +175,8 @@ void RecomputeGuestTickScalar() {
   // Keep this a rational calculation and reduce the fraction
   reduce_fraction(frac);
 
-  std::unique_lock<std::mutex> lock(tick_mutex_, std::try_to_lock);
-  if (!lock.owns_lock()) {
-    PERF_counter_inc(kClockMutexContentions);
-    lock.lock();
-  }
+  std::lock_guard<std::mutex> lock(tick_mutex_);
   guest_tick_ratio_ = frac;
-  const uint64_t host_now = Clock::QueryHostTickCount();
-  const uint64_t guest_now = UpdateGuestClock();
-  clock_segment_.store(
-      new ClockSegment{host_now, guest_now, guest_time_paused_ ? 0 : frac.first, frac.second},
-      std::memory_order_release);
 }
 
 // Update the guest timer for all threads.
@@ -110,14 +189,30 @@ uint64_t UpdateGuestClock() {
     return host_tick_count * guest_tick_ratio_.first / guest_tick_ratio_.second;
   }
 
-  const uint64_t guest_tick_count =
-      GuestTicksAt(*clock_segment_.load(std::memory_order_acquire), host_tick_count);
-  uint64_t last = last_guest_tick_count_.load(std::memory_order_relaxed);
-  while (last < guest_tick_count &&
-         !last_guest_tick_count_.compare_exchange_weak(last, guest_tick_count,
-                                                        std::memory_order_relaxed)) {
+  REX_SYS_COUNT(rex::syscount::kClockCall, 1);
+  std::unique_lock<std::mutex> lock(tick_mutex_, std::defer_lock);
+  if (lock.try_lock()) {
+    // Translate host tick count to guest tick count.
+    uint64_t host_tick_delta =
+        host_tick_count > last_host_tick_count_ ? host_tick_count - last_host_tick_count_ : 0;
+    last_host_tick_count_ = host_tick_count;
+    uint64_t guest_tick_delta =
+        host_tick_delta * guest_tick_ratio_.first / guest_tick_ratio_.second;
+    const uint64_t guest_tick_count =
+        last_guest_tick_count_.load(std::memory_order_relaxed) + guest_tick_delta;
+    last_guest_tick_count_.store(guest_tick_count, std::memory_order_release);
+    return guest_tick_count;
+  } else {
+    REX_SYS_COUNT(rex::syscount::kClockBlocked, 1);
+    if (REXCVAR_GET(clock_nonblocking)) {
+      // Another thread is inside the update (a few instructions): its count is the one it is about to
+      // publish and that is what waiting for the lock used to return.
+      return last_guest_tick_count_.load(std::memory_order_acquire);
+    }
+    // Wait until another thread has finished updating the clock.
+    lock.lock();
+    return last_guest_tick_count_.load(std::memory_order_acquire);
   }
-  return std::max(last, guest_tick_count);
 }
 
 // Offset of the current guest system file time relative to the guest base time.
@@ -165,32 +260,8 @@ void Clock::set_guest_time_scalar(double scalar) {
   RecomputeGuestTickScalar();
 }
 
-void Clock::set_guest_time_paused(bool paused) {
-  if (REXCVAR_GET(clock_no_scaling)) {
-    return;
-  }
-  std::lock_guard lock(tick_mutex_);
-  if (guest_time_paused_ == paused) {
-    return;
-  }
-  const uint64_t host_now = Clock::QueryHostTickCount();
-  const uint64_t guest_now = UpdateGuestClock();
-  guest_time_paused_ = paused;
-  clock_segment_.store(new ClockSegment{host_now, guest_now, paused ? 0 : guest_tick_ratio_.first,
-                                        guest_tick_ratio_.second},
-                       std::memory_order_release);
-}
-
-bool Clock::guest_time_paused() {
-  return guest_time_paused_.load(std::memory_order_relaxed);
-}
-
 std::pair<uint64_t, uint64_t> Clock::guest_tick_ratio() {
-  std::unique_lock<std::mutex> lock(tick_mutex_, std::try_to_lock);
-  if (!lock.owns_lock()) {
-    PERF_counter_inc(kClockMutexContentions);
-    lock.lock();
-  }
+  std::lock_guard<std::mutex> lock(tick_mutex_);
   return guest_tick_ratio_;
 }
 

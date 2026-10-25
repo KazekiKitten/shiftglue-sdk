@@ -271,7 +271,9 @@ X_STATUS VirtualFileSystem::OpenFile(Entry* root_entry, const std::string_view p
 
     // If the cached entry does not exist on host anymore, invalidate it. Only
     // for the parent's own children: an overlay entry lives in another tree.
-    if (parent_entry && entry->parent() == parent_entry) {
+    // sa2-nx: and only on writable devices; on a read-only one (the game data)
+    // the check, a stat to the SD on every successful open, can never say no.
+    if (parent_entry && entry->parent() == parent_entry && !parent_entry->is_read_only()) {
       const auto* host_path_entry = dynamic_cast<const HostPathEntry*>(parent_entry);
       if (host_path_entry) {
         const auto file_path = host_path_entry->host_path() / rex::to_path(entry->name());

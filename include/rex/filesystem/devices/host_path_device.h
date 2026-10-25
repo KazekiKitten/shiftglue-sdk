@@ -11,6 +11,7 @@
 
 #pragma once
 
+#include <cstdint>
 #include <string>
 
 #include <rex/filesystem/device.h>
@@ -18,6 +19,23 @@
 namespace rex::filesystem {
 
 class HostPathEntry;
+
+/*
+ * How much SD work the path lookup saves.
+ *
+ * misses_in_dry  = times a missing path was resolved using only the in-memory tree (before, each of
+ *                   these was a stat plus a full enumeration of the parent directory: ~32 ms).
+ * stats_in_sd     = stats of the exact name that did reach the disk.
+ * swept_in_sd  = full enumerations of a directory (the expensive part: one stat per entry).
+ * inputs_in_tree = files and folders Initialize left loaded in memory.
+ */
+struct StatsPaths {
+  uint64_t misses_in_dry = 0;
+  uint64_t stats_in_sd = 0;
+  uint64_t swept_in_sd = 0;
+  uint64_t inputs_in_tree = 0;
+};
+StatsPaths ReadStatsPaths();
 
 class HostPathDevice : public Device {
  public:
@@ -55,6 +73,12 @@ class HostPathDevice : public Device {
  private:
   void PopulateEntry(HostPathEntry* parent_entry);
   size_t MergeEntry(HostPathEntry* entry, const std::filesystem::path& other_directory);
+
+  // On-disk index of the tree (backlog U2, host_path_index.cpp). Read-only devices only.
+  bool ActiveIndex() const;
+  std::filesystem::path PathIndex() const;
+  bool LoadIndex(HostPathEntry* root, uint64_t* inputs, std::string* report);
+  bool SaveIndex(HostPathEntry* root, uint64_t inputs, std::string* reason);
 
   std::string name_;
   std::filesystem::path host_path_;

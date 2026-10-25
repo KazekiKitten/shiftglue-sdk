@@ -13,6 +13,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cctype>
 #include <chrono>
 #include <cstdint>
@@ -104,6 +105,7 @@ constexpr const char* kPresenterPaintCvars[] = {
 }  // namespace
 
 namespace rex::graphics {
+
 
 // Nvidia Optimus/AMD PowerXpress support.
 // These exports force the process to trigger the discrete GPU in multi-GPU
@@ -229,6 +231,7 @@ X_STATUS GraphicsSystem::SetupGuestGpu(runtime::FunctionDispatcher* function_dis
         uint32_t render_fps_limit = UINT32_MAX;
         uint64_t interval_ticks = 1;
         uint64_t last_frame_time = chrono::Clock::QueryGuestTickCount();
+        uint64_t last_swap = kernel::xboxkrnl::VdSwapCount();
         while (vsync_worker_running_) {
           if (chrono::Clock::guest_time_paused()) {
             // Guest time stands still in the background: no vblank is due.
@@ -243,6 +246,11 @@ X_STATUS GraphicsSystem::SetupGuestGpu(runtime::FunctionDispatcher* function_dis
                 render_fps_limit, REXCVAR_GET(video_mode_refresh_rate));
             interval_ticks =
                 std::max(uint64_t(1), uint64_t(double(guest_tick_frequency) / refresh_rate_hz));
+          }
+          if (kernel::xboxkrnl::VblankPerSwap()) {
+            if (kernel::xboxkrnl::WaitSwapForVblank(last_swap, vsync_worker_running_)) MarkVblank();
+            last_frame_time = chrono::Clock::QueryGuestTickCount();
+            continue;
           }
           uint64_t current_time = chrono::Clock::QueryGuestTickCount();
           while (current_time - last_frame_time >= interval_ticks) {

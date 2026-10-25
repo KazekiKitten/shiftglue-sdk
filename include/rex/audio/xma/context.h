@@ -13,6 +13,7 @@
 
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <mutex>
 #include <span>
 
@@ -115,14 +116,34 @@ struct XMA_CONTEXT_DATA {
   // DWORD 10-15
   uint32_t unk_dwords_10_15[6];  // reserved?
 
+  // The PPC thread polls the context while the XMA worker writes PCM.
+  // On ARM64, a plain load of the index does not acquire the samples it
+  // announces. Keep 32-bit words in BE and publish with release/acquire.
+  static uint32_t LoadWord(const void* ptr, size_t index) {
+    auto* words = const_cast<uint32_t*>(static_cast<const uint32_t*>(ptr));
+    return rex::byte_swap(std::atomic_ref<uint32_t>(words[index]).load(std::memory_order_acquire));
+  }
+
   explicit XMA_CONTEXT_DATA(const void* ptr) {
-    memory::copy_and_swap(reinterpret_cast<uint32_t*>(this), reinterpret_cast<const uint32_t*>(ptr),
-                          sizeof(XMA_CONTEXT_DATA) / 4);
+    auto* words = reinterpret_cast<uint32_t*>(this);
+    for (size_t i = 0; i < sizeof(XMA_CONTEXT_DATA) / 4; ++i) {
+      words[i] = LoadWord(ptr, i);
+    }
   }
 
   void Store(void* ptr) {
-    memory::copy_and_swap(reinterpret_cast<uint32_t*>(ptr), reinterpret_cast<const uint32_t*>(this),
-                          sizeof(XMA_CONTEXT_DATA) / 4);
+    static_assert(std::atomic_ref<uint32_t>::is_always_lock_free);
+    static_assert(std::atomic_ref<uint32_t>::required_alignment <= alignof(uint32_t));
+    auto* dest = static_cast<uint32_t*>(ptr);
+    const auto* words = reinterpret_cast<const uint32_t*>(this);
+    // Publish addresses and offsets before the valid bits and the write index.
+    // This is not an atomic snapshot of the 64 bytes: changing the configuration
+    // still requires disabling/locking the context.
+    for (size_t i = 2; i < sizeof(XMA_CONTEXT_DATA) / 4; ++i) {
+      std::atomic_ref<uint32_t>(dest[i]).store(rex::byte_swap(words[i]), std::memory_order_relaxed);
+    }
+    std::atomic_ref<uint32_t>(dest[1]).store(rex::byte_swap(words[1]), std::memory_order_release);
+    std::atomic_ref<uint32_t>(dest[0]).store(rex::byte_swap(words[0]), std::memory_order_release);
   }
 
   bool IsInputBufferValid(uint8_t buffer_index) const {
@@ -289,16 +310,6 @@ class XmaContext {
   static const uint32_t kOutputMaxSizeBytes = 31 * kOutputBytesPerBlock;
   static const uint32_t kMaxFrameSizeinBits = 0x4000 - kBitsPerPacketHeader;
 
-  // The bitstream declares a start padding that the hardware discards. FFmpeg's
-  // xmaframes decoder parses that field and drops it on the floor
-  // (wmaprodec.c decode_frame, "start skip"), emitting the padding as ordinary
-  // output, so its sample numbering runs this far ahead of the numbering the
-  // guest's loop offsets use. Measured at 192 on every wave checked. Left
-  // uncorrected it costs each loop wrap its final 192 samples.
-  static const uint32_t kDecoderStartPadding = 192;
-  static_assert(kDecoderStartPadding < kSamplesPerFrame,
-                "start padding must fit inside one decoded frame");
-
   explicit XmaContext();
   ~XmaContext();
 
@@ -371,7 +382,7 @@ class XmaContext {
   static uint8_t GetOutputPaddingHeadroom(uint8_t requested_padding, int32_t remaining_after_write);
 
   void Decode(XMA_CONTEXT_DATA* data);
-  void Consume(memory::RingBuffer* output_rb, const XMA_CONTEXT_DATA* data);
+  uint32_t Consume(memory::RingBuffer* output_rb, const XMA_CONTEXT_DATA* data);
   void UpdateLoopStatus(XMA_CONTEXT_DATA* data);
   void ClearLocked(XMA_CONTEXT_DATA* data);
   void ResetDecoderState();
@@ -392,6 +403,12 @@ class XmaContext {
   uint32_t id_ = 0;
   uint32_t guest_ptr_ = 0;
   std::mutex lock_;
+  // Fork addition: silence watchdog, measurement only (see NoteProduction in xma_context.cpp).
+  void NoteProduction(bool produced, uint8_t reason, const XMA_CONTEXT_DATA& data);
+  std::chrono::steady_clock::time_point silence_from_{};
+  bool in_silence_ = false;
+  uint32_t passed_silence_ = 0;
+  uint8_t silence_reason_ = 0;
   std::atomic<bool> is_allocated_ = false;
   std::atomic<bool> is_enabled_ = false;
 
@@ -407,10 +424,6 @@ class XmaContext {
   std::array<uint8_t, 1 + 4096> xma_frame_;
   // Conversion buffer for up to 2-channel frame
   std::array<uint8_t, kBytesPerFrameChannel * 2> raw_frame_;
-  // Freshly decoded block, before start-padding realignment
-  std::array<uint8_t, kBytesPerFrameChannel * 2> decoded_frame_;
-  // Tail of the previous decoded block, awaiting the next block's padding head
-  std::array<uint8_t, kBytesPerFrameChannel * 2> carry_frame_;
 
   // Output buffer tracking
   int32_t remaining_subframe_blocks_in_output_buffer_ = 0;

@@ -29,6 +29,12 @@
 #include <rex/ui/window.h>
 
 
+#if REX_PLATFORM_SWITCH
+// Only for RexSwitchSetCurrentThreadPriority and the REX_SWITCH_PRIO_* scheme. This header deliberately
+// does not include switch.h (it explains why itself), so it does not pollute the namespace.
+#include "../core/threading_switch.h"
+#endif
+
 REXCVAR_DEFINE_BOOL(host_present_from_non_ui_thread, true, "UI/Presenter",
                     "Allow presentation from non-UI thread");
 
@@ -41,6 +47,120 @@ REXCVAR_DEFINE_BOOL(host_present_sleep_spin, true, "UI/Presenter",
 
 REXCVAR_DEFINE_BOOL(pinyon_shift_fh1_source_presentation, false, "Pinyon Shift",
                     "Present each real FH1 source frame exactly once");
+
+/*
+ * Present from the game thread even when vsync is implicit.
+ *
+ * Measured on the console: the game rendered ~22.9 images per second and only ~9-11 reached the screen.
+ * Three independent measurements (libnx's nwindowQueueBuffer counter, the unique images in a video
+ * capture and the game's own timer, which advances 0.10-0.12 s per image) give the same factor of 2.
+ *
+ * The cause is below: with implicit vsync (that is, FIFO, which is what the Switch VI surface uses
+ * here) the paint mode always falls into kUIThreadOnRequest. Then the game thread only leaves the image
+ * in the mailbox and requests a paint; the UI thread coalesces those requests (one pending at most) and
+ * the mailbox discards the previous image without presenting it. Result: half the frames are thrown
+ * away with their ~46 ms of GPU work already spent.
+ *
+ * The original reason for that condition is not to block the thread that produces the output on the
+ * vsync wait. That reason does not apply here: the game ran at 9-11 images per second on a 60 Hz panel
+ * when this was measured, so it never waits for a vblank.
+ */
+REXCVAR_DEFINE_BOOL(host_present_ignore_implicit_vsync, true, "UI/Presenter",
+                    "Present from the game thread even if the surface has implicit vsync "
+                    "(FIFO). Without this, with FIFO painting happens on the UI thread and the mailbox "
+                    "drops half of the frames");
+
+#if REX_PLATFORM_SWITCH
+// Off by default. See the long comment below: it lowers the mean and blows up the variance, and
+// the variance is what the player feels.
+#define REX_PRESENT_OWN_THREAD_DEFAULT false
+#else
+#define REX_PRESENT_OWN_THREAD_DEFAULT false
+#endif
+
+/*
+ * Off by default. Several builds were measured, and the verdict is clear.
+ *
+ * The idea was good and so was the diagnosis: presenting cost the recording thread 19.1 ms per frame,
+ * as much as drawing the 1,800 objects of the scene. Moving it to its own thread lowers the mean. What
+ * it does not lower is the variance, and the variance is what the player feels.
+ *
+ * Measured in a session that switched modes halfway, which allows comparing both halves with the same
+ * race and the same console:
+ *
+ *     "RefreshGuestOutput: after"
+ *         with own thread:    mean 6.88 ms, range 0.55 - 17.59
+ *         without own thread: mean 8.05 ms, range 5.42 - 10.09
+ *
+ * With its own thread it gains 1.2 ms on average and pays for it with a range three times wider. Frames
+ * over 50 ms confirm it: 6.60 % with the thread, 2.75 % without it (same session, after it gave up at
+ * 157 s). It was noticeable in play every time, before it was measured.
+ *
+ * The underlying reason: the game thread ends up waiting for the presenter (43 % of frames, 12 ms on
+ * average, in one measurement), and that wait comes sometimes and sometimes not. A steady 38 ms frame
+ * feels better than one that jumps between 33 and 50.
+ *
+ * Not deleted: the mechanism works, it is measured and the switch is still there. It would only pay off
+ * if presenting cost the recording thread nothing, and that needs a separate Vulkan queue, not another
+ * priority tweak (the priority is already applied: "accepted by the kernel"). The device has a single
+ * queue (see docs/platform-notes.md, Presentation).
+ */
+REXCVAR_DEFINE_BOOL(present_own_thread, REX_PRESENT_OWN_THREAD_DEFAULT, "UI/Presenter",
+                    "Present on the presenter's own thread instead of inside the thread that "
+                    "produces the image. The game thread only flags that there is a new image and keeps "
+                    "recording, so the GPU does not run out of work while presenting")
+    .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
+
+/*
+ * See RequestPaintFromPaintThread. Discarding threw away half of the frames, and the share of frames
+ * over 50 ms went from 8.20 % to 47.52 %. Steady beats fast.
+ */
+REXCVAR_DEFINE_BOOL(present_thread_no_discards, true, "UI/Presenter",
+                    "The thread that produces the image waits for the presenter to pick up the previous "
+                    "frame instead of dropping it. With a presenter that keeps up it never waits; if it "
+                    "is tight, it slows the game to its pace, which is STEADY. With false it goes back to "
+                    "the build 113 behavior: higher nominal FPS and far more stuttering");
+
+REXCVAR_DEFINE_INT32(present_thread_wait_max_ms, 50, "UI/Presenter",
+                     "Maximum time of that wait, in ms. It is a safety net in case the "
+                     "presenter hangs, not a mechanism: when it runs out the frame is dropped as before. "
+                     "0 = wait without a limit");
+
+REXCVAR_DEFINE_INT32(present_thread_window, 600, "UI/Presenter",
+                     "Frames in the window used to judge whether the presentation thread keeps "
+                     "up. The MEAN wait is looked at, not the streaks: in build 115 the game "
+                     "waited on 43 % of the frames but never 90 in a row, so the streak-based "
+                     "safeguard did not trigger and stuttering rose from 4.93 % to 6.61 %");
+
+REXCVAR_DEFINE_INT32(present_thread_wait_media_max_us, 1500, "UI/Presenter",
+                     "Microseconds the presenter may cost the game on average, per "
+                     "frame, before the own thread is switched off. 1500 = 1.5 ms on a frame of "
+                     "~38: above that the own thread takes away less than it adds. In build 115 "
+                     "it was 5.2 ms on average per frame (12.07 ms on 43 % of them)");
+
+
+REXCVAR_DEFINE_INT32(present_thread_grace_frames, 3000, "UI/Presenter",
+                     "Grace frames before the give-up can trigger. During "
+                     "startup and loads the three cores are saturated and the presenter arrives "
+                     "late for reasons that do not repeat during gameplay; in build 114 it gave up "
+                     "after 34 seconds because of that and the whole run took the old path");
+
+/*
+ * Horizon priority of the new thread. 0x2C is REX_SWITCH_PRIO_PRESENT, the band the SDK itself reserves
+ * for presentation (core/threading_switch.h): no new priority is added to the scheme, the presentation
+ * work is moved into a thread that does only that.
+ *
+ * Why 0x2C and not another:
+ *   - Below audio (0x2B), which is left alone.
+ *   - Above the guests (0x3B). 0x3B would not work: the game threads busy-wait and would starve it.
+ *   - Above the ring, which runs at 0x2D. On Horizon only 0x3B is time-sliced and the other bands are
+ *     cooperative, so a presenter at the same priority as the ring only runs when the ring blocks, and
+ *     it starved (see docs/platform-notes.md, Threads). The thread spends almost all its time blocked
+ *     on fences, not using CPU.
+ */
+REXCVAR_DEFINE_INT32(present_thread_priority, 0x2C, "UI/Presenter",
+                     "Horizon priority of the presentation thread (0x1C-0x3B). 0x2C by default "
+                     "(REX_SWITCH_PRIO_PRESENT). No effect outside the Switch");
 
 REXCVAR_DEFINE_BOOL(present_letterbox, true, "UI/Presenter",
                     "Enable letterboxing for non-native aspect ratios");
@@ -239,6 +359,11 @@ Presenter::~Presenter() {
   // No intrusive lifetime management must be performed from UI drawers - defer
   // it if needed.
   assert_false(is_executing_ui_drawers_);
+
+  // Safety net. By the time this runs, the derived part (the one implementing PaintAndPresentImpl) is
+  // already destroyed, so the thread must have been stopped before: the derived presenter's destructor
+  // stops it in its first line. If it were still alive, this at least does not leave it running loose.
+  ShutdownPaintThread();
 
 #if REX_PLATFORM_WIN32
   if (dxgi_ui_tick_thread_.joinable()) {
@@ -594,7 +719,22 @@ void Presenter::PublishGuestOutput() {
 
   // Trigger the presentation on the host.
   PaintResult paint_result = PaintResult::kNotPresented;
-  {
+  /*
+   * With its own presenter thread, this only signals and moves on.
+   *
+   * This is the exact point where the thread that feeds the GPU stayed blocked for 6.82 ms presenting
+   * (measured as "RefreshGuestOutput: after") and, meanwhile, consumed no packets, so the GPU ran
+   * dry for 6.29 ms. With the own thread it marks the frame and leaves.
+   *
+   * The atomic copy of the mode is read so as not to take paint_mode_mutex_, which is exactly the lock
+   * the paint thread holds the whole time it paints (see presenter.h). Taking it here would block for
+   * the same milliseconds again and achieve nothing.
+   */
+  if (paint_thread_active_.load(std::memory_order_acquire) &&
+      paint_mode_fast_.load(std::memory_order_acquire) ==
+          PaintMode::kGuestOutputThreadImmediately) {
+    RequestPaintFromPaintThread();
+  } else {
     std::lock_guard<std::mutex> paint_mode_mutex_lock(paint_mode_mutex_);
     switch (paint_mode_) {
       case PaintMode::kNone:
@@ -1293,9 +1433,23 @@ void Presenter::SetPaintModeFromUIThread(PaintMode new_mode) {
   if (paint_mode_ == new_mode) {
     return;
   }
+  // Say it in the log. Whether every rendered frame reaches the screen depends on this.
+  REXLOG_INFO("Presenter: paint mode -> {} (implicit vsync {}, UI drawers {})",
+              new_mode == PaintMode::kGuestOutputThreadImmediately
+                  ? "from the game thread, presenting immediately"
+                  : (new_mode == PaintMode::kUIThreadOnRequest ? "on the UI thread, on request"
+                                                               : "none"),
+              surface_paint_connection_has_implicit_vsync_ ? "yes" : "no", ui_drawers_.size());
+  // The own thread is started before the mode is announced, so the game thread never sees
+  // kGuestOutputThreadImmediately with the thread half set up.
+  if (new_mode == PaintMode::kGuestOutputThreadImmediately) {
+    StartPaintThreadFromUIThread();
+  }
   {
     std::lock_guard<std::mutex> lock(paint_mode_mutex_);
     paint_mode_ = new_mode;
+    // The copy the game thread reads without the lock (see presenter.h).
+    paint_mode_fast_.store(new_mode, std::memory_order_release);
   }
   UpdateUITicksNeededFromUIThread();
 }
@@ -1310,7 +1464,8 @@ Presenter::PaintMode Presenter::GetDesiredPaintModeFromUIThread(bool is_paintabl
   if (!REXCVAR_GET(host_present_from_non_ui_thread)) {
     return PaintMode::kUIThreadOnRequest;
   }
-  if (surface_paint_connection_has_implicit_vsync_) {
+  if (surface_paint_connection_has_implicit_vsync_ &&
+      !REXCVAR_GET(host_present_ignore_implicit_vsync)) {
     // Don't be causing host vertical sync CPU waits in the thread generating
     // the guest output.
     return PaintMode::kUIThreadOnRequest;
@@ -1564,6 +1719,253 @@ Presenter::PaintResult Presenter::PaintAndPresent(bool execute_ui_drawers) {
       break;
   }
   return result;
+}
+
+// The presenter's own thread. See the long comment in presenter.h.
+
+void Presenter::StartPaintThreadFromUIThread() {
+  if (paint_thread_ || !REXCVAR_GET(present_own_thread)) {
+    return;
+  }
+  {
+    std::lock_guard<std::mutex> lock(paint_thread_mutex_);
+    paint_thread_pending_ = false;
+    paint_thread_shutdown_ = false;
+  }
+  paint_thread_ = rex::thread::Thread::Create({}, [this]() { PaintThreadMain(); });
+  if (!paint_thread_) {
+    // Not fatal: without the thread, painting keeps happening inside the game thread, as always.
+    REXLOG_WARN(
+        "Presenter: could not create the presentation thread; presenting on the game thread");
+    return;
+  }
+  paint_thread_->set_name("Presenter Paint");
+  paint_thread_active_.store(true, std::memory_order_release);
+  REXLOG_INFO(
+      "Presenter: own presentation thread running (Horizon priority {:#x}). The thread that "
+      "produces the image no longer blocks while presenting",
+      uint32_t(REXCVAR_GET(present_thread_priority)));
+}
+
+void Presenter::ShutdownPaintThread() {
+  if (!paint_thread_) {
+    return;
+  }
+  // First stop receiving new signals, then wake it up so it sees the exit flag.
+  paint_thread_active_.store(false, std::memory_order_release);
+  {
+    std::lock_guard<std::mutex> lock(paint_thread_mutex_);
+    paint_thread_shutdown_ = true;
+    paint_thread_free_.notify_all();  // nobody may be left waiting when it stops
+    // Always signal with the lock held: deciding to sleep and signaling without the lock is what
+    // hung the vertex copy thread (see docs/platform-notes.md, Threads).
+    paint_thread_signal_.notify_all();
+  }
+  rex::thread::Wait(paint_thread_.get(), false);
+  paint_thread_.reset();
+  REXLOG_INFO("Presenter: presentation thread stopped ({} signals, {} painted, {} discarded)",
+              paint_thread_warnings_, paint_thread_painted_, paint_thread_discarded_);
+}
+
+/*
+ * Do not discard: wait.
+ *
+ * An own-thread version that discarded the previous frame whenever a new one arrived before it could be
+ * presented measured this on the console: the game produced 26.25 frames/s and 13.37 reached the window.
+ * Half were thrown away. And the result was not "less latency": frames over 50 ms went from 8.20 % to
+ * 47.52 %. Irregular discarding is stutter, which is exactly what has to be eliminated.
+ *
+ * So if the presenter has not taken the previous frame yet, the game thread waits until it does. In the
+ * good case (the presenter has headroom) it never waits and this costs nothing. In the bad case, the
+ * game slows down to the presenter's pace, which is exactly the behavior without an own thread: a lower
+ * FPS figure, but steady. Between a nice figure with stutters and a lower one without them, the lower
+ * steady one is preferred.
+ *
+ * The timeout is a safety net, not a mechanism: if the presenter hung, the game does not hang with it.
+ * When it expires, the frame is discarded as before and counted.
+ */
+void Presenter::RequestPaintFromPaintThread() {
+  uint64_t warnings, painted, discarded, waits, wait_ns;
+  bool give_up = false;
+  {
+    std::unique_lock<std::mutex> lock(paint_thread_mutex_);
+    if (paint_thread_pending_) {
+      if (REXCVAR_GET(present_thread_no_discards)) {
+        const int32_t deadline_ms = REXCVAR_GET(present_thread_wait_max_ms);
+        const auto t0 = std::chrono::steady_clock::now();
+        if (deadline_ms > 0) {
+          paint_thread_free_.wait_for(lock, std::chrono::milliseconds(deadline_ms),
+                                       [this] { return !paint_thread_pending_ || paint_thread_shutdown_; });
+        } else {
+          paint_thread_free_.wait(lock,
+                                   [this] { return !paint_thread_pending_ || paint_thread_shutdown_; });
+        }
+        ++paint_thread_waits_;
+        const uint64_t ns = uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                         std::chrono::steady_clock::now() - t0)
+                                         .count());
+        paint_thread_wait_ns_ += ns;
+        /*
+         * Safety net: never worse than without the own thread.
+         *
+         * Waiting for the presenter is only a good idea if the presenter has headroom. If it kept arriving
+         * late (it once took 54 ms per iteration because it was being preempted), waiting for it would leave
+         * the game at 18 FPS, that is, worse than presenting on the game thread itself. So if long waits
+         * pile up, the own thread is turned off and the usual path is used again, which is measured at
+         * 24.9 FPS with 8.2 % stutter.
+         *
+         * It does not turn itself back on: oscillating between the two paths would be worse than either. It
+         * is written to the log so it is known what happened.
+         */
+        /*
+         * The window, not consecutive waits.
+         *
+         * Counting consecutive long waits does not work, as measured: the game waited for the presenter on
+         * 43 % of frames, 12.07 ms on average, and since those waits were interleaved there were never 90 in
+         * a row. The own thread never gave up during the whole session and all the stutter reached the
+         * screen (frames over 50 ms rose from 4.93 % to 6.61 %).
+         *
+         * What matters is not the streak: it is how long the game waits on average. If the average wait
+         * over the last window exceeds the threshold, the presenter cannot keep up and the usual path is
+         * used again, which is measured and better.
+         */
+        paint_thread_window_ns_ += ns;
+        ++paint_thread_window_n_;
+        /*
+         * Do not give up during startup.
+         *
+         * This once fired at 34 seconds, that is, while loading, when the three cores are saturated
+         * decompressing and presentation is nowhere near what it will be in a race. Since giving up was
+         * permanent, the whole race ran on the old path and the own thread was never tested where it
+         * matters. A design mistake, not a fault of the fix: in that same log, the `record` stage had
+         * dropped from 53.38 ms to 8.59 thanks to the priority.
+         *
+         * So giving up only counts once the game has been delivering real frames for a while. Before that,
+         * long waits are ignored for the purpose of giving up (they are still counted for the report, which
+         * is what tells whether it was needed).
+         */
+        const int32_t grace = REXCVAR_GET(present_thread_grace_frames);
+        const int32_t window = REXCVAR_GET(present_thread_window);
+        const int32_t threshold_us = REXCVAR_GET(present_thread_wait_media_max_us);
+        if (paint_thread_warnings_ < uint64_t(grace > 0 ? grace : 0)) {
+          paint_thread_window_ns_ = 0;
+          paint_thread_window_n_ = 0;
+        } else if (window > 0 && paint_thread_window_n_ >= uint64_t(window)) {
+          // Average over all frames of the window, not only those that waited: what is
+          // compared is how much the presenter costs the game per frame.
+          const double media_us = double(paint_thread_window_ns_) / 1000.0 / double(window);
+          paint_thread_wait_media_us_ = media_us;
+          if (threshold_us > 0 && media_us > double(threshold_us)) {
+            give_up = true;
+          }
+          paint_thread_window_ns_ = 0;
+          paint_thread_window_n_ = 0;
+        }
+      }
+      // If it is still marked (timeout expired, or discards allowed), then the previous frame is thrown away.
+      if (paint_thread_pending_) {
+        ++paint_thread_discarded_;
+      }
+    }
+    paint_thread_pending_ = true;
+    ++paint_thread_warnings_;
+    warnings = paint_thread_warnings_;
+    painted = paint_thread_painted_;
+    discarded = paint_thread_discarded_;
+    waits = paint_thread_waits_;
+    wait_ns = paint_thread_wait_ns_;
+    paint_thread_signal_.notify_one();
+  }
+  // The log, outside the lock.
+  if (give_up && paint_thread_active_.exchange(false)) {
+    REXLOG_WARN(
+        "[presenter] the own thread cannot keep up: the game has been waiting on it {:.2f} ms on average per "
+        "frame, above the limit. It is switched off and presenting goes back to the game thread, "
+        "which is what build 114 did: lower FPS, but smoother",
+        paint_thread_wait_media_us_ / 1000.0);
+  }
+  if (warnings % 600 == 0) {
+    REXLOG_INFO(
+        "[presenter] own thread: {} frames signaled, {} presented, {} discarded ({:.1f} %); "
+        "the game waited for the presenter {} times, {:.2f} ms on average",
+        warnings, painted, discarded, 100.0 * double(discarded) / double(warnings), waits,
+        waits ? double(wait_ns) / 1e6 / double(waits) : 0.0);
+  }
+}
+
+void Presenter::PaintFromPaintThread() {
+  PaintResult paint_result = PaintResult::kNotPresented;
+  {
+    // The paint_mode_ contract does not change: whoever paints holds this lock the whole time it paints,
+    // which is what gives the UI its barrier to disconnect without being painted over.
+    std::lock_guard<std::mutex> paint_mode_mutex_lock(paint_mode_mutex_);
+    // The mode may have changed between the signal and now (the game thread read it without the lock on
+    // purpose). The real one is checked here, and the same is done as on the usual path: if control has
+    // passed to the UI in the meantime (opening the menu, for example), the UI is asked to paint, so that
+    // frame is not lost in the transition.
+    switch (paint_mode_) {
+      case PaintMode::kNone:
+        break;
+      case PaintMode::kUIThreadOnRequest:
+        RequestPaintOrConnectionRecoveryViaWindow(true);
+        break;
+      case PaintMode::kGuestOutputThreadImmediately:
+        if (surface_paint_connection_state_ == SurfacePaintConnectionState::kConnectedPaintable) {
+          paint_result = PaintAndPresent(false);
+          if (surface_paint_connection_state_ == SurfacePaintConnectionState::kConnectedOutdated) {
+            RequestPaintOrConnectionRecoveryViaWindow(true);
+          }
+        }
+        break;
+    }
+  }
+  // Outside the lock, same as in RefreshGuestOutput.
+  if (host_gpu_loss_callback_) {
+    if (paint_result == PaintResult::kGpuLostResponsible) {
+      host_gpu_loss_callback_(true, false);
+    } else if (paint_result == PaintResult::kGpuLostExternally) {
+      host_gpu_loss_callback_(false, false);
+    }
+  }
+}
+
+void Presenter::PaintThreadMain() {
+#if REX_PLATFORM_SWITCH
+  const int32_t priority = REXCVAR_GET(present_thread_priority);
+  if (priority >= 0x1C && priority <= 0x3B) {
+    /*
+     * Checked, not assumed. The log used to print the cvar value and take for granted that the kernel
+     * had accepted it; if threadGetSelf() returned null (our threads come from pthread_create), the call
+     * was a silent no-op and the presenter was left competing head-to-head with the ring. That would
+     * explain the 18-22 ms it took to record a quad.
+     */
+    const bool ok = RexSwitchSetCurrentThreadPriorityOk(priority);
+    REXLOG_INFO("[presenter] Horizon priority {:#x}: {}", uint32_t(priority),
+                ok ? "accepted by the kernel" : "*** REJECTED: the thread keeps the default one ***");
+  } else {
+    REXLOG_WARN("Presenter: present_thread_priority = {} is outside 0x1C-0x3B: keeping the default",
+                priority);
+  }
+#endif
+  for (;;) {
+    {
+      std::unique_lock<std::mutex> lock(paint_thread_mutex_);
+      while (!paint_thread_pending_ && !paint_thread_shutdown_) {
+        paint_thread_signal_.wait(lock);
+      }
+      if (paint_thread_shutdown_) {
+        return;
+      }
+      // Clear the mark before painting: if a new image arrives while we paint, it is marked again and we
+      // go around once more. Clearing it afterwards would lose that signal.
+      paint_thread_pending_ = false;
+      ++paint_thread_painted_;
+      // And signal the game thread in case it was waiting for us to take this one. Inside the lock, as
+      // the lost wake-up rule requires (see docs/platform-notes.md, Threads).
+      paint_thread_free_.notify_one();
+    }
+    PaintFromPaintThread();
+  }
 }
 
 void Presenter::HandleUIDrawersChangeFromUIThread(bool drawers_were_empty) {
