@@ -166,6 +166,9 @@ std::atomic<uint64_t> last_guest_tick_count_{0};
 uint64_t last_host_tick_count_ = Clock::QueryHostTickCount();
 // Mutex to ensure last_host_tick_count_ and last_guest_tick_count_ are in sync
 std::mutex tick_mutex_;
+// FH1-nx (ShiftGlue's Clock::set_guest_time_paused, which its app calls while the window is in the background): while
+// set, UpdateGuestClock advances no guest ticks.
+std::atomic<bool> guest_time_paused_{false};
 
 void RecomputeGuestTickScalar() {
   // Create a rational number with numerator (first) and denominator (second)
@@ -204,7 +207,9 @@ uint64_t UpdateGuestClock() {
         host_tick_count > last_host_tick_count_ ? host_tick_count - last_host_tick_count_ : 0;
     last_host_tick_count_ = host_tick_count;
     uint64_t guest_tick_delta =
-        host_tick_delta * guest_tick_ratio_.first / guest_tick_ratio_.second;
+        guest_time_paused_.load(std::memory_order_relaxed)
+            ? 0
+            : host_tick_delta * guest_tick_ratio_.first / guest_tick_ratio_.second;
     const uint64_t guest_tick_count =
         last_guest_tick_count_.load(std::memory_order_relaxed) + guest_tick_delta;
     last_guest_tick_count_.store(guest_tick_count, std::memory_order_release);
@@ -265,6 +270,22 @@ void Clock::set_guest_time_scalar(double scalar) {
 
   guest_time_scalar_ = scalar;
   RecomputeGuestTickScalar();
+}
+
+void Clock::set_guest_time_paused(bool paused) {
+  if (REXCVAR_GET(clock_no_scaling)) {
+    return;
+  }
+  // Brings the guest count up to now under the old state, then restarts the host base so the change takes effect
+  // from this moment.
+  UpdateGuestClock();
+  std::lock_guard lock(tick_mutex_);
+  last_host_tick_count_ = Clock::QueryHostTickCount();
+  guest_time_paused_.store(paused, std::memory_order_relaxed);
+}
+
+bool Clock::guest_time_paused() {
+  return guest_time_paused_.load(std::memory_order_relaxed);
 }
 
 std::pair<uint64_t, uint64_t> Clock::guest_tick_ratio() {

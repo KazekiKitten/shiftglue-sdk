@@ -105,9 +105,6 @@ extern const PPCFuncMapping PPCFuncMappings[];
 // boundaries cannot retain one host stack frame per guest iteration.
 #if defined(__clang__) && !defined(REXGLUE_PROFILE_GUEST_FUNCTIONS)
 #define REX_TAIL_CALL(name) [[clang::musttail]] return name(ctx, base)
-#elif defined(__GNUC__) && __GNUC__ >= 15 && !defined(REXGLUE_PROFILE_GUEST_FUNCTIONS)
-// FH1-nx (the Switch, devkitA64's GCC 16): GCC 15 and later guarantee the tail call too.
-#define REX_TAIL_CALL(name) [[gnu::musttail]] return name(ctx, base)
 #else
 #define REX_TAIL_CALL(name) \
   do {                      \

@@ -32,7 +32,9 @@ target_include_directories(rexinput PUBLIC
     $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>
 )
 if(REXGLUE_PLATFORM_SWITCH)
-    target_sources(rexinput PRIVATE switch/switch_input_driver.cpp)
+    # FH1-nx: the wheel shaping (no SDL in it) and the SDL controller API answering "no controllers", which Pinyon
+    # Shift's settings screens call.
+    target_sources(rexinput PRIVATE switch/switch_input_driver.cpp sdl/wheel.cpp switch/sdl_absent_switch.cpp)
 elseif(WIN32)
     target_sources(rexinput PRIVATE sdl/sdl_input_driver.cpp sdl/joystick_mapping.cpp
         sdl/wheel.cpp sdl/hid_direct_win.cpp xinput/xinput_input_driver.cpp)

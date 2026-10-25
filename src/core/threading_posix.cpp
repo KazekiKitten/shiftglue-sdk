@@ -267,6 +267,11 @@ void SleepUntil(std::chrono::steady_clock::time_point deadline, std::chrono::mic
   }
 }
 
+// FH1-nx: ShiftGlue's (its command processor waits for a deadline with it).
+void WaitUntil(std::chrono::steady_clock::time_point deadline) {
+  std::this_thread::sleep_until(deadline);
+}
+
 void Sleep(std::chrono::microseconds duration) {
   timespec rqtp = DurationToTimeSpec(duration);
   timespec rmtp = {};

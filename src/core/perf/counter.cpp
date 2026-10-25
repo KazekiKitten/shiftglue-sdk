@@ -472,6 +472,8 @@ int64_t ProcessCpuTimeNs() {
   user_time.LowPart = user.dwLowDateTime;
   user_time.HighPart = user.dwHighDateTime;
   return int64_t(kernel_time.QuadPart + user_time.QuadPart) * 100;
+#elif REX_PLATFORM_SWITCH
+  return 0;  // FH1-nx: no process CPU clock on Horizon
 #else
   timespec time = {};
   if (clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &time)) return 0;
@@ -560,7 +562,7 @@ std::vector<std::string> ThreadCpuPrefixes() {
 }
 
 int64_t ThreadCpuNs(int64_t tid) {
-#if REX_PLATFORM_LINUX
+#if REX_PLATFORM_LINUX && !REX_PLATFORM_SWITCH
   timespec time = {};
   const clockid_t clock = clockid_t((~clockid_t(tid) << 3) | 6);
   if (clock_gettime(clock, &time)) return -1;
@@ -688,6 +690,9 @@ int64_t CurrentThreadCpuTimeNs() {
   user_time.LowPart = user.dwLowDateTime;
   user_time.HighPart = user.dwHighDateTime;
   return int64_t(kernel_time.QuadPart + user_time.QuadPart) * 100;
+#elif REX_PLATFORM_SWITCH
+  // FH1-nx: Horizon's newlib has no per-thread CPU clock.
+  return 0;
 #else
   timespec time = {};
   if (clock_gettime(CLOCK_THREAD_CPUTIME_ID, &time)) return 0;
@@ -702,7 +707,7 @@ uint64_t ProcessResidentBytes() {
     return counters.WorkingSetSize;
   }
   return 0;
-#elif REX_PLATFORM_LINUX
+#elif REX_PLATFORM_LINUX && !REX_PLATFORM_SWITCH
   // statm: total and resident pages.
   std::ifstream statm("/proc/self/statm");
   uint64_t total = 0, resident = 0;

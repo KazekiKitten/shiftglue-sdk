@@ -101,6 +101,11 @@ size_t allocation_granularity() {
   return kPage;
 }
 
+// FH1-nx (ShiftGlue's xmemory.cpp asks): views take any 4 KB offset, the page size.
+bool MapFileViewOffsetsAreExact() {
+  return true;
+}
+
 bool IsWritableExecutableMemorySupported() {
   // ReXGlue is static recompilation: it does not generate code at run time, so it
   // does not need pages that are writable and executable at once. And a Horizon
@@ -229,6 +234,14 @@ bool Protect(void* base_address, size_t length, PageAccess access, PageAccess* o
                  reinterpret_cast<uintptr_t>(base_address), length);
   }
   return ok;
+}
+
+// FH1-nx (Pinyon Shift checks guest pointers with it before reading): the guest window's own page state, as the POSIX
+// branch for systems without process_vm_readv. An address outside the window is reported unreadable.
+bool IsHostReadable(const void* address) {
+  size_t length = page_size();
+  PageAccess access = PageAccess::kNoAccess;
+  return QueryProtect(const_cast<void*>(address), length, access) && access != PageAccess::kNoAccess;
 }
 
 bool QueryProtect(void* base_address, size_t& length, PageAccess& access_out) {

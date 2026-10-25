@@ -163,6 +163,11 @@ if(REXGLUE_ENABLE_TRACY)
         $<$<NOT:$<CONFIG:Release>>:REXGLUE_ENABLE_PROFILING>)
 endif()
 
+# FH1-nx: ShiftGlue's graphics, presenter and kernel code call the registry unconditionally, so it is built on the
+# Switch too, where sa2-nx's toolchain turns the counters off (only the compile definition follows the option).
+if(REXGLUE_PLATFORM_SWITCH AND NOT REXGLUE_ENABLE_PERF_COUNTERS)
+    target_sources(rexcore PRIVATE perf/counter.cpp)
+endif()
 if(REXGLUE_ENABLE_PERF_COUNTERS)
     target_sources(rexcore PRIVATE perf/counter.cpp)
     target_compile_definitions(rexcore PUBLIC
