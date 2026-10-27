@@ -427,7 +427,33 @@ void RtlEnterCriticalSection(X_RTL_CRITICAL_SECTION* cs, uint32_t cur_thread) {
 
   if (rex::thread::atomic_inc(&cs->lock_count) != 0) {
     // Create a full waiter.
-    xeKeWaitForSingleObject(reinterpret_cast<void*>(cs), 8, 0, 0, nullptr);
+    // FH1-nx (diagnosis): in 3 s slices, logging the section, its owner and the waiter each time one runs out (the
+    // prologue race's hang: the main thread waited here for good). The wait itself is unchanged.
+    uint64_t timeout = uint64_t(-30'000'000ll);  // 3 s, relative, in 100 ns units
+    uint32_t vueltas = 0;
+    while (xeKeWaitForSingleObject(reinterpret_cast<void*>(cs), 8, 0, 0, &timeout) == X_STATUS_TIMEOUT) {
+      if (++vueltas > 20) {
+        continue;  // reported enough
+      }
+      auto* memory = kernel_state()->memory();
+      const uint32_t owner_ptr = cs->owning_thread;
+      std::string owner = "none";
+      if (owner_ptr) {
+        if (auto t = XObject::GetNativeObject<XThread>(kernel_state(), memory->TranslateVirtual(owner_ptr))) {
+          const auto* ctx = t->thread_state() ? t->thread_state()->context() : nullptr;
+          owner = fmt::format("thread {:X} '{}' (guest lr {:08X})", t->thread_id(), t->name(),
+                              ctx ? uint32_t(ctx->lr) : 0u);
+        } else {
+          owner = fmt::format("guest object {:08X} (not a known thread)", owner_ptr);
+        }
+      }
+      const auto* waiter = runtime::ThreadState::Get();
+      REXKRNL_ERROR("RtlEnterCriticalSection: waiting {} s for section {:08X} (lock count {}, recursion {}), owner {}; "
+                    "waiter thread {:X} at guest lr {:08X}",
+                    vueltas * 3, memory->HostToGuestVirtual(cs), cs->lock_count, int32_t(cs->recursion_count), owner,
+                    XThread::GetCurrentThreadId(),
+                    waiter && waiter->context() ? uint32_t(waiter->context()->lr) : 0u);
+    }
   }
 
   assert_true(cs->owning_thread == 0);
