@@ -3711,7 +3711,7 @@ void CommandProcessor::LoadGuestShader(xenos::ShaderType shader_type, uint32_t a
     return;
   }
   decode_last_shader_load_[shader_type == xenos::ShaderType::kPixel].valid = false;
-  RecordCall([this, shader_type, addr, ucode, size_dwords, ucode_hash]() {
+  auto load = [this, shader_type, addr, ucode, size_dwords, ucode_hash]() {
     auto shader = ucode_hash ? LoadShaderHashed(shader_type, addr, ucode, size_dwords, ucode_hash)
                              : LoadShader(shader_type, addr, ucode, size_dwords);
     if (shader_type == xenos::ShaderType::kVertex) {
@@ -3719,7 +3719,15 @@ void CommandProcessor::LoadGuestShader(xenos::ShaderType shader_type, uint32_t a
     } else {
       active_pixel_shader_ = shader;
     }
-  });
+  };
+  if (!record_split_) {
+    // Recorded inline (RecordCall would run it at once): called directly, without the std::function, whose
+    // captures do not fit its inline storage, so every load allocated and freed (FH1-nx: ~3,900 loads a frame,
+    // 4.6 % of the ring thread in malloc and free).
+    load();
+    return;
+  }
+  RecordCall(std::move(load));
 }
 
 void CommandProcessor::ExecuteLoadShaderRecord(const uint32_t* words) {
