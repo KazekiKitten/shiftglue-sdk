@@ -101,6 +101,23 @@ struct RecompilerConfig {
   bool skipMsr = false;
   bool crRegistersAsLocalVariables = false;
   bool nonArgumentRegistersAsLocalVariables = false;
+  /// non_argument_as_local_keep (renut-nx, from sa2-nx): functions that keep r0/r2/r11/r12/f0/v32-v63 in ctx because
+  /// a caller passes a value to them there (tools/non_argument_audit.py, ENTRY) or reads one they leave there (RET);
+  /// their localizing callers hand those registers over around the call.
+  std::unordered_set<uint32_t> nonArgumentKeep;
+  /// rotate_word_shifts (renut-nx): rlwinm / rlwimi with a non-wrapping mask as the 32-bit shift, extract or rotate
+  /// it is (one A64 instruction where the 64-bit rotate of the duplicated word took two or three).
+  bool rotateWordShifts = false;
+  /// renut-nx / sa2-nx "diet" options (rex/ppc/diet_ops.h, bit-identical lowerings):
+  /// fcti_inline: fctid / fctiw / fctidz as rex::ppc::fctid ... (frinti + fcvtzs on AArch64). Also a CORRECTION: simde's
+  /// portable conversion rounds with C round() (halves away from zero); the 360 rounds in the current mode (to even).
+  bool fctiInline = false;
+  /// fctiwz_inline: fctiwz as fcvtzs plus a NaN select (rex::ppc::fctiwz).
+  bool fctiwzInline = false;
+  /// div_inline: divw / divwu / divd / divdu through rex::ppc::divw ...: sdiv / udiv on AArch64, no branch.
+  bool divInline = false;
+  /// dcbt_prefetch: dcbt / dcbtst as REX_PREFETCH(ea) (a host prefetch of the same address) instead of nothing.
+  bool dcbtPrefetch = false;
   /// Keep the non-volatile registers a function uses in C++ locals, publishing
   /// the written ones to ctx at every call and return. Correct on FH1, but its
   /// hot threads spent 7-13 % more cycles per frame on x86-64 than with the

@@ -157,7 +157,11 @@ extern const PPCFuncMapping PPCFuncMappings[];
 // x86-64 macOS (4 KB pages) and Linux or Android builds made for 4 KB-page
 // kernels (REX_PHYSICAL_HEAP_4K_PAGES). Elsewhere the view is mapped rounded
 // down to the page size and accesses at or above 0xE0000000 add 0x1000 back.
-#if REX_PLATFORM_WIN32 || (REX_PLATFORM_MAC && !REX_ARCH_ARM64) || defined(REX_PHYSICAL_HEAP_4K_PAGES)
+// FH1-nx (2026-11-04): Horizon maps with 4 KB pages and granularity, so the Switch runtime always picks offset 0
+// (PhysicalHeap::Initialize stops the game otherwise). As a run-time variable it cost every computed guest access a
+// compare and a branch (832,356 of them in the ELF).
+#if REX_PLATFORM_WIN32 || (REX_PLATFORM_MAC && !REX_ARCH_ARM64) || defined(REX_PHYSICAL_HEAP_4K_PAGES) || \
+    REX_PLATFORM_SWITCH
 #define REX_PHYS_HOST_OFFSET(addr) 0u
 #elif REX_PLATFORM_MAC
 #define REX_PHYS_HOST_OFFSET(addr) (((u32)(addr) >= 0xE0000000u) ? 0x1000u : 0u)
@@ -170,6 +174,10 @@ extern "C" uint32_t rex_physical_host_offset_e0;
 #endif
 
 #define REX_RAW_ADDR(x) (base + (u32)(x) + REX_PHYS_HOST_OFFSET(x))
+// dcbt / dcbtst with the generator's dcbt_prefetch option (renut-nx): the host's prefetch of the same address.
+#ifndef REX_PREFETCH
+#define REX_PREFETCH(x, write) __builtin_prefetch((const void*)REX_RAW_ADDR(x), (write))
+#endif
 
 #define REX_LOAD_U8(x) (*(volatile u8*)(base + (u32)(x) + REX_PHYS_HOST_OFFSET(x)))
 #define REX_LOAD_U16(x) __builtin_bswap16(*(volatile u16*)(base + (u32)(x) + REX_PHYS_HOST_OFFSET(x)))

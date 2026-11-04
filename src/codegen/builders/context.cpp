@@ -60,6 +60,25 @@ bool BuilderContext::localizeNonVolatiles() const {
          !isSaveRestoreHelper(fn.name());
 }
 
+// non_argument_as_local (renut-nx, from sa2-nx via peggle2-nx). The six registers are volatile and pass no
+// arguments in the 360 ABI, so a value crosses a call in them only where tools/non_argument_audit.py (FH1-nx) finds
+// one; those functions are on non_argument_as_local_keep and keep the registers in ctx, and their localizing
+// callers hand them over (handOverNonArguments).
+bool BuilderContext::localizeNonArguments() const {
+  return config().nonArgumentRegistersAsLocalVariables && !locals.allRegisters && !fn.sharesRegisters() &&
+         !keepsNonArgumentsInCtx(fn);
+}
+
+bool BuilderContext::keepsNonArgumentsInCtx(const rex::codegen::FunctionNode& function) const {
+  return config().nonArgumentKeep.count(static_cast<uint32_t>(function.base())) != 0 ||
+         isSaveRestoreHelper(function.name()) || function.sharesRegisters();
+}
+
+void BuilderContext::handOverNonArguments(std::string_view indent, bool back) {
+  if (localizeNonArguments())
+    println("{}//@na-{}", indent, back ? "back" : "in");
+}
+
 bool BuilderContext::isReferenceCopy() const {
   return emitCtx.namePrefix == "ref_";
 }
@@ -249,8 +268,7 @@ void BuilderContext::reloadLocalNonVolatiles(std::string_view indent) {
 std::string BuilderContext::r(size_t index) {
   const auto& cfg = config();
   if (locals.allRegisters ||
-      (cfg.nonArgumentRegistersAsLocalVariables &&
-       (index == 0 || index == 2 || index == 11 || index == 12)) ||
+      (localizeNonArguments() && (index == 0 || index == 2 || index == 11 || index == 12)) ||
       (localizeNonVolatiles() && index >= 14)) {
     locals.r[index] = true;
     return fmt::format("r{}", index);
@@ -260,7 +278,7 @@ std::string BuilderContext::r(size_t index) {
 
 std::string BuilderContext::f(size_t index) {
   const auto& cfg = config();
-  if (locals.allRegisters || (cfg.nonArgumentRegistersAsLocalVariables && index == 0) ||
+  if (locals.allRegisters || (localizeNonArguments() && index == 0) ||
       (localizeNonVolatiles() && cfg.nonVolatileFprsAsLocalVariables && index >= 14)) {
     locals.f[index] = true;
     return fmt::format("f{}", index);
@@ -271,7 +289,7 @@ std::string BuilderContext::f(size_t index) {
 std::string BuilderContext::v(size_t index) {
   const auto& cfg = config();
   if (locals.allRegisters ||
-      (cfg.nonArgumentRegistersAsLocalVariables && (index >= 32 && index <= 63)) ||
+      (localizeNonArguments() && (index >= 32 && index <= 63)) ||
       (localizeNonVolatiles() && cfg.nonVolatileVectorsAsLocalVariables &&
        ((index >= 14 && index <= 31) || (index >= 64 && index <= 127)))) {
     locals.v[index] = true;
@@ -440,7 +458,9 @@ void BuilderContext::emit_function_call(uint32_t address) {
       if (targetFn->sharesRegisters() && localizeNonVolatiles()) {
         publishLocalNonVolatiles("\t");
         emitCtx.reference(name);
+        handOverNonArguments("\t", false);
         println("\t{}(ctx, base);", callee);
+        handOverNonArguments("\t", true);
         reloadLocalNonVolatiles("\t");
         return;
       }
@@ -449,10 +469,15 @@ void BuilderContext::emit_function_call(uint32_t address) {
       // ABI calls, so the checks skip them.
       const bool poison = cfg.abiPoisonChecks &&
                           !(name.find("__rest") == 0 || name.find("__save") == 0);
+      const bool handOver = keepsNonArgumentsInCtx(*targetFn);
       emitCtx.reference(name);
       if (poison)
         println("\tREX_ABI_POISON_PRE(0x{:08X});", base);
+      if (handOver)
+        handOverNonArguments("\t", false);
       println("\t{}(ctx, base);", callee);
+      if (handOver)
+        handOverNonArguments("\t", true);
       if (poison)
         println("\tREX_ABI_POISON_POST(0x{:08X});", base);
       return;
@@ -535,6 +560,8 @@ void BuilderContext::emit_tail_function_call(uint32_t address, std::string_view 
       if (targetFn->sharesRegisters() && localizeNonVolatiles()) {
         publishLocalNonVolatiles(indent);
       }
+      if (keepsNonArgumentsInCtx(*targetFn))
+        handOverNonArguments(indent, false);
       emitCtx.reference(name);
       println("{}REX_TAIL_CALL({});", indent, callee);
       return;

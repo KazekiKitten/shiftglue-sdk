@@ -147,6 +147,20 @@ void ApplyToml(const toml::table& toml, RecompilerConfig& cfg, const std::string
         cfg.hostLocalLrKeep.push_back(static_cast<uint32_t>(*val));
     }
   }
+  MergeBool(cfg.rotateWordShifts, toml["rotate_word_shifts"].value_or(false),
+            hasBool("rotate_word_shifts"), "rotate_word_shifts");
+  MergeBool(cfg.fctiInline, toml["fcti_inline"].value_or(false), hasBool("fcti_inline"), "fcti_inline");
+  MergeBool(cfg.fctiwzInline, toml["fctiwz_inline"].value_or(false), hasBool("fctiwz_inline"), "fctiwz_inline");
+  MergeBool(cfg.divInline, toml["div_inline"].value_or(false), hasBool("div_inline"), "div_inline");
+  MergeBool(cfg.dcbtPrefetch, toml["dcbt_prefetch"].value_or(false), hasBool("dcbt_prefetch"), "dcbt_prefetch");
+  if (auto keep = toml["non_argument_as_local_keep"].as_array()) {
+    for (const auto& elem : *keep) {
+      if (auto val = elem.value<int64_t>())
+        cfg.nonArgumentKeep.insert(static_cast<uint32_t>(*val));
+      else
+        REXCODEGEN_ERROR("non_argument_as_local_keep: expected function addresses");
+    }
+  }
   // NN-5.1 per-function specialisation lists (additive across includes).
   auto addressList = [&](const char* key, std::vector<uint32_t>& list) {
     if (auto arr = toml[key].as_array()) {

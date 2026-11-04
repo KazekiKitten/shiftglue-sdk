@@ -523,6 +523,64 @@ std::string PropagateFlushMode(const std::string& body) {
 // write back only the non-volatile fields (`spill_nv`) and reload nothing:
 // ctx.cr2-cr4 come back unchanged, and the volatile fields are dead. Hooks,
 // the setjmp copy, longjmp and exceptions keep the full synchronization.
+// non_argument_as_local: BuilderContext::keepsNonArgumentsInCtx, for the emission outside the builders.
+bool KeepsNonArgumentsInCtx(const FunctionNode& function, const RecompilerConfig& config) {
+  const std::string_view name = function.name();
+  return config.nonArgumentKeep.count(static_cast<uint32_t>(function.base())) != 0 ||
+         name.find("__save") == 0 || name.find("__rest") == 0 || function.sharesRegisters();
+}
+
+// non_argument_as_local: the `//@na-in` / `//@na-back` markers around a call that hands the non-argument locals
+// over, as copies of every one this function ended up using (a register first used after the call may still be
+// what the callee returns in it).
+void ReplaceNonArgumentHandOvers(std::string& body, const RecompilerLocalVariables& locals) {
+  if (body.find("//@na-") == std::string::npos)
+    return;
+  std::string in, back;
+  for (size_t i : {size_t(0), size_t(2), size_t(11), size_t(12)}) {
+    if (locals.r[i]) {
+      in += fmt::format("ctx.r{0} = r{0}; ", i);
+      back += fmt::format("r{0} = ctx.r{0}; ", i);
+    }
+  }
+  if (locals.f[0]) {
+    in += "ctx.f0 = f0; ";
+    back += "f0 = ctx.f0; ";
+  }
+  for (size_t i = 32; i < 64; ++i) {
+    if (locals.v[i]) {
+      in += fmt::format("ctx.v{0} = v{0}; ", i);
+      back += fmt::format("v{0} = ctx.v{0}; ", i);
+    }
+  }
+  std::string out;
+  out.reserve(body.size() + body.size() / 16);
+  size_t pos = 0;
+  while (pos < body.size()) {
+    size_t end = body.find('\n', pos);
+    if (end == std::string::npos)
+      end = body.size();
+    std::string_view line(body.data() + pos, end - pos);
+    pos = end + 1;
+    const size_t first = line.find_first_not_of('\t');
+    const std::string_view code = first == std::string_view::npos ? std::string_view{} : line.substr(first);
+    if (code == "//@na-in" || code == "//@na-back") {
+      const std::string& copies = code == "//@na-in" ? in : back;
+      if (!copies.empty()) {
+        out.append(line.substr(0, first));
+        out.append(copies, 0, copies.size() - 1);
+        out += '\n';
+      }
+      continue;
+    }
+    out.append(line);
+    out += '\n';
+  }
+  if (!body.empty() && body.back() != '\n')
+    out.pop_back();
+  body = std::move(out);
+}
+
 std::string SyncLocalCrRegisters(const std::string& body, const std::string& spill,
                                  const std::string& spill_nv, const std::string& reload,
                                  const std::string& reload_after_call = {}) {
@@ -2861,6 +2919,11 @@ std::string FunctionNode::emitCpp(const EmitContext& ctx, bool allowSpecializati
           (opcode == PPC_OP_B || opcode == PPC_OP_CTR) && !PPC_BL(lastInstruction);
       if (!hasExplicitTransfer) {
         ctx.reference(fallthroughTarget->name());
+        // non_argument_as_local: a split-off continuation on the keep list goes on with this function's r11/r12.
+        if (ctx.config.nonArgumentRegistersAsLocalVariables && !localVariables.allRegisters &&
+            !sharesRegisters() && !KeepsNonArgumentsInCtx(*this, ctx.config) &&
+            KeepsNonArgumentsInCtx(*fallthroughTarget, ctx.config))
+          emit_println(body, "\t//@na-in");
         emit_println(body, "\tREX_TAIL_CALL({});", fallthroughTarget->name());
       }
     }
@@ -2900,6 +2963,7 @@ std::string FunctionNode::emitCpp(const EmitContext& ctx, bool allowSpecializati
     emit_println(body, "}}\n");
   }
 
+  ReplaceNonArgumentHandOvers(body, localVariables);
   body = PropagateFlushMode(body);
 
   // register_locals_functions: a form that copies or restores all of ctx

@@ -85,6 +85,11 @@ REXCVAR_DEFINE_STRING(gpu_backend, "any", "GPU",
     .allowed({"any", "d3d12", "vulkan", "null"})
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 
+#if defined(__SWITCH__)
+extern "C" int RexSwitchInitSystemCore(void);
+extern "C" int RexSwitchEnsureForwarderNpdm(void);
+#endif
+
 namespace rex {
 
 // --- ReXApp ---
@@ -200,6 +205,8 @@ bool ReXApp::SetupEnvironment() {
   if (std::filesystem::exists(config_path_))
     rex::cvar::LoadConfig(config_path_);
 #if defined(__SWITCH__)
+  RexSwitchInitSystemCore();       // four-core mode: the settings as the toml sets them
+  RexSwitchEnsureForwarderNpdm();
   // sa2-nx: stderr (Mesa's and the SDK's warnings) to logs/rex/rex_stderr.log only with the file log on.
   if (REXCVAR_GET(log_to_file)) RexSwitchRedirectStderr();
 #endif
@@ -227,8 +234,10 @@ bool ReXApp::SetupEnvironment() {
 
   OnPostInitLogging();
 
-  if (std::filesystem::exists(config_path_))
-    REXLOG_DEBUG("Loaded config: {}", rex::path_to_utf8(config_path_.filename()));
+  if (!rex::cvar::LastConfigError().empty())
+    REXLOG_ERROR("Config {}: {}", rex::path_to_utf8(config_path_), rex::cvar::LastConfigError());
+  else if (std::filesystem::exists(config_path_))
+    REXLOG_INFO("Loaded config: {}", rex::path_to_utf8(config_path_));
 
   REXLOG_DEBUG("{} starting", GetName());
   if (!game_data_root_.empty()) {

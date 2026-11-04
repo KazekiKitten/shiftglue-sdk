@@ -145,15 +145,26 @@ bool build_dcbf(BuilderContext& ctx) {
   return true;
 }
 
+namespace {
+// dcbt_prefetch (renut-nx, from sa2-nx): the hint as the host's own prefetch of the same address. No effect on any
+// value. dcbt / dcbtst decode as {CT, RA, RB}: the address is (RA|0) + RB (renut-nx fixed reading operands 0 and 1).
+void emit_prefetch(BuilderContext& ctx, int write) {
+  if (!ctx.config().dcbtPrefetch)
+    return;
+  ctx.print("\tREX_PREFETCH(");
+  if (ctx.insn.operands[1] != 0)
+    ctx.print("{}.u32 + ", ctx.r(ctx.insn.operands[1]));
+  ctx.println("{}.u32, {});", ctx.r(ctx.insn.operands[2]), write);
+}
+}  // namespace
+
 bool build_dcbt(BuilderContext& ctx) {
-  // Hint instruction, prefetch has no semantic effect
-  (void)ctx;
+  emit_prefetch(ctx, 0);
   return true;
 }
 
 bool build_dcbtst(BuilderContext& ctx) {
-  // Hint instruction, prefetch-for-store has no semantic effect
-  (void)ctx;
+  emit_prefetch(ctx, 1);
   return true;
 }
 

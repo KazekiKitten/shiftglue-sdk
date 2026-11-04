@@ -2241,6 +2241,12 @@ void PhysicalHeap::Initialize(memory::Memory* memory, uint8_t* membase, HeapType
     host_address_offset = 0;
   }
   if (heap_base >= 0xE0000000) {
+#if REX_PLATFORM_SWITCH
+    // The generated code compiles REX_PHYS_HOST_OFFSET as 0 on the Switch (pch_h.inja).
+    if (host_address_offset != 0) {
+      REX_FATAL("physical heap needs host offset {:#x}; the generated code assumes 0", host_address_offset);
+    }
+#endif
     rex_physical_host_offset_e0 = host_address_offset;
     REXSYS_INFO("Host page size {:#x}, allocation granularity {:#x}: physical heap at "
                 "{:08X} offset {:#x} in host memory",

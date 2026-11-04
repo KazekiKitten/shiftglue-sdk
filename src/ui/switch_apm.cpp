@@ -356,7 +356,7 @@ extern "C" void RexSwitchApmWatch(void) {}
 
 
 extern "C" void RexSwitchApmCpuBoost(int mode) {
-  if (mode <= 0) return;
+  if (mode < 0) return;  // FH1-nx: 0 ends the boost (the movies)
   const Result rc = appletSetCpuBoostMode(ApmCpuBoostMode(mode));
   std::fprintf(stderr, "[apm] appletSetCpuBoostMode(%d) -> 0x%X\n", mode, unsigned(rc));
 }

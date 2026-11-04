@@ -174,6 +174,25 @@ bool RexSwitchSetThreadMaskOf(void* native_handle, int preferred, unsigned long 
  */
 bool RexSwitchPinCurrentThreadToCore(int core);
 
+/*
+ * Four-core mode, from renut-nx and NetherSX2_nx. With all four cores granted (a forwarder's NPDM) core 3 is kept
+ * for the audio threads and the FMOD mixer, and the wrap of svcSetThreadCoreMask keeps every other thread off it.
+ * With three cores, nothing changes and RexSwitchSystemCore() is -1.
+ */
+int RexSwitchInitSystemCore(void);        /* after the toml is read: applies the settings, returns the system core or -1 */
+unsigned RexSwitchProcessCoreMask(void);  /* InfoType_CoreMask, 0x7 if the kernel does not say */
+int RexSwitchSystemCore(void);
+int RexSwitchSystemCoreMode(void);
+unsigned RexSwitchAppCoreMask(void);
+bool RexSwitchMoveCurrentThreadToSystemCore(int priority);  /* priority -1: unchanged. False without a system core */
+int RexSwitchEnsureForwarderNpdm(void);   /* 0 nothing to do, 1 already there, 2 written, -1 failed */
+bool RexSwitchSystemCoreXma(void);
+int RexSwitchSystemCoreMixerPriority(void);
+unsigned RexSwitchSystemCoreGuestEntry(void);
+void RexSwitchSystemCoreDescribe(char* out, size_t out_len);
+void RexSwitchSampleCoreIdle(void);       /* from a thread on the system core; reads at most every 100 ms */
+bool RexSwitchCoreIdleSample(int core, unsigned long long* idle_ticks, unsigned long long* at_ticks);
+
 /* Which core the calling thread is running on right now. It can only be asked about oneself. */
 int RexSwitchCurrentCore(void);
 

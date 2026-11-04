@@ -146,7 +146,8 @@ u32 ExCreateThread_entry(mapped_u32 handle_ptr, u32 stack_size, mapped_u32 threa
   X_STATUS result = thread->Create();
   if (XFAILED(result)) {
     // Failed!
-    REXKRNL_ERROR("Thread creation failed: {:08X}", result);
+    REXKRNL_ERROR("Thread creation failed: {:08X} (stack {:#x} asked, {:#x} used; start {:08X})", result,
+                  (uint32_t)stack_size, actual_stack_size, start_address.guest_address());
     return result;
   }
 

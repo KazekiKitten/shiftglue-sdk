@@ -149,6 +149,16 @@ REXCVAR_DEFINE_INT32(gpu_d3d_census_skip_visible, 0, "GPU",
                      "buffers and EDRAM copies are always executed")
     .range(0, 3)
     .lifecycle(rex::cvar::Lifecycle::kHotReload);
+REXCVAR_DEFINE_INT32(gpu_skip_later_tiles, 3, "GPU",
+                     "When the backend drops a later tile's draws (untiled predicated tiling): skip the decoder's "
+                     "work for them, as gpu_d3d_census_skip_visible does for its buffers. 0 off; 1 the draw packets "
+                     "and shader loads (the last load of each type done at the next draw that runs); 2 also the ALU "
+                     "constant packets; 3 also every register packet that touches no control, render-target, window, "
+                     "copy or resolve register. A later tile replays the first tile's stream, so what it would leave "
+                     "is what the first tile left. Events, waits, memory writes, nested buffers and EDRAM copies "
+                     "always run")
+    .range(0, 3)
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
 REXCVAR_DEFINE_BOOL(gpu_trace_ib_writers_rearm, false, "GPU",
                     "Diagnostics (DL-0.1): with gpu_trace_ib_writers, watch a written page again "
                     "at the decoder's next indirect buffer instead of at that buffer's next "
@@ -1372,7 +1382,7 @@ void CommandProcessor::WriteRegister(uint32_t index, uint32_t value) {
     return;
   }
 
-  if (regs.values[index] != value && !IsPerDrawRegister(index) &&
+  if (track_register_state_ && regs.values[index] != value && !IsPerDrawRegister(index) &&
       !(index >= XE_GPU_REG_SHADER_CONSTANT_000_X && index <= XE_GPU_REG_SHADER_CONSTANT_LOOP_31)) {
     ++state_epoch_;
     state_hash_ ^= StateHashTerm(index, regs.values[index]) ^ StateHashTerm(index, value);
@@ -1547,6 +1557,10 @@ void CommandProcessor::WriteRegistersHostBase(uint32_t start_index, const uint32
   if (uint64_t(start_index) + num_registers <= RegisterFile::kRegisterCount &&
       !RegisterRangeHasWriteSideEffects(start_index, start_index + num_registers - 1)) {
     uint32_t* registers = register_file_->values + start_index;
+    if (!track_register_state_) {
+      std::memcpy(registers, values, size_t(num_registers) * sizeof(uint32_t));
+      return;
+    }
     bool changed = false, render_changed = false;
     for (uint32_t i = 0; i < num_registers; ++i) {
       const uint32_t value = values[i];
@@ -1581,6 +1595,11 @@ void CommandProcessor::WriteRegistersFromMem(uint32_t start_index, uint32_t* bas
   if (uint64_t(start_index) + num_registers <= RegisterFile::kRegisterCount &&
       !RegisterRangeHasWriteSideEffects(start_index, start_index + num_registers - 1)) {
     uint32_t* values = register_file_->values + start_index;
+    if (!track_register_state_) {
+      // Nothing reads the state hash or epochs: the values only.
+      memory::copy_and_swap(values, base, num_registers);
+      return;
+    }
     bool changed = false, render_changed = false;
     for (uint32_t i = 0; i < num_registers; ++i) {
       const uint32_t value = rex::byte_swap(base[i]);
@@ -1819,6 +1838,7 @@ void CommandProcessor::ExecuteIndirectBuffer(uint32_t ptr, uint32_t count) {
   d3d_census_decoder::IbBegin(ptr, count, trace_ib_depth_);
   d3d_skip_visible_ =
       d3d_census_decoder::Active() ? REXCVAR_GET(gpu_d3d_census_skip_visible) : 0;
+  later_tile_skip_ = DropsLaterTileDraws() ? REXCVAR_GET(gpu_skip_later_tiles) : 0;
   struct CensusGuard {
     uint32_t depth;
     ~CensusGuard() {
@@ -1969,6 +1989,10 @@ void CommandProcessor::ExecuteIndirectBuffer(uint32_t ptr, uint32_t count) {
   // Execute commands!
   memory::RingBuffer reader(memory_->TranslatePhysical(ptr), count * sizeof(uint32_t));
   reader.set_write_offset(count * sizeof(uint32_t));
+  // Its first lines at once (ExecutePacket then keeps a few lines ahead).
+  for (uint32_t offset = 0; offset < std::min<uint32_t>(count * sizeof(uint32_t), 192); offset += 64) {
+    __builtin_prefetch(reinterpret_cast<const void*>(reader.read_ptr() + offset));
+  }
   do {
     if (!ExecutePacket(&reader)) {
       // Return up a level if we encounter a bad packet.
@@ -2195,6 +2219,10 @@ bool CommandProcessor::ExecuteHostPackets(const uint32_t* dwords, uint32_t count
 }
 
 bool CommandProcessor::ExecutePacket(memory::RingBuffer* reader) {
+  // The command stream ahead of this packet, asked for now: the title's Direct3D wrote it on another core, frames
+  // ago for its display lists, and the first load of each packet was the decoder's largest stall (FH1-nx console
+  // profile, 2026-10-29). A prefetch never faults, past the buffer's end included.
+  __builtin_prefetch(reinterpret_cast<const void*>(reader->read_ptr() + 192));
   const uint32_t packet_offset = reader->read_offset();
   const uint32_t packet = reader->ReadAndSwap<uint32_t>();
   const uint32_t packet_type = packet >> 30;
@@ -2273,8 +2301,8 @@ bool CommandProcessor::ExecutePacketType0(memory::RingBuffer* reader, uint32_t p
   }
   uint32_t base_index = (packet & 0x7FFF);
   uint32_t write_one_reg = (packet >> 15) & 0x1;
-  if (d3d_skip_visible_ >= 2 && d3d_census_decoder::Active() && d3d_census_decoder::Visible() &&
-      D3dCensusSkippableRange(base_index, write_one_reg ? 1 : count)) {
+  if (const int32_t skip = SkipMode();
+      skip >= 2 && D3dCensusSkippableRange(base_index, write_one_reg ? 1 : count, skip)) {
     // DL-1.1: state of a visible buffer.
     PERF_counter_inc(kD3dCensusSkippedConstantPackets);
     reader->AdvanceRead(count * sizeof(uint32_t));
@@ -2332,8 +2360,10 @@ bool CommandProcessor::ExecutePacketType3(memory::RingBuffer* reader, uint32_t p
     D3dListSwap();
     D3dShaderCacheSwap();
   }
-  const int32_t trace_bins_vblank = REXCVAR_GET(gpu_trace_bins_vblank);
-  const bool trace_bins = trace_bins_vblank >= 0 && trace_swaps_ == uint32_t(trace_bins_vblank);
+  if (opcode == PM4_XE_SWAP) {
+    trace_bins_vblank_ = REXCVAR_GET(gpu_trace_bins_vblank);
+  }
+  const bool trace_bins = trace_bins_vblank_ >= 0 && trace_swaps_ == uint32_t(trace_bins_vblank_);
   if (trace_bins &&
       (opcode == PM4_SET_BIN_MASK || opcode == PM4_SET_BIN_MASK_LO ||
        opcode == PM4_SET_BIN_MASK_HI || opcode == PM4_SET_BIN_SELECT_LO ||
@@ -2387,8 +2417,7 @@ bool CommandProcessor::ExecutePacketType3(memory::RingBuffer* reader, uint32_t p
     }
   }
 
-  if (d3d_skip_visible_ >= 2 && d3d_census_decoder::Active() && d3d_census_decoder::Visible() &&
-      D3dCensusSkipConstants(reader, opcode, count)) {
+  if (const int32_t skip = SkipMode(); skip >= 2 && D3dCensusSkipConstants(reader, opcode, count, skip)) {
     return true;
   }
 
@@ -3380,22 +3409,39 @@ void CommandProcessor::ExecuteDrawRecord(const DrawRecord& record) {
     }
 }
 
+int32_t CommandProcessor::SkipMode() const {
+  if (d3d_skip_visible_ && d3d_census_decoder::Active() && d3d_census_decoder::Visible()) return d3d_skip_visible_;
+  if (later_tile_skip_ && TilingPassOfSelect() > 0) {
+    // The backend's own test for a later tile's draw (fh1_dk_graphics.cpp IssueDraw): window y offset not 0.
+    const int32_t window_y =
+        int32_t(((register_file_->values[XE_GPU_REG_PA_SC_WINDOW_OFFSET] >> 16) & 0x7FFF) << 17) >> 17;
+    if (window_y) return later_tile_skip_;
+  }
+  return 0;
+}
+
 bool CommandProcessor::D3dCensusDraw(memory::RingBuffer* reader, uint32_t count) {
-  if (d3d_census_decoder::Active()) {
+  const int32_t skip = SkipMode();
+  if (d3d_census_decoder::Active() || skip) {
     const bool copy =
         decode_regs().Get<reg::RB_MODECONTROL>().edram_mode == xenos::EdramMode::kCopy;
-    // Drawn for the census: a draw, not an EDRAM copy, of the first tile (or
-    // of no tiling pass), the draws the untiled Android path keeps.
-    d3d_census_decoder::Draw(TilingPassOfSelect() <= 0 && !copy);
-    if (copy && d3d_skip_visible_ >= 3 && d3d_census_decoder::Visible()) {
-      static uint64_t visible_copies = 0;
-      const uint64_t copies = ++visible_copies;
-      if (!(copies & (copies - 1)) || !(copies % 10000)) {
-        REXGPU_INFO("DL-1.1: {} EDRAM copies met in visible buffers with skip mode 3", copies);
+    if (d3d_census_decoder::Active()) {
+      // Drawn for the census: a draw, not an EDRAM copy, of the first tile (or
+      // of no tiling pass), the draws the untiled Android path keeps.
+      d3d_census_decoder::Draw(TilingPassOfSelect() <= 0 && !copy);
+      if (copy && d3d_skip_visible_ >= 3 && d3d_census_decoder::Visible()) {
+        static uint64_t visible_copies = 0;
+        const uint64_t copies = ++visible_copies;
+        if (!(copies & (copies - 1)) || !(copies % 10000)) {
+          REXGPU_INFO("DL-1.1: {} EDRAM copies met in visible buffers with skip mode 3", copies);
+        }
       }
     }
-    if (d3d_skip_visible_ && !copy && d3d_census_decoder::Visible()) {
-      // DL-1.1: no draw state derivation, no recording, no submission.
+    if (skip && !copy) {
+      // DL-1.1 or a later tile: no draw state derivation, no recording, no submission.
+      if (!(d3d_skip_visible_ && d3d_census_decoder::Active() && d3d_census_decoder::Visible())) {
+        ++untile_skipped_draws_;
+      }
       PERF_counter_inc(kD3dCensusSkippedDraws);
       reader->AdvanceRead(count * sizeof(uint32_t));
       return true;
@@ -3421,12 +3467,12 @@ void CommandProcessor::FlushSkippedShaderLoads() {
   }
 }
 
-bool CommandProcessor::D3dCensusSkippableRange(uint32_t first, uint32_t count) const {
+bool CommandProcessor::D3dCensusSkippableRange(uint32_t first, uint32_t count, int32_t mode) const {
   if (!count) return false;
   const uint32_t last = first + count - 1;
   // ALU constants: from mode 2.
   if (first >= 0x4000 && last < 0x4800) return true;
-  if (d3d_skip_visible_ < 3) return false;
+  if (mode < 3) return false;
   // Mode 3: anything but the registers fences, events, render targets,
   // windows, copies and resolves read (and fetch constant 0, the resolve
   // rectangle's vertices), so EDRAM copies and the CPU-visible protocol stay
@@ -3446,10 +3492,10 @@ bool CommandProcessor::D3dCensusSkippableRange(uint32_t first, uint32_t count) c
 }
 
 bool CommandProcessor::D3dCensusSkipConstants(memory::RingBuffer* reader, uint32_t opcode,
-                                              uint32_t count) {
+                                              uint32_t count, int32_t mode) {
   uint32_t first = 0, registers = 0;
   if (!ConstantPacketRange(*reader, opcode, count, &first, &registers)) return false;
-  if (!D3dCensusSkippableRange(first, registers)) return false;
+  if (!D3dCensusSkippableRange(first, registers, mode)) return false;
   PERF_counter_inc(kD3dCensusSkippedConstantPackets);
   reader->AdvanceRead(count * sizeof(uint32_t));
   return true;
@@ -3651,8 +3697,7 @@ bool CommandProcessor::ExecutePacketType3_IM_LOAD(memory::RingBuffer* reader, ui
     assert_unhandled_case(shader_type);
     return false;
   }
-  if (!record_split_ && d3d_skip_visible_ && d3d_census_decoder::Active() &&
-      d3d_census_decoder::Visible()) {
+  if (!record_split_ && SkipMode()) {
     // DL-1.1: done only if a draw that runs comes before the next load.
     d3d_skipped_load_[shader_type == xenos::ShaderType::kPixel] = {
         true, shader_type, addr, memory_->TranslatePhysical<uint32_t*>(addr), size_dwords};

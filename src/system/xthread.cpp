@@ -43,13 +43,36 @@
 #include <rex/vec128.h>
 
 #if REX_PLATFORM_SWITCH
+#include <string>
 #include <string_view>
+#include <vector>
 
 #include "../core/threading_switch.h"
 #endif
 
 REXCVAR_DEFINE_BOOL(ignore_thread_priorities, true, "Kernel",
                     "Ignores game-specified thread priorities");
+
+#if REX_PLATFORM_SWITCH
+// FH1-nx (nfsmw-nx's nfsmw_relevo_prioridad, sa2-nx's sa2_cpu_main_thread_priority): Horizon time-slices only priority
+// 0x3B (10 ms slices), where every guest thread runs, so with the cores full the threads that make the frame can wait
+// a whole slice behind another game thread. RISK: a raised thread that spin-waits on a 0x3B thread of its core makes
+// it wait for a core change. Off by default until a console A/B.
+REXCVAR_DEFINE_STRING(switch_guest_priority_entries, "", "Switch",
+                      "Guest threads (by their entry point, hex, comma separated, e.g. \"8255AE10,825A6320\") run at "
+                      "switch_guest_priority instead of 0x3B. Empty: off")
+    .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
+REXCVAR_DEFINE_INT32(switch_guest_priority, 0x3A, "Switch",
+                     "Horizon priority for the threads of switch_guest_priority_entries (0x2D-0x3B)")
+    .range(0x2D, 0x3B)
+    .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
+// FH1-nx: the audio threads run at 0x2B, above the GPU commands thread (0x2C), which FH1-nx pins to one core
+// (fh1_hilo_comandos_nucleo): there they interrupt it. This keeps them off that core.
+REXCVAR_DEFINE_INT32(switch_audio_avoid_core, -1, "Switch",
+                     "Keep the Audio Worker and XMA Decoder threads off this core (the GPU commands thread's; -1: off)")
+    .range(-1, 3)
+    .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
+#endif
 
 REXCVAR_DEFINE_BOOL(ignore_thread_affinities, true, "Kernel",
                     "Ignores game-specified thread affinities");
@@ -537,6 +560,34 @@ namespace {
 // the GPU and the kernel's own workers. This is the scheme MarathonRecomp-NX
 // ships with. Host threads are told apart by the name their owner gives them
 // before Create().
+// switch_guest_priority_entries holds this entry point (parsed once).
+bool GuestEntryRaised(uint32_t entry) {
+  static const std::vector<uint32_t> entries = [] {
+    std::vector<uint32_t> list;
+    const std::string text = REXCVAR_GET(switch_guest_priority_entries);
+    size_t at = 0;
+    while (at < text.size()) {
+      const size_t end = std::min(text.find(',', at), text.size());
+      const std::string item = text.substr(at, end - at);
+      if (!item.empty()) list.push_back(uint32_t(std::strtoul(item.c_str(), nullptr, 16)));
+      at = end + 1;
+    }
+    return list;
+  }();
+  return entry && std::find(entries.begin(), entries.end(), entry) != entries.end();
+}
+
+// switch_audio_avoid_core: an audio thread (by name) leaves that core; anything else is unchanged.
+void AvoidCoreForAudio(std::string_view name) {
+  const int32_t core = REXCVAR_GET(switch_audio_avoid_core);
+  if (core < 0 || !(name.starts_with("Audio Worker") || name.starts_with("XMA Decoder"))) return;
+  const unsigned mask = RexSwitchAppCoreMask() & ~(1u << core);
+  // The helper needs a preferred core inside the mask.
+  if (mask && !RexSwitchSetCurrentThreadMask(__builtin_ctz(mask), mask)) {
+    REXSYS_WARN("switch_audio_avoid_core: {} kept its cores (the mask 0x{:X} was refused)", name, mask);
+  }
+}
+
 int SwitchPriorityFor(bool guest_thread, std::string_view name) {
   if (guest_thread) {
     return REX_SWITCH_PRIO_GUEST;
@@ -664,6 +715,22 @@ X_STATUS XThread::Create() {
     rex::initialize_seh_thread();
 #if REX_PLATFORM_SWITCH
     RexSwitchSetCurrentThreadPriority(SwitchPriorityFor(guest_thread_, thread_name_));
+    // Four-core mode (threading_switch.h): the audio threads and the mixer. No-ops with three cores.
+    if (guest_thread_) {
+      if (creation_params_.start_address == RexSwitchSystemCoreGuestEntry() && creation_params_.start_address != 0) {
+        (void)RexSwitchMoveCurrentThreadToSystemCore(RexSwitchSystemCoreMixerPriority());
+      }
+    } else if (std::string_view(thread_name_).starts_with("Audio Worker") ||
+               (std::string_view(thread_name_).starts_with("XMA Decoder") && RexSwitchSystemCoreXma())) {
+      if (!RexSwitchMoveCurrentThreadToSystemCore(REX_SWITCH_PRIO_AUDIO)) {
+        AvoidCoreForAudio(thread_name_);
+      }
+    } else {
+      AvoidCoreForAudio(thread_name_);
+    }
+    if (guest_thread_ && GuestEntryRaised(creation_params_.start_address)) {
+      RexSwitchSetCurrentThreadPriority(REXCVAR_GET(switch_guest_priority));
+    }
     // sa2-nx (2026-10-20): known to the pthread layer by its kernel handle, so another thread can set its cores
     // (RexSetGuestThreadCoreLayout: the registry was empty, and setting another thread's mask failed quietly).
     RexSwitchRegisterCurrentThread();

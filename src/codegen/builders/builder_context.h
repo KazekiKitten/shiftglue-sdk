@@ -157,6 +157,15 @@ struct BuilderContext {
    * False when the function shares registers with an intra-function bl partner.
    */
   bool localizeNonVolatiles() const;
+  /// non_argument_as_local: r0, r2, r11, r12, f0 and v32-v63 as C++ locals in this function (not in a
+  /// register_locals body, which syncs every register itself, a share_registers function or a keep-list one).
+  bool localizeNonArguments() const;
+  /// A callee that reads or leaves r0/r2/r11/r12/f0/v32-v63 in ctx: non_argument_as_local_keep, the save/restore
+  /// helpers (frame pointer in r12) and share_registers functions.
+  bool keepsNonArgumentsInCtx(const rex::codegen::FunctionNode& function) const;
+  /// Markers replaced once the function's locals are known (FunctionNode::emitCpp): `//@na-in` copies the
+  /// non-argument locals to ctx before a call, `//@na-back` copies them back after it.
+  void handOverNonArguments(std::string_view indent, bool back);
   /// True while emitting a `ref_` reference copy for the lockstep verifier.
   bool isReferenceCopy() const;
   /// `__savegprlr_N`, `__restfpr_N` and the other register save/restore helpers.

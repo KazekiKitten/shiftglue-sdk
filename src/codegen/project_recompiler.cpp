@@ -261,6 +261,21 @@ Result<void> ProjectRecompiler::Run(const ProjectRecompilerOptions& opts) {
   ReportBinaryInfo(opts.reporter, entry_display_name,
                    *runtime->kernel_state()->GetExecutableModule()->xex_module());
 
+  // From renut-nx: with REXGLUE_DUMP_IMAGE=<file>, write the loaded entrypoint image (base..base+size) for the
+  // post-codegen tools that read the game's data (ro_constants, leaf_dead_stores, dead_ctx_defs).
+  auto dump_image = [&](const auto* xex, const fs::path& path) {
+    const auto* image = runtime->memory()->TranslateVirtual<const uint8_t*>(xex->base_address());
+    if (std::FILE* f = std::fopen(path.string().c_str(), "wb")) {
+      std::fwrite(image, 1, xex->image_size(), f);
+      std::fclose(f);
+      REXLOG_INFO("image {:08X}+{:X} written to {}", xex->base_address(), xex->image_size(), path.string());
+    }
+  };
+  const char* dump_path = std::getenv("REXGLUE_DUMP_IMAGE");
+  if (dump_path && *dump_path) {
+    dump_image(runtime->kernel_state()->GetExecutableModule()->xex_module(), dump_path);
+  }
+
   std::vector<rex::system::object_ref<rex::system::UserModule>> dllModules;
   for (size_t i = 1; i < targeted.size(); ++i) {
     const auto& dllConfig = targeted[i].config;
@@ -289,6 +304,12 @@ Result<void> ProjectRecompiler::Run(const ProjectRecompilerOptions& opts) {
                      userMod->xex_module()->base_address());
     auto dll_display_name = std::filesystem::path(targeted[i].config.filePath).filename().string();
     ReportBinaryInfo(opts.reporter, dll_display_name, *userMod->xex_module());
+    if (dump_path && *dump_path) {  // out/default_image.bin -> out/default_image.<dll stem>.bin
+      fs::path p(dump_path);
+      p.replace_filename(p.stem().string() + "." + fs::path(dll_display_name).stem().string() +
+                         p.extension().string());
+      dump_image(userMod->xex_module(), p);
+    }
     dllModules.push_back(std::move(userMod));
   }
 

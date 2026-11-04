@@ -95,6 +95,8 @@ bool ApplyFromSource(FlagEntry& entry, std::string_view value, Source source) {
   return true;
 }
 
+std::string g_last_config_error;  // LastConfigError(): parse errors and rejected values
+
 // Recursively apply TOML values
 void ApplyTomlTable(const toml::table& table, const std::string& prefix) {
   for (const auto& [key, value] : table) {
@@ -133,6 +135,7 @@ void ApplyTomlTable(const toml::table& table, const std::string& prefix) {
           break;
         case ApplyResult::kRejected:
           REXLOG_WARN("Config: invalid value for cvar '{}'", full_key);
+          g_last_config_error += "invalid value for " + full_key + " (default kept); ";
           break;
       }
     }
@@ -777,8 +780,12 @@ void LoadConfig(const std::filesystem::path& config_path) {
     REXLOG_DEBUG("Loaded config from {}", name);
   } catch (const toml::parse_error& err) {
     REXLOG_ERROR("Failed to parse config {}: {}", name, err.what());
+    g_last_config_error += "file not read, built-in defaults used: " + std::string(err.description()) + " (line " +
+                           std::to_string(err.source().begin.line) + "); ";
   }
 }
+
+const std::string& LastConfigError() { return g_last_config_error; }
 
 void LoadConfigString(std::string_view toml_text, std::string_view origin) {
   try {

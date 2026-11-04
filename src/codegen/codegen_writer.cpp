@@ -581,6 +581,8 @@ bool CodegenWriter::write(bool force) {
     for (size_t i = 0; i < buckets.size(); ++i) {
       recompFiles.push_back(fmt::format("{}_recomp.{}.cpp", projectName, i));
     }
+    // sa2-nx's template (2a4a0e6d) lists the register files; this writer makes one.
+    tmplData["register_files"] = nlohmann::json::array({fmt::format("{}_register.cpp", projectName)});
     out = renderWithJson(registry, "codegen/sources_cmake", tmplData);
     SaveCurrentOutData("sources.cmake");
   }

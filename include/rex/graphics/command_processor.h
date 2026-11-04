@@ -411,6 +411,12 @@ class CommandProcessor {
   // derivations that read only that block, such as the system constants, can
   // be reused while it holds, across shader and fetch constant writes.
   uint64_t render_state_epoch_ = 1;
+  // Whether the backend reads state_epoch_, state_hash_ or render_state_epoch_ (the Vulkan backend's memos). A
+  // backend that tracks register changes its own way clears it: register writes then only store the values
+  // (FH1-nx's deko3d backend: about 13 % of its command thread updated these per changed register).
+  bool track_register_state_ = true;
+  // gpu_trace_bins_vblank, read once a swap instead of once a type-3 packet.
+  int32_t trace_bins_vblank_ = -1;
   static bool IsRenderStateRegister(uint32_t index) { return index - 0x2000u < 0x400u; }
   static uint64_t StateHashTerm(uint32_t index, uint32_t value) {
     uint64_t x = (uint64_t(index) << 32 | value) * UINT64_C(0x9E3779B97F4A7C15);
@@ -510,6 +516,8 @@ class CommandProcessor {
   // predicated packets run as if every tile's bins were selected.
   bool untile_tiling_ = false;
   bool untile_select_all_ = false;
+  // The backend drops every draw of a later untile pass (gpu_skip_later_tiles acts only then).
+  virtual bool DropsLaterTileDraws() const { return false; }
   // Draws the backend skipped for a later untile pass (gpu_replay_floor_probe
   // counts drawn draws as the decoded ones minus these).
   uint64_t untile_skipped_draws_ = 0;
@@ -608,6 +616,12 @@ class CommandProcessor {
   // A skipped shader load is kept by type and done before the next draw
   // that runs, so the fallback draws still see their shaders.
   int32_t d3d_skip_visible_ = 0;
+  // gpu_skip_later_tiles (read at each indirect buffer, when the backend drops a later tile's draws): the same
+  // skips in a later tile of a predicated tiling pass (window y offset set). Its stream is the first tile's again,
+  // so the constants and shaders it would leave are those the first tile left.
+  int32_t later_tile_skip_ = 0;
+  // The skip mode for the packet being decoded: DL-1.1's in a census-visible buffer, else a later tile's, else 0.
+  int32_t SkipMode() const;
   struct SkippedShaderLoad {
     bool valid = false;
     xenos::ShaderType type = xenos::ShaderType::kVertex;
@@ -619,9 +633,9 @@ class CommandProcessor {
   // The census half of a draw packet; true if the packet was skipped.
   bool D3dCensusDraw(memory::RingBuffer* reader, uint32_t count);
   // Skips an ALU constant packet of a visible buffer; true if skipped.
-  bool D3dCensusSkipConstants(memory::RingBuffer* reader, uint32_t opcode, uint32_t count);
+  bool D3dCensusSkipConstants(memory::RingBuffer* reader, uint32_t opcode, uint32_t count, int32_t mode);
   // Registers [first, first + count) may be skipped in a visible buffer.
-  bool D3dCensusSkippableRange(uint32_t first, uint32_t count) const;
+  bool D3dCensusSkippableRange(uint32_t first, uint32_t count, int32_t mode) const;
   void FlushSkippedShaderLoads();
   // An IM_LOAD's work (also a D3D-level draw's pointer load).
   void LoadGuestShader(xenos::ShaderType shader_type, uint32_t addr, uint32_t size_dwords);
