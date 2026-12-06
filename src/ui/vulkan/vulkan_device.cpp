@@ -38,6 +38,10 @@ REXCVAR_DEFINE_BOOL(vulkan_pipeline_statistics, false, "UI/Vulkan",
                     "spills) for every graphics pipeline, where the driver reports them "
                     "through VK_KHR_pipeline_executable_properties")
     .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
+REXCVAR_DEFINE_BOOL(vulkan_image_compression_report, false, "UI/Vulkan",
+                    "Diagnostics: log once per kind of texture and render target whether the "
+                    "driver compresses it (VK_EXT_image_compression_control, Arm AFBC)")
+    .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
 REXCVAR_DEFINE_BOOL(vulkan_fragment_shading_rate, REX_PLATFORM_LINUX, "UI/Vulkan",
                     "Enable VK_KHR_fragment_shading_rate where the device has it, so chosen "
                     "passes may be shaded once per 2x2 pixels (fh1_coarse_shading)")
@@ -46,9 +50,15 @@ REXCVAR_DEFINE_BOOL(vulkan_require_fragment_stores_and_atomics, true, "UI/Vulkan
                     "Deprecated and ignored for parity; fragmentStoresAndAtomics is always "
                     "required for Vulkan GPU emulation")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+// Experimental, opt-in: Mali (G710 and others) doesn't expose
+// vertexPipelineStoresAndAtomics. With this false the device is accepted
+// without it and vertex shader memory export is skipped (pixel shader memory
+// export still works), logged once per shader. Skipping drops guest memory
+// writes, so results may differ from parity even when the title runs.
 REXCVAR_DEFINE_BOOL(vulkan_require_vertex_pipeline_stores_and_atomics, true, "UI/Vulkan",
-                    "Deprecated and ignored for parity; vertexPipelineStoresAndAtomics is always "
-                    "required for Vulkan GPU emulation")
+                    "Require vertexPipelineStoresAndAtomics for Vulkan GPU emulation (experimental: "
+                    "false allows devices without it, skipping vertex shader memory export and "
+                    "its guest memory writes)")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 // Apple Silicon / MoltenVK does not expose geometryShader or fillModeNonSolid,
 // and many mobile drivers (Mali, older Adreno, the emulator over MoltenVK)
@@ -348,11 +358,18 @@ std::unique_ptr<VulkanDevice> VulkanDevice::CreateIfSupported(
       return nullptr;
     }
     if (!supported_features.vertexPipelineStoresAndAtomics) {
+      if (REXCVAR_GET(vulkan_require_vertex_pipeline_stores_and_atomics)) {
+        REXLOG_WARN(
+            "Vulkan device '{}' doesn't support vertexPipelineStoresAndAtomics, but "
+            "vulkan_require_vertex_pipeline_stores_and_atomics=true",
+            properties.deviceName);
+        return nullptr;
+      }
       REXLOG_WARN(
-          "Vulkan device '{}' doesn't support vertexPipelineStoresAndAtomics, which "
-          "is required for Vulkan GPU emulation parity",
+          "Vulkan device '{}' doesn't support vertexPipelineStoresAndAtomics; "
+          "experimental: vertex shader memory export will be skipped "
+          "(vulkan_require_vertex_pipeline_stores_and_atomics=false)",
           properties.deviceName);
-      return nullptr;
     }
     if (REXCVAR_GET(vulkan_require_geometry_shader) && !supported_features.geometryShader) {
       REXLOG_WARN(
@@ -441,6 +458,12 @@ std::unique_ptr<VulkanDevice> VulkanDevice::CreateIfSupported(
     }
     // #106, for HDR10 output (present_hdr).
     XE_UI_VULKAN_STRUCT_EXTENSION(EXT_hdr_metadata)
+    // #506, NVIDIA Reflex (present_reflex): needs present ids and the 1.2
+    // timeline semaphores its sleep signals.
+    if (get_physical_device_properties2_supported &&
+        properties.apiVersion >= VK_MAKE_API_VERSION(0, 1, 2, 0)) {
+      XE_UI_VULKAN_STRUCT_EXTENSION(NV_low_latency2)
+    }
   }
 
   bool ext_1_2_KHR_sampler_mirror_clamp_to_edge = false;
@@ -479,6 +502,11 @@ std::unique_ptr<VulkanDevice> VulkanDevice::CreateIfSupported(
     if (get_physical_device_properties2_supported && REXCVAR_GET(vulkan_pipeline_statistics)) {
       // #270.
       XE_UI_VULKAN_STRUCT_EXTENSION(KHR_pipeline_executable_properties)
+    }
+    if (get_physical_device_properties2_supported &&
+        REXCVAR_GET(vulkan_image_compression_report)) {
+      // #339.
+      XE_UI_VULKAN_STRUCT_EXTENSION(EXT_image_compression_control)
     }
     if (REXCVAR_GET(vulkan_diagnostic_checkpoints)) {
       // #207.
@@ -582,6 +610,8 @@ std::unique_ptr<VulkanDevice> VulkanDevice::CreateIfSupported(
       VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FLOAT_CONTROLS_PROPERTIES};
   VkPhysicalDeviceSubgroupProperties properties_1_1_subgroup = {
       VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES};
+  VkPhysicalDeviceMaintenance3Properties properties_1_1_maintenance3 = {
+      VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_3_PROPERTIES};
   VulkanFeatures<VkPhysicalDeviceFragmentShaderInterlockFeaturesEXT,
                  VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FRAGMENT_SHADER_INTERLOCK_FEATURES_EXT>
       features_EXT_fragment_shader_interlock;
@@ -614,6 +644,9 @@ std::unique_ptr<VulkanDevice> VulkanDevice::CreateIfSupported(
   VulkanFeatures<VkPhysicalDeviceFragmentShadingRateFeaturesKHR,
                  VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FRAGMENT_SHADING_RATE_FEATURES_KHR>
       features_KHR_fragment_shading_rate;
+  VulkanFeatures<VkPhysicalDeviceImageCompressionControlFeaturesEXT,
+                 VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_COMPRESSION_CONTROL_FEATURES_EXT>
+      features_EXT_image_compression_control;
 
   if (get_physical_device_properties2_supported) {
     if (properties.apiVersion >= VK_MAKE_API_VERSION(0, 1, 2, 0)) {
@@ -647,6 +680,8 @@ std::unique_ptr<VulkanDevice> VulkanDevice::CreateIfSupported(
     if (properties.apiVersion >= VK_MAKE_API_VERSION(0, 1, 1, 0)) {
       properties_1_1_subgroup.pNext = properties_2.pNext;
       properties_2.pNext = &properties_1_1_subgroup;
+      properties_1_1_maintenance3.pNext = properties_2.pNext;
+      properties_2.pNext = &properties_1_1_maintenance3;
     }
     if (ext_1_2_KHR_shader_float_controls) {
       properties_1_2_KHR_shader_float_controls.pNext = properties_2.pNext;
@@ -677,6 +712,9 @@ std::unique_ptr<VulkanDevice> VulkanDevice::CreateIfSupported(
     }
     if (device->extensions_.ext_KHR_fragment_shading_rate) {
       features_KHR_fragment_shading_rate.Link(supported_features_2, device_create_info);
+    }
+    if (device->extensions_.ext_EXT_image_compression_control) {
+      features_EXT_image_compression_control.Link(supported_features_2, device_create_info);
     }
     ifn.vkGetPhysicalDeviceProperties2(physical_device, &properties_2);
     ifn.vkGetPhysicalDeviceFeatures2(physical_device, &supported_features_2);
@@ -949,11 +987,20 @@ std::unique_ptr<VulkanDevice> VulkanDevice::CreateIfSupported(
     XE_UI_VULKAN_FEATURE(sparseBinding)
     XE_UI_VULKAN_FEATURE(sparseResidencyBuffer)
     XE_UI_VULKAN_FEATURE(shaderSampledImageArrayDynamicIndexing)
+    // UP-5.2: LSFG's shaders, translated from DXBC, use typed storage images
+    // without a declared format.
+    XE_UI_VULKAN_FEATURE(shaderStorageImageReadWithoutFormat)
+    XE_UI_VULKAN_FEATURE(shaderStorageImageWriteWithoutFormat)
   }
 
   if (properties.apiVersion >= VK_MAKE_API_VERSION(0, 1, 2, 0)) {
     if (with_gpu_emulation) {
       XE_UI_VULKAN_FEATURE_2(features_1_2, samplerMirrorClampToEdge);
+#if defined(REXGLUE_ENABLE_CS_PROBES)
+      if (rex::cvar::Query<bool>("gpu_async_fence_probe")) {
+        XE_UI_VULKAN_FEATURE_2(features_1_2, timelineSemaphore);
+      }
+#endif
       XE_UI_VULKAN_FEATURE_2(features_1_2, uniformBufferStandardLayout);
       XE_UI_VULKAN_FEATURE_2(features_1_2, scalarBlockLayout);
       XE_UI_VULKAN_FEATURE_2(features_1_2, runtimeDescriptorArray);
@@ -966,6 +1013,9 @@ std::unique_ptr<VulkanDevice> VulkanDevice::CreateIfSupported(
       XE_UI_VULKAN_PROPERTY_2(properties_1_2, maxPerStageDescriptorUpdateAfterBindSamplers);
       XE_UI_VULKAN_PROPERTY_2(properties_1_2, maxUpdateAfterBindDescriptorsInAllPools);
     }
+    // The SPIR-V that LSFG frame generation's shaders are translated to
+    // (vulkan_lsfg_frame_generator.cpp) declares the Vulkan memory model.
+    XE_UI_VULKAN_FEATURE_2(features_1_2, vulkanMemoryModel);
   } else {
     if (ext_1_2_KHR_sampler_mirror_clamp_to_edge) {
       XE_UI_VULKAN_FEATURE_IMPLIED(samplerMirrorClampToEdge)
@@ -1016,6 +1066,11 @@ std::unique_ptr<VulkanDevice> VulkanDevice::CreateIfSupported(
       (properties_1_1_subgroup.supportedOperations & VK_SUBGROUP_FEATURE_QUAD_BIT);
   REXLOG_INFO("* subgroupQuadFragment: {}", device->properties_.subgroupQuadFragment);
 
+  if (get_physical_device_properties2_supported &&
+      properties.apiVersion >= VK_MAKE_API_VERSION(0, 1, 1, 0)) {
+    XE_UI_VULKAN_PROPERTY_2(properties_1_1_maintenance3, maxPerSetDescriptors);
+  }
+
   if (ext_1_2_KHR_shader_float_controls) {
     XE_UI_VULKAN_PROPERTY_2(properties_1_2_KHR_shader_float_controls,
                             shaderSignedZeroInfNanPreserveFloat32);
@@ -1054,6 +1109,9 @@ std::unique_ptr<VulkanDevice> VulkanDevice::CreateIfSupported(
   if (device->extensions_.ext_KHR_present_id) {
     XE_UI_VULKAN_FEATURE_2(features_KHR_present_id, presentId)
   }
+  if (device->extensions_.ext_NV_low_latency2) {
+    XE_UI_VULKAN_FEATURE_2(features_1_2, timelineSemaphore);
+  }
   if (device->extensions_.ext_KHR_present_wait) {
     XE_UI_VULKAN_FEATURE_2(features_KHR_present_wait, presentWait)
   }
@@ -1062,6 +1120,9 @@ std::unique_ptr<VulkanDevice> VulkanDevice::CreateIfSupported(
   }
   if (device->extensions_.ext_KHR_fragment_shading_rate) {
     XE_UI_VULKAN_FEATURE_2(features_KHR_fragment_shading_rate, pipelineFragmentShadingRate)
+  }
+  if (device->extensions_.ext_EXT_image_compression_control) {
+    XE_UI_VULKAN_FEATURE_2(features_EXT_image_compression_control, imageCompressionControl)
   }
 
 #undef XE_UI_VULKAN_LIMIT
@@ -1147,6 +1208,9 @@ std::unique_ptr<VulkanDevice> VulkanDevice::CreateIfSupported(
   if (device->extensions_.ext_EXT_hdr_metadata) {
 #include <rex/ui/vulkan/functions/device_ext_hdr_metadata.inc>
   }
+  if (device->extensions_.ext_NV_low_latency2) {
+#include <rex/ui/vulkan/functions/device_nv_low_latency2.inc>
+  }
   if (device->extensions_.ext_KHR_fragment_shading_rate) {
 #include <rex/ui/vulkan/functions/device_khr_fragment_shading_rate.inc>
   }
@@ -1197,6 +1261,51 @@ std::unique_ptr<VulkanDevice> VulkanDevice::CreateIfSupported(
   }
 
   return device;
+}
+
+void VulkanDevice::ReportImageCompression(VkImage image, const VkImageCreateInfo& info,
+                                          const char* what) const {
+  if (!extensions_.ext_EXT_image_compression_control || image == VK_NULL_HANDLE) {
+    return;
+  }
+  uint64_t key = uint64_t(info.format) | (uint64_t(info.usage & 0xFFFF) << 32) |
+                 (uint64_t(info.flags & 0xFF) << 48) | (uint64_t(info.mipLevels > 1) << 56);
+  for (const char* c = what; *c; ++c) key = key * 31 + uint8_t(*c);
+  {
+    std::lock_guard<std::mutex> lock(image_compression_reported_mutex_);
+    for (uint64_t reported : image_compression_reported_) {
+      if (reported == key) return;
+    }
+    image_compression_reported_.push_back(key);
+  }
+  static const auto get_layout = PFN_vkGetImageSubresourceLayout2EXT(
+      vulkan_instance_->functions().vkGetDeviceProcAddr(device_, "vkGetImageSubresourceLayout2EXT"));
+  if (!get_layout) {
+    return;
+  }
+  VkImageSubresource2EXT subresource = {VK_STRUCTURE_TYPE_IMAGE_SUBRESOURCE_2_EXT};
+  const bool is_depth = info.format == VK_FORMAT_D24_UNORM_S8_UINT ||
+                        info.format == VK_FORMAT_D32_SFLOAT_S8_UINT ||
+                        info.format == VK_FORMAT_D32_SFLOAT || info.format == VK_FORMAT_D16_UNORM;
+  subresource.imageSubresource.aspectMask =
+      is_depth ? VK_IMAGE_ASPECT_DEPTH_BIT : VK_IMAGE_ASPECT_COLOR_BIT;
+  VkImageCompressionPropertiesEXT compression = {
+      VK_STRUCTURE_TYPE_IMAGE_COMPRESSION_PROPERTIES_EXT};
+  VkSubresourceLayout2EXT layout = {VK_STRUCTURE_TYPE_SUBRESOURCE_LAYOUT_2_EXT};
+  layout.pNext = &compression;
+  get_layout(device_, image, &subresource, &layout);
+  const char* state =
+      compression.imageCompressionFlags & VK_IMAGE_COMPRESSION_DISABLED_EXT ? "uncompressed"
+      : compression.imageCompressionFlags & VK_IMAGE_COMPRESSION_FIXED_RATE_EXPLICIT_EXT
+          ? "fixed-rate"
+          : compression.imageCompressionFlags & VK_IMAGE_COMPRESSION_FIXED_RATE_DEFAULT_EXT
+              ? "fixed-rate"
+              : "default (compressed where eligible)";
+  REXLOG_INFO("Image compression: {} format {} usage 0x{:X} flags 0x{:X} {}x{} levels {}: {} "
+              "(flags 0x{:X})",
+              what, uint32_t(info.format), uint32_t(info.usage), uint32_t(info.flags),
+              info.extent.width, info.extent.height, info.mipLevels, state,
+              uint32_t(compression.imageCompressionFlags));
 }
 
 VulkanDevice::~VulkanDevice() {

@@ -18,6 +18,7 @@
 #include <algorithm>
 #include <cmath>
 
+#include <rex/latency.h>
 #include <rex/dbg.h>
 #include <rex/input/device_assignment.h>
 #include <rex/input/flags.h>
@@ -35,6 +36,7 @@
 #include <rex/input/state_merge.h>
 #include <rex/input/xinput/xinput_input_driver.h>
 #include <rex/logging.h>
+#include <rex/session_probe.h>
 #include <rex/ui/keybinds.h>
 
 #if REX_PLATFORM_SWITCH
@@ -342,7 +344,7 @@ const DeviceInfo* InputSystem::DeviceInfoFor(DeviceId id) const {
   return nullptr;
 }
 
-X_RESULT InputSystem::GetCapabilities(uint32_t user_index, uint32_t flags,
+X_RESULT InputSystem::GetCapabilitiesImpl(uint32_t user_index, uint32_t flags,
                                       X_INPUT_CAPABILITIES* out_caps) {
   SCOPE_profile_cpu_f("hid");
   if (out_caps && user_index == 0 && !InputScript().empty()) {  // input_script: a standard pad
@@ -367,10 +369,28 @@ X_RESULT InputSystem::GetCapabilities(uint32_t user_index, uint32_t flags,
   }
 
   // Prefer the pad in hand, so button glyphs follow it rather than whichever
-  // device enumerated first.
+  // device enumerated first. But a physical controller answers before
+  // keyboard emulation: a title picks its control scheme from these caps,
+  // often only when a controller connects (FH1 decides there whether a wheel
+  // drives in its wheel mode), and the synthetic device answered whenever
+  // the wheel had not reported yet or a key was pressed last.
   DeviceId chosen = active_devices_.Active(user_index);
-  if (std::find(ids.begin(), ids.end(), chosen) == ids.end()) {
-    chosen = ids.front();
+  const bool assigned = std::find(ids.begin(), ids.end(), chosen) != ids.end();
+  const DeviceInfo* chosen_info = assigned ? DeviceInfoFor(chosen) : nullptr;
+  if (!chosen_info || chosen_info->synthetic) {
+    DeviceId physical = DeviceId::kInvalid;
+    for (DeviceId id : ids) {
+      const DeviceInfo* info = DeviceInfoFor(id);
+      if (info && !info->synthetic) {
+        physical = id;
+        break;
+      }
+    }
+    if (physical != DeviceId::kInvalid) {
+      chosen = physical;
+    } else if (!assigned) {
+      chosen = ids.front();
+    }
   }
 
   auto* driver = DriverForDevice(chosen);
@@ -387,8 +407,38 @@ std::atomic<ReadHook> g_read_hook{nullptr};
 
 void SetReadHook(ReadHook hook) { g_read_hook.store(hook, std::memory_order_release); }
 
+namespace {
+template <typename T, typename Read>
+X_RESULT SessionInput(session_probe::Kind result_kind, session_probe::Kind data_kind,
+                       uint64_t key, T* output, Read read) {
+  if (!session_probe::ExternalEnabled()) return read();
+  X_RESULT result = X_ERROR_SUCCESS;
+  if (!session_probe::Replaying()) {
+    session_probe::Suppress native_input_clock;
+    result = read();
+  }
+  result = X_RESULT(session_probe::Scalar(result_kind, key, result, true));
+  if (result == X_ERROR_SUCCESS)
+    session_probe::Blob(data_kind, key, output, sizeof(*output));
+  return result;
+}
+}
+X_RESULT InputSystem::GetCapabilities(uint32_t user_index, uint32_t flags,
+                                       X_INPUT_CAPABILITIES* out_caps) {
+  return SessionInput(session_probe::Kind::kInputCapsResult, session_probe::Kind::kInputCapsData,
+                      (uint64_t(user_index) << 32) | flags, out_caps,
+                      [&] { return GetCapabilitiesImpl(user_index, flags, out_caps); });
+}
+X_RESULT InputSystem::GetKeystroke(uint32_t user_index, uint32_t flags,
+                                   X_INPUT_KEYSTROKE* out_keystroke) {
+  return SessionInput(session_probe::Kind::kInputKeyResult, session_probe::Kind::kInputKeyData,
+                      (uint64_t(user_index) << 32) | flags, out_keystroke,
+                      [&] { return GetKeystrokeImpl(user_index, flags, out_keystroke); });
+}
 X_RESULT InputSystem::GetState(uint32_t user_index, X_INPUT_STATE* out_state) {
-  return GetMergedState(user_index, false, out_state);
+  rex::latency::NoteInputSample();
+  return SessionInput(session_probe::Kind::kInputResult, session_probe::Kind::kInputState,
+                      user_index, out_state, [&] { return GetMergedState(user_index, false, out_state); });
 }
 
 X_RESULT InputSystem::GetHostPadState(uint32_t user_index, X_INPUT_STATE* out_state) {
@@ -401,25 +451,45 @@ X_RESULT InputSystem::GetHostPadState(uint32_t user_index, X_INPUT_STATE* out_st
 namespace {
 // Host shortcuts on controllers: a chord held together runs a bind once, and
 // the title does not see the chord's buttons until all are released.
+//
+// One controller can reach a user through several devices (SDL and XInput
+// both report it, or Steam adds a virtual pad), polled a moment apart. With
+// one held flag per user, the device that had not seen the press yet cleared
+// it and the next poll fired the bind again: L3+R3 opened and closed the
+// overlay several times per press. The chord now fires when the first
+// device completes it and re-arms only once every device has let it go.
 struct PadChord {
   const char* bind;
-  bool held[4] = {};
+  std::vector<DeviceId> holding[4];
 };
 PadChord g_pad_chord_debug_overlay = {"bind_debug_overlay"};
 PadChord g_pad_chord_game_menu = {"bind_game_menu"};
 
-void ApplyPadChord(PadChord& chord, const std::string& text, uint32_t user_index,
+// Devices no longer mapped to the user (unplugged) stop holding the chord.
+void PrunePadChord(PadChord& chord, uint32_t user_index, const std::vector<DeviceId>& ids) {
+  if (user_index >= 4) return;
+  auto& holding = chord.holding[user_index];
+  std::erase_if(holding, [&](DeviceId id) {
+    return std::find(ids.begin(), ids.end(), id) == ids.end();
+  });
+}
+
+void ApplyPadChord(PadChord& chord, const std::string& text, uint32_t user_index, DeviceId device,
                    X_INPUT_GAMEPAD& pad) {
   const uint16_t buttons = PadChordButtons(text);
   if (!buttons || user_index >= 4) return;
-  bool& held = chord.held[user_index];
+  auto& holding = chord.holding[user_index];
+  const auto it = std::find(holding.begin(), holding.end(), device);
+  bool held = it != holding.end();
   if ((pad.buttons & buttons) == buttons) {
-    if (!held) {
+    if (holding.empty()) {
       REXLOG_INFO("Controller chord {} on pad {}: {}", text, user_index, chord.bind);
       rex::ui::TriggerBind(chord.bind);
     }
+    if (!held) holding.push_back(device);
     held = true;
   } else if (!(pad.buttons & buttons)) {
+    if (held) holding.erase(it);
     held = false;
   }
   if (held) pad.buttons = uint16_t(pad.buttons & ~buttons);
@@ -463,6 +533,11 @@ X_RESULT InputSystem::GetMergedState(uint32_t user_index, bool host_pads_only,
   std::vector<DeviceId> ids;
   assignment_->DevicesForUser(user_index, ids);
 
+  if (!host_pads_only) {
+    PrunePadChord(g_pad_chord_debug_overlay, user_index, ids);
+    PrunePadChord(g_pad_chord_game_menu, user_index, ids);
+  }
+
   X_INPUT_STATE merged = {};
   bool any = false;
   for (DeviceId id : ids) {
@@ -479,8 +554,8 @@ X_RESULT InputSystem::GetMergedState(uint32_t user_index, bool host_pads_only,
     // layout so a remap can never lock the player out of the remap screen.
     if (!host_pads_only && !driver->is_keyboard_and_mouse()) {
       ApplyPadChord(g_pad_chord_debug_overlay, REXCVAR_GET(pad_chord_debug_overlay), user_index,
-                    state.gamepad);
-      ApplyPadChord(g_pad_chord_game_menu, REXCVAR_GET(pad_chord_game_menu), user_index,
+                    id, state.gamepad);
+      ApplyPadChord(g_pad_chord_game_menu, REXCVAR_GET(pad_chord_game_menu), user_index, id,
                     state.gamepad);
       ApplyPadRemap(state.gamepad);
     }
@@ -720,7 +795,7 @@ X_RESULT InputSystem::SetState(uint32_t user_index, X_INPUT_VIBRATION* vibration
   return any_synthetic ? X_ERROR_SUCCESS : X_ERROR_DEVICE_NOT_CONNECTED;
 }
 
-X_RESULT InputSystem::GetKeystroke(uint32_t user_index, uint32_t flags,
+X_RESULT InputSystem::GetKeystrokeImpl(uint32_t user_index, uint32_t flags,
                                    X_INPUT_KEYSTROKE* out_keystroke) {
   SCOPE_profile_cpu_f("hid");
   if ((user_index == 0 || user_index == 0xFF) && !InputScript().empty()) {

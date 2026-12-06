@@ -1,3 +1,5 @@
+#include <rex/session_probe.h>
+#include <rex/cs_scheduler.h>
 /**
  ******************************************************************************
  * Xenia : Xbox 360 Emulator Research Project                                 *
@@ -50,14 +52,44 @@ REXCVAR_DEFINE_STRING(scene_lut_path, "", "GPU",
 REXCVAR_DEFINE_INT32(scene_lut_strength, 100, "GPU",
                      "Vulkan: how much of the scene LUT applies, in percent")
     .range(0, 100);
+REXCVAR_DEFINE_BOOL(swap_ambient_occlusion, false, "GPU",
+                    "Vulkan FH1 executor: screen-space ambient occlusion from the scene's depth, "
+                    "applied at swap to the scene only (not the HUD)")
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
+REXCVAR_DEFINE_INT32(swap_ambient_occlusion_strength, 70, "GPU",
+                     "Vulkan: how dark ambient occlusion can make a pixel, in percent")
+    .range(0, 100)
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
+REXCVAR_DEFINE_BOOL(swap_ambient_occlusion_debug, false, "GPU",
+                    "Vulkan: show only the ambient occlusion term, white for none")
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
+REXCVAR_DEFINE_BOOL(swap_ambient_occlusion_gtao, false, "GPU",
+                    "Vulkan: estimate the ambient occlusion with ground-truth AO (horizons in two "
+                    "screen-space slices, cosine-weighted) instead of scalable ambient obscurance "
+                    "(issue #5 SR-22)")
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
+REXCVAR_DEFINE_DOUBLE(swap_ambient_occlusion_radius, 1.0, "GPU",
+                      "Vulkan: ambient occlusion radius in the title's world units (metres in "
+                      "FH1 and FH2)")
+    .range(0.1, 10.0)
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
 
 REXCVAR_DEFINE_BOOL(store_shaders, true, "GPU",
                     "Store shaders persistently and load them when loading games to avoid "
                     "runtime spikes and freezes when playing the game not for the first time.");
 REXCVAR_DEFINE_UINT32(
     pinyon_shift_fh1_render_fps_limit, 0, "Pinyon Shift",
-    "FH1 source-render FPS limit (0 follows the host display)")
-    .range(0, 240);
+    "FH1 source-render FPS limit (0 follows the host display; up to 1000 for an "
+    "effectively unlocked rate)")
+    .range(0, 1000);
+REXCVAR_DEFINE_BOOL(low_latency_frame_cap, false, "GPU",
+                    "Hold the game a little under the display's refresh (refresh - "
+                    "refresh^2/3600: 116 at 120 Hz, 58 real frames with frame generation), as "
+                    "NVIDIA Reflex does on G-SYNC, so frames do not queue behind v-sync: on a "
+                    "120 Hz VRR display, input to screen fell from about 40 ms to 10 ms. For "
+                    "G-SYNC and FreeSync displays; a fixed-refresh display repeats a frame now "
+                    "and then")
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
 REXCVAR_DEFINE_BOOL(gpu_log_register_reads, false, "GPU",
                     "Log the first guest read of each GPU register (a census of what the "
                     "title polls, for deciding which reads need emulation)");
@@ -217,6 +249,18 @@ X_STATUS GraphicsSystem::SetupGuestGpu(runtime::FunctionDispatcher* function_dis
   vsync_worker_running_ = true;
   vsync_worker_thread_ = system::object_ref<system::XHostThread>(
       new system::XHostThread(kernel_state_, 128 * 1024, 0, [this]() {
+        if (cs_scheduler::Enabled()) {
+          cs_scheduler::Actor scheduled(cs_scheduler::kVblank);
+          const uint64_t period = 1000000000 / uint64_t(Fh1GuestVblankHzForRenderLimit(
+              REXCVAR_GET(pinyon_shift_fh1_render_fps_limit), REXCVAR_GET(video_mode_refresh_rate)));
+          uint64_t next = cs_scheduler::Now() + period;
+          while (vsync_worker_running_) {
+            while (cs_scheduler::Now() >= next) { MarkVblank(); next += period; }
+            cs_scheduler::Point(0, cs_scheduler::PointKind::kWait, true, next - cs_scheduler::Now());
+          }
+          return 0;
+        }
+        if (session_probe::Enabled()) session_probe::SetHostRole(2);
         system::X_VIDEO_MODE video_mode;
         kernel::xboxkrnl::VdQueryVideoMode(&video_mode);
         uint64_t guest_tick_frequency = chrono::Clock::guest_tick_frequency();
@@ -238,8 +282,29 @@ X_STATUS GraphicsSystem::SetupGuestGpu(runtime::FunctionDispatcher* function_dis
             rex::thread::Sleep(std::chrono::milliseconds(20));
             continue;
           }
-          const uint32_t current_render_fps_limit =
-              REXCVAR_GET(pinyon_shift_fh1_render_fps_limit);
+          uint32_t current_render_fps_limit = REXCVAR_GET(pinyon_shift_fh1_render_fps_limit);
+          // Issue #1094: the display's rate, or a little under it for low
+          // latency (frames at exactly the refresh fill the swapchain queue).
+          double display_rate = REXCVAR_GET(video_mode_refresh_rate);
+          if (REXCVAR_GET(low_latency_frame_cap) && display_rate > 1.0) {
+            display_rate -= display_rate * display_rate / 3600.0;
+            const uint32_t cap = uint32_t(display_rate);
+            if (cap && (!current_render_fps_limit || current_render_fps_limit > cap)) {
+              current_render_fps_limit = cap;
+            }
+          }
+          // UP-4.2: with generated frames after each real one, the game
+          // renders at no more than the refresh divided by the frames shown
+          // per real one (half at 2x), so all are shown.
+          if (presenter_ && presenter_->IsFrameGenerating()) {
+            const uint32_t half_refresh = uint32_t(
+                display_rate / double(std::max(presenter_->FrameGenerationMultiplier(), 2u)) +
+                0.5);
+            if (half_refresh &&
+                (!current_render_fps_limit || current_render_fps_limit > half_refresh)) {
+              current_render_fps_limit = half_refresh;
+            }
+          }
           if (current_render_fps_limit != render_fps_limit) {
             render_fps_limit = current_render_fps_limit;
             const double refresh_rate_hz = Fh1GuestVblankHzForRenderLimit(
@@ -364,7 +429,9 @@ void GraphicsSystem::OnHostGpuLossFromAnyThread([[maybe_unused]] bool is_respons
 }
 
 uint32_t GraphicsSystem::ReadRegisterThunk(void* ppc_context, GraphicsSystem* gs, uint32_t addr) {
-  return gs->ReadRegister(addr);
+  const auto value = gs->ReadRegister(addr);
+  return session_probe::Enabled() ? uint32_t(session_probe::Scalar(
+      session_probe::Kind::kMmioRead, addr, value, true)) : value;
 }
 
 void GraphicsSystem::WriteRegisterThunk(void* ppc_context, GraphicsSystem* gs, uint32_t addr,
@@ -442,11 +509,29 @@ void GraphicsSystem::EnableReadPointerWriteBack(uint32_t ptr, uint32_t block_siz
 void GraphicsSystem::SetInterruptCallback(uint32_t callback, uint32_t user_data) {
   interrupt_callback_ = callback;
   interrupt_callback_data_ = user_data;
+  if (session_probe::Enabled()) {
+    session_probe::Scalar(session_probe::Kind::kCallbackRegistration, callback, user_data);
+    session_interrupt_callback_.store((uint64_t(callback) << 32) | user_data,
+                                      std::memory_order_release);
+  }
   REXGPU_INFO("SetInterruptCallback({:08X}, {:08X})", callback, user_data);
 }
 
 void GraphicsSystem::DispatchInterruptCallback(uint32_t source, uint32_t cpu) {
-  if (!interrupt_callback_) {
+  uint32_t callback = interrupt_callback_, callback_data = interrupt_callback_data_;
+  if (session_probe::Enabled()) {
+    const auto expected = session_probe::Scalar(session_probe::Kind::kInterruptDelivery,
+        (uint64_t(source) << 32) | cpu,
+        session_interrupt_callback_.load(std::memory_order_acquire), true);
+    callback = uint32_t(expected >> 32); callback_data = uint32_t(expected);
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (expected && session_interrupt_callback_.load(std::memory_order_acquire) != expected) {
+      session_probe::Require(std::chrono::steady_clock::now() < deadline,
+          "capture incomplete: interrupt callback publication was not reached");
+      std::this_thread::yield();
+    }
+  }
+  if (!callback) {
     return;
   }
 
@@ -462,12 +547,13 @@ void GraphicsSystem::DispatchInterruptCallback(uint32_t source, uint32_t cpu) {
   // REXGPU_INFO("Dispatching GPU interrupt at {:08X} w/ mode {} on cpu {}",
   //          interrupt_callback_, source, cpu);
 
-  uint64_t args[] = {source, interrupt_callback_data_};
-  function_dispatcher_->ExecuteInterrupt(thread->thread_state(), interrupt_callback_, args,
+  uint64_t args[] = {source, callback_data};
+  function_dispatcher_->ExecuteInterrupt(thread->thread_state(), callback, args,
                                          rex::countof(args));
 }
 
 void GraphicsSystem::MarkVblank() {
+  if (session_probe::Enabled()) session_probe::Delivery(session_probe::Kind::kVblankDelivery, 0, 0);
   // TODO: Enable profiling once ported
   // SCOPE_profile_cpu_f("gpu");
 
@@ -516,9 +602,25 @@ uint32_t GraphicsSystem::draw_resolution_scale() const {
   return command_processor_ ? command_processor_->draw_resolution_scale() : 0;
 }
 
+std::shared_ptr<Fh1FrameInspector> GraphicsSystem::frame_inspector() const {
+  return command_processor_ ? command_processor_->frame_inspector() : nullptr;
+}
+
+bool GraphicsSystem::OpenInspectionDump(const std::filesystem::path& path, Fh1InspectionView view) {
+  return command_processor_ && command_processor_->OpenInspectionDump(path, view);
+}
+
 bool GraphicsSystem::fh1_shadow_mask(uint32_t* base, uint32_t* length,
                                      uint32_t* resolves) const {
   return command_processor_ && command_processor_->fh1_shadow_mask(base, length, resolves);
+}
+
+void GraphicsSystem::set_fh1_scene_size(uint32_t width, uint32_t height) {
+  if (!command_processor_) {
+    REXGPU_WARN("FH1 scene size {}x{} set before the command processor exists", width, height);
+    return;
+  }
+  command_processor_->set_fh1_scene_size(width, height);
 }
 
 void GraphicsSystem::InitializeShaderStorage(const std::filesystem::path& cache_root,

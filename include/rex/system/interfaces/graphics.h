@@ -15,9 +15,11 @@
 #include <atomic>
 #include <cstdint>
 #include <filesystem>
+#include <memory>
 #include <span>
 
 #include <rex/system/xtypes.h>
+#include <rex/graphics/fh1_frame_inspector.h>
 
 // Forward declarations
 namespace rex::runtime {
@@ -42,6 +44,8 @@ enum class NativeGuestOutputBackend : uint32_t {
   kVulkan = 2,
   // No device: the null backend's swaps (no image, device or context).
   kNull = 3,
+  // Direct3D 11 (feature level 11_0).
+  kD3D11 = 4,
 };
 
 enum class NativeGuestOutputPhase : uint32_t {
@@ -204,6 +208,12 @@ class IGraphicsSystem {
   virtual bool fh1_shadow_mask(uint32_t* base, uint32_t* length, uint32_t* resolves) const {
     return false;
   }
+  // FH1 (#1070): the scene's size when the title runs its scaled bands
+  // (CommandProcessor::set_fh1_scene_size); 0x0 for 1280x720.
+  virtual void set_fh1_scene_size(uint32_t width, uint32_t height) {
+    (void)width;
+    (void)height;
+  }
 
   // Guest GPU services reached from the xboxkrnl Vd* exports.
   virtual void SetInterruptCallback(uint32_t callback, uint32_t user_data) {
@@ -248,6 +258,12 @@ class IGraphicsSystem {
   virtual void ReduceMemory() {}
 
   virtual void Shutdown() = 0;
+
+  // Optional desktop diagnostics. Snapshots contain CPU-owned data only.
+  virtual std::shared_ptr<graphics::Fh1FrameInspector> frame_inspector() const { return {}; }
+  virtual bool OpenInspectionDump(const std::filesystem::path&, graphics::Fh1InspectionView) {
+    return false;
+  }
 };
 
 }  // namespace rex::system

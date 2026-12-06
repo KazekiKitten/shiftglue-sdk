@@ -10,6 +10,7 @@
  */
 
 #include <rex/rex_app.h>
+#include <rex/session_probe.h>
 
 #include <cstdlib>
 
@@ -81,8 +82,9 @@ REXCVAR_DEFINE_STRING(gpu_plugin, "", "GPU",
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 REXCVAR_DEFINE_STRING(gpu_backend, "any", "GPU",
                       "Graphics API the GPU plugin uses: any (its first compiled backend), "
-                      "d3d12, vulkan, or null (guest GPU packets only, nothing drawn)")
-    .allowed({"any", "d3d12", "vulkan", "null"})
+                      "d3d12, vulkan, d3d11 (feature level 11_0, for older GPUs), or null "
+                      "(guest GPU packets only, nothing drawn)")
+    .allowed({"any", "d3d12", "vulkan", "d3d11", "null"})
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 
 #if defined(__SWITCH__)
@@ -202,8 +204,9 @@ bool ReXApp::SetupEnvironment() {
   }
   if (const std::string_view built_in = BuiltInConfig(); !built_in.empty())
     rex::cvar::LoadConfigString(built_in, "built-in defaults");
+  std::string config_error;
   if (std::filesystem::exists(config_path_))
-    rex::cvar::LoadConfig(config_path_);
+    config_error = rex::cvar::LoadConfig(config_path_);
 #if defined(__SWITCH__)
   RexSwitchInitSystemCore();       // four-core mode: the settings as the toml sets them
   RexSwitchEnsureForwarderNpdm();
@@ -234,10 +237,16 @@ bool ReXApp::SetupEnvironment() {
 
   OnPostInitLogging();
 
-  if (!rex::cvar::LastConfigError().empty())
+  // The parse ran before logging: a file that does not parse applied none
+  // of its values, and nothing said so.
+  if (!config_error.empty()) {
+    REXLOG_ERROR("Config {} does not parse ({}); every setting in it is ignored",
+                 rex::path_to_utf8(config_path_), config_error);
+  } else if (!rex::cvar::LastConfigError().empty()) {
     REXLOG_ERROR("Config {}: {}", rex::path_to_utf8(config_path_), rex::cvar::LastConfigError());
-  else if (std::filesystem::exists(config_path_))
+  } else if (std::filesystem::exists(config_path_)) {
     REXLOG_INFO("Loaded config: {}", rex::path_to_utf8(config_path_));
+  }
 
   REXLOG_DEBUG("{} starting", GetName());
   if (!game_data_root_.empty()) {
@@ -638,6 +647,8 @@ void ReXApp::LaunchModule() {
     main_thread->Resume();
 
     module_thread_ = std::thread([this, main_thread = std::move(main_thread)]() mutable {
+      // This is the host launcher join, not a guest kernel wait.
+      session_probe::Suppress host_join;
       main_thread->Wait(0, 0, 0, nullptr);
       OnGuestThreadExit(main_thread.get());
       REXLOG_INFO("Execution complete");

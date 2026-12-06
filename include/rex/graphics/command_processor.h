@@ -26,11 +26,13 @@
 #include <memory>
 #include <mutex>
 #include <queue>
+#include <span>
 #include <string>
 #include <unordered_map>
 #include <vector>
 
 #include <rex/graphics/register_file.h>
+#include <rex/graphics/fh1_frame_inspector.h>
 #include <rex/graphics/registers.h>
 #include <rex/graphics/xenos.h>
 #include <rex/memory.h>
@@ -117,6 +119,21 @@ class CommandProcessor {
     fh1_shadow_mask_.store(uint64_t(base) << 32 | length, std::memory_order_relaxed);
     fh1_shadow_mask_resolves_.fetch_add(1, std::memory_order_release);
   }
+  // FH1 (#1070): the title's scene runs at a smaller size with its three
+  // 720p bands scaled (pinyon_shift_fh1_scene_size). The static world's
+  // command lists keep the 720p bands' window offset and window scissor;
+  // while a size is set, writes of exactly those values into a surface of
+  // the scene's pitch are rewritten to the scaled bands. 0x0 turns it off.
+  void set_fh1_scene_size(uint32_t width, uint32_t height) {
+    fh1_scene_size_.store(width && height ? (height << 16) | width : 0,
+                          std::memory_order_relaxed);
+  }
+  uint32_t fh1_scene_width() const {
+    return fh1_scene_size_.load(std::memory_order_relaxed) & 0xFFFF;
+  }
+  uint32_t fh1_scene_height() const {
+    return fh1_scene_size_.load(std::memory_order_relaxed) >> 16;
+  }
   bool fh1_shadow_mask(uint32_t* base, uint32_t* length, uint32_t* resolves) const {
     if (resolves) *resolves = fh1_shadow_mask_resolves_.load(std::memory_order_acquire);
     const uint64_t mask = fh1_shadow_mask_.load(std::memory_order_relaxed);
@@ -166,6 +183,10 @@ class CommandProcessor {
   // Replays a frame dump requested at startup (fh1_frame_replay); called on
   // the command processor thread once shader storage is initialized.
   virtual void RunRequestedFrameReplay() {}
+  // Restore a full dump register file without triggering MMIO write effects.
+  virtual void RestoreFrameDumpRegisters(std::span<const uint32_t> registers);
+  virtual std::shared_ptr<Fh1FrameInspector> frame_inspector() const { return {}; }
+  virtual bool OpenInspectionDump(const std::filesystem::path&, Fh1InspectionView) { return false; }
 
   bool is_paused() const { return paused_; }
   void Pause();
@@ -316,6 +337,13 @@ class CommandProcessor {
   // (writes guest memory, raises an interrupt, swaps, advances the ring read
   // pointer): results the CPU may read from then on must be in guest memory.
   virtual void FlushCpuVisibleResults() {}
+#if defined(REXGLUE_ENABLE_CS_PROBES)
+  // CS-0.4: run on the recorder, before publishing a guest completion.
+  virtual bool AwaitGuestGpuCompletion() { return false; }
+  void AwaitGuestGpuCompletionIfRequested();
+  // The default backend publishes immediately. Vulkan can retire on a worker.
+  virtual void PublishGuestCompletion(std::function<void()> completion);
+#endif
   virtual void ExecuteIndirectBuffer(uint32_t ptr, uint32_t length);
   bool ExecutePacket(memory::RingBuffer* reader);
   // ExecutePacket's body, inlined into the indirect buffer loop (one call less per packet); the census and the packet
@@ -620,6 +648,8 @@ class CommandProcessor {
   uint64_t bin_select_ = 0xFFFFFFFFull;
   std::atomic<uint64_t> fh1_shadow_mask_{0};
   std::atomic<uint32_t> fh1_shadow_mask_resolves_{0};
+  std::atomic<uint32_t> fh1_scene_size_{0};
+  uint32_t Fh1SceneWindowRegister(uint32_t index, uint32_t value, uint32_t surface_info) const;
   uint64_t bin_mask_ = 0xFFFFFFFFull;
  public:
   // gpu_trace_bins_vblank: swaps decoded, to trace one whole frame.
@@ -642,6 +672,10 @@ class CommandProcessor {
   }
   // gpu_trace_bins_vblank: the indirect buffer nesting depth.
   uint32_t trace_ib_depth_ = 0;
+  // Decoder: the innermost indirect buffer being executed. Recorder: the one
+  // the draw being issued came from (DrawRecord::list_ptr).
+  uint32_t trace_ib_ptr_ = 0;
+  uint32_t draw_list_ptr_ = 0;
  protected:
   // Forgets the shader cache's shaders (before the backend destroys them).
   void D3dShaderCacheReset();
@@ -704,10 +738,20 @@ class CommandProcessor {
     }
     [[gnu::always_inline]] void push_back(uint32_t v) { *Alloc(1) = v; }
     void clear() noexcept { len = 0; }
+    void resize(size_t n) {
+      if (n > cap) {
+        Grow(n);
+      }
+      len = n;
+    }
     bool empty() const noexcept { return len == 0; }
     size_t size() const noexcept { return len; }
     uint32_t* data() noexcept { return buf; }
     const uint32_t* data() const noexcept { return buf; }
+    uint32_t* begin() noexcept { return buf; }
+    uint32_t* end() noexcept { return buf + len; }
+    const uint32_t* begin() const noexcept { return buf; }
+    const uint32_t* end() const noexcept { return buf + len; }
     uint32_t& operator[](size_t i) noexcept { return buf[i]; }
     const uint32_t& operator[](size_t i) const noexcept { return buf[i]; }
 
@@ -749,6 +793,9 @@ class CommandProcessor {
     // The tiling pass of the bin select when the packet was decoded (TilingPassOfSelect): with gpu_record_thread
     // the recorder cannot read bin_select_, which the decoder has moved on.
     int32_t tiling_pass;
+    // The innermost indirect buffer the draw packet was in (decoder side),
+    // for censuses that group draws by command buffer.
+    uint32_t list_ptr = 0;
   };
   static constexpr uint32_t kRecordDraw = 3;
   // PD-1.2: an IM_LOAD as data (type, guest address, dword count, microcode
@@ -897,6 +944,18 @@ class CommandProcessor {
   bool D3dShaderCacheLoad(xenos::ShaderType shader_type, uint32_t addr, uint32_t size_dwords,
                           const uint32_t* ucode, uint64_t& hash);
   void D3dShaderCacheSwap();
+  // NA-2.4 owned draw programs (gpu_d3d_program, read at each swap: 0 off,
+  // 1-4 the cvar's modes): the decoder brackets each run of a list the
+  // game marked (system/d3d_program.h) with these calls, in order with the
+  // list's draws, so the backend knows which draws a program covers. The key
+  // is the buffer's (physical address << 32 | dwords).
+  virtual bool SupportsDrawPrograms() const { return false; }
+  virtual void DrawProgramBegin(uint64_t key) { (void)key; }
+  virtual void DrawProgramEnd() {}
+  uint32_t d3d_program_mode_ = 0;
+  // The depth of the pilot buffer being decoded (0: none); lists it calls
+  // are part of its program.
+  uint32_t d3d_program_depth_ = 0;
   // Runs a nested buffer from its compiled form; false to decode it.
   bool D3dListExecute(uint32_t ptr, uint32_t count);
   // Verify: the buffer at this depth was modelled; it is decoded now and
@@ -995,6 +1054,13 @@ class CommandProcessor {
   reg::DC_LUT_30_COLOR gamma_ramp_256_entry_table_[256] = {};
   reg::DC_LUT_PWL_DATA gamma_ramp_pwl_rgb_[128][3] = {};
   uint32_t gamma_ramp_rw_component_ = 0;
+  // CS-0.1, decoder-owned: headers (including IB links), payloads and nested
+  // packets in decode order; reset on each XE_SWAP.
+#if defined(REXGLUE_ENABLE_CS_PROBES)
+  uint64_t session_pm4_hash_ = UINT64_C(14695981039346656037);
+  uint64_t session_pm4_words_ = 0;
+  uint64_t session_pm4_frame_ = 0;
+#endif
 };
 
 }  // namespace rex::graphics

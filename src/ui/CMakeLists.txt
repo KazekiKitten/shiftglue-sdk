@@ -51,6 +51,7 @@ set(REXUI_VULKAN_SOURCES
     vulkan/ui_samplers.cpp
     vulkan/vulkan_dlss_upscaler.cpp
     vulkan/vulkan_ffx_upscaler.cpp
+    vulkan/vulkan_lsfg_frame_generator.cpp
     vulkan/vulkan_device.cpp
     vulkan/vulkan_immediate_drawer.cpp
     vulkan/vulkan_instance.cpp
@@ -74,6 +75,15 @@ if(REXGLUE_USE_D3D12)
         d3d12/d3d12_submission_tracker.cpp
         d3d12/d3d12_upload_buffer_pool.cpp
         d3d12/d3d12_util.cpp
+    )
+endif()
+
+# D3D11 UI backend
+if(REXGLUE_USE_D3D11)
+    set(REXUI_D3D11_SOURCES
+        d3d11/d3d11_immediate_drawer.cpp
+        d3d11/d3d11_presenter.cpp
+        d3d11/d3d11_provider.cpp
     )
 endif()
 
@@ -112,6 +122,10 @@ endif()
 
 if(REXGLUE_USE_D3D12)
     list(APPEND REXUI_SOURCES ${REXUI_D3D12_SOURCES})
+endif()
+
+if(REXGLUE_USE_D3D11)
+    list(APPEND REXUI_SOURCES ${REXUI_D3D11_SOURCES})
 endif()
 
 add_library(rexui OBJECT ${REXUI_SOURCES})
@@ -170,6 +184,12 @@ if(REXGLUE_USE_VULKAN AND REXGLUE_FFX_API_INCLUDE_DIR)
     target_include_directories(rexui PRIVATE "${REXGLUE_FFX_API_INCLUDE_DIR}")
     target_compile_definitions(rexui PRIVATE REX_HAS_FFX_API=1)
 endif()
+# The LSFG provider runs the player's own Lossless.dll shaders
+# (thirdparty/lsfg).
+if(REXGLUE_USE_VULKAN AND TARGET lsfg_framegen)
+    target_link_libraries(rexui PRIVATE lsfg_framegen lsfg_dxbc)
+    target_compile_definitions(rexui PRIVATE REX_HAS_LSFG=1)
+endif()
 # The DLSS provider, when the build opted in (cmake/rexglue_dlss.cmake).
 if(REXGLUE_USE_VULKAN AND REXGLUE_DLSS_INCLUDE_DIR AND REXGLUE_DLSS_LIBRARY)
     target_include_directories(rexui PRIVATE "${REXGLUE_DLSS_INCLUDE_DIR}")
@@ -213,6 +233,9 @@ endif()
 
 if(WIN32)
     target_link_libraries(rexui PUBLIC dxgi dxguid)
+endif()
+if(REXGLUE_USE_D3D11)
+    target_link_libraries(rexui PUBLIC d3d11)
 endif()
 
 # D3D12 backend dependencies

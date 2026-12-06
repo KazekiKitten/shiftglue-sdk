@@ -67,7 +67,7 @@ REXCVAR_DEFINE_UINT32(vulkan_texture_max_size, 0, "GPU/Vulkan",
                       "Largest width or height of a mipmapped texture's top level; "
                       "larger ones drop their top levels (0: no limit, otherwise at "
                       "least 64)")
-    .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
 REXCVAR_DEFINE_BOOL(vulkan_force_bc_decode, false, "GPU/Vulkan",
                     "Decode BC (DXT, DXN) textures to uncompressed formats on the GPU as on a "
                     "device without them, to measure that path where BC is supported")
@@ -575,6 +575,7 @@ VkResult VulkanTextureCache::CreateTextureImage(const VkImageCreateInfo& image_c
                                       &allocation, nullptr) == VK_SUCCESS) {
           if (vmaBindImageMemory(vma_allocator_, allocation, pool_image) == VK_SUCCESS) {
             image = pool_image;
+            vulkan_device->ReportImageCompression(image, image_create_info, "texture");
             return VK_SUCCESS;
           }
           vmaFreeMemory(vma_allocator_, allocation);
@@ -583,8 +584,18 @@ VkResult VulkanTextureCache::CreateTextureImage(const VkImageCreateInfo& image_c
       dfn.vkDestroyImage(device, pool_image, nullptr);
     }
   }
-  return vmaCreateImage(vma_allocator_, &image_create_info, &allocation_create_info, &image,
-                        &allocation, nullptr);
+  VkResult result;
+  {
+    rex::perf::ScopedCounterNs census(rex::perf::CounterId::kGpuMemoryAllocationNs,
+                                      rex::perf::CounterId::kGpuMemoryAllocations);
+    result = vmaCreateImage(vma_allocator_, &image_create_info, &allocation_create_info, &image,
+                            &allocation, nullptr);
+  }
+  if (result == VK_SUCCESS) {
+    command_processor_.GetVulkanDevice()->ReportImageCompression(image, image_create_info,
+                                                                 "texture");
+  }
+  return result;
 }
 
 void VulkanTextureCache::CompletedSubmissionUpdated(uint64_t completed_submission_index) {
@@ -698,6 +709,14 @@ void VulkanTextureCache::RequestTextures(uint32_t used_texture_mask) {
   // NL-3.2: nothing written, nothing outdated, and each texture already used
   // and sampled in this submission: the full request would change nothing.
   const bool reload_probe = REXCVAR_GET(fh1_texture_reload_probe);
+  // Include small world textures, but emit each payload only once per probe
+  // window rather than once per draw that samples it.
+  static thread_local bool probe_was_enabled = false;
+  static thread_local std::unordered_map<uint64_t, uint64_t> probed_payloads;
+  if (reload_probe != probe_was_enabled) {
+    probed_payloads.clear();
+    probe_was_enabled = reload_probe;
+  }
   if (skip_unchanged_requests_ && !reload_probe &&
       !(used_texture_mask & ~(texture_bindings_in_sync() & sampled_ready_mask_)) &&
       sampled_ready_submission_ == current_submission_index() &&
@@ -764,15 +783,26 @@ void VulkanTextureCache::RequestTextures(uint32_t used_texture_mask) {
     if (binding_texture != nullptr) {
       // Will be referenced by the command buffer, so mark as used.
       binding_texture->MarkAsUsed();
-      if (reload_probe && binding_texture->GetGuestBaseSize() >= (1u << 20)) {
+      if (reload_probe) {
         const TextureKey& k = binding_texture->key();
-        REXGPU_INFO("FH1 texture sampled {:X} base {:08X} format {} {}x{} endian {} outdated {} "
-                    "dim {} tiled {} packed {} mip_page {:X} depth {} pitch {} mips {} signed {}",
-                    uintptr_t(binding_texture), uint32_t(k.base_page << 12), uint32_t(k.format),
-                    k.GetWidth(), k.GetHeight(), uint32_t(k.endianness),
-                    binding_texture->outdated_mask(), uint32_t(k.dimension), uint32_t(k.tiled),
-                    uint32_t(k.packed_mips), uint32_t(k.mip_page), k.GetDepthOrArraySize(),
-                    uint32_t(k.pitch), uint32_t(k.mip_max_level), uint32_t(k.signed_separate));
+        const uint64_t generation = binding_texture->payload_generation();
+        auto [entry, inserted] =
+            probed_payloads.try_emplace(binding_texture->allocation_id(), generation);
+        if (inserted || entry->second != generation) {
+          entry->second = generation;
+          auto pages = shared_memory().CountValidPages(uint32_t(k.base_page << 12),
+                                                       binding_texture->GetGuestBaseSize());
+          REXGPU_INFO("FH1 texture sampled {:X} base {:08X} format {} {}x{} endian {} outdated {} "
+                      "dim {} tiled {} packed {} mip_page {:X} depth {} pitch {} mips {} signed {} "
+                      "allocation_id {} generation {} scaled {} valid_pages {} gpu_pages {}",
+                      uintptr_t(binding_texture), uint32_t(k.base_page << 12), uint32_t(k.format),
+                      k.GetWidth(), k.GetHeight(), uint32_t(k.endianness),
+                      binding_texture->outdated_mask(), uint32_t(k.dimension), uint32_t(k.tiled),
+                      uint32_t(k.packed_mips), uint32_t(k.mip_page), k.GetDepthOrArraySize(),
+                      uint32_t(k.pitch), uint32_t(k.mip_max_level), uint32_t(k.signed_separate),
+                      binding_texture->allocation_id(), binding_texture->payload_generation(),
+                      uint32_t(k.scaled_resolve), pages.first, pages.second);
+        }
       }
       VulkanTexture::Usage old_usage =
           binding_texture->SetUsage(VulkanTexture::Usage::kGuestShaderSampled);
@@ -819,6 +849,7 @@ uint32_t VulkanTextureCache::AllocateBindlessSlot(uint32_t array) {
   if (bindless_.next[array] < bindless_.capacity[array]) {
     return bindless_.next[array]++;
   }
+  PERF_counter_inc(kGpuBindlessOverflows);
   if (!bindless_.overflows++) {
     REXGPU_ERROR("VulkanTextureCache: Bindless array {} is full ({} slots); views drawn as null",
                  array, bindless_.capacity[array]);
@@ -930,6 +961,19 @@ bool VulkanTextureCache::InitializeBindless() {
   bindless_.capacity[SpirvShaderTranslator::kBindlessBindingSamplers] =
       std::min({properties.maxPerStageDescriptorUpdateAfterBindSamplers,
                 properties.maxDescriptorSetUpdateAfterBindSamplers, sampler_max_count_ + 1});
+  // The whole set must also fit maxPerSetDescriptors. Mali (G720) reports
+  // 500,000 update-after-bind samplers and the same per-set total, so the
+  // views plus that many samplers went over; the layout was still created and
+  // the driver crashed recording draws. The samplers give way.
+  if (properties.maxPerSetDescriptors) {
+    const uint32_t views = bindless_.capacity[SpirvShaderTranslator::kBindlessBindingImages3D] +
+                           bindless_.capacity[SpirvShaderTranslator::kBindlessBindingImagesCube] +
+                           bindless_.capacity[SpirvShaderTranslator::kBindlessBindingImages2DArray];
+    uint32_t& samplers = bindless_.capacity[SpirvShaderTranslator::kBindlessBindingSamplers];
+    samplers = std::min(samplers, properties.maxPerSetDescriptors > views
+                                      ? properties.maxPerSetDescriptors - views
+                                      : 0);
+  }
   if (bindless_.capacity[SpirvShaderTranslator::kBindlessBindingImages2DArray] < 4096 ||
       bindless_.capacity[SpirvShaderTranslator::kBindlessBindingSamplers] < 256) {
     REXGPU_WARN("VulkanTextureCache: Device limits too small for bindless textures");
@@ -1269,6 +1313,12 @@ VkSampler VulkanTextureCache::UseSampler(SamplerParameters parameters, bool& has
     }
     if (sampler_used_first_->second.last_usage_submission >
         command_processor_.GetCompletedSubmission()) {
+      PERF_counter_inc(kGpuSamplerCapacityWaits);
+      if (!sampler_capacity_logged_) {
+        sampler_capacity_logged_ = true;
+        REXGPU_WARN("VulkanTextureCache: all {} samplers in flight; waiting to recycle",
+                    sampler_max_count_);
+      }
       has_overflown_out = true;
       return VK_NULL_HANDLE;
     }
@@ -1349,7 +1399,7 @@ VkSampler VulkanTextureCache::UseSampler(SamplerParameters parameters, bool& has
     sampler_create_info.mipLodBias =
         parameters.no_lod_bias
             ? 0.0f
-            : std::clamp(float(REXCVAR_GET(texture_mip_lod_bias)), -max_bias, max_bias);
+            : std::clamp(float(command_processor_.sampler_mip_lod_bias()), -max_bias, max_bias);
   }
   if (parameters.aniso_filter != xenos::AnisoFilter::kDisabled) {
     sampler_create_info.anisotropyEnable = VK_TRUE;
@@ -2141,6 +2191,8 @@ bool VulkanTextureCache::EnsureScaledResolveMemoryCommitted(uint32_t start_unsca
 
 bool VulkanTextureCache::LoadTextureDataFromResidentMemoryImpl(Texture& texture, bool load_base,
                                                                bool load_mips) {
+  rex::perf::ScopedCounterNs census(rex::perf::CounterId::kTextureLoadCpuNs,
+                                    rex::perf::CounterId::kTextureLoads);
   // GPU time of the load for fh1_native_gpu_profile, split by resolve-sourced
   // reloads and other loads.
   Fh1NativeExecutor* const gpu_profile_executor = command_processor_.GetFh1NativeExecutor();

@@ -18,7 +18,9 @@
 #include <rex/kernel/xboxkrnl/io.h>
 #include <rex/kernel/xboxkrnl/private.h>
 #include <rex/logging.h>
+#include <rex/session_probe.h>
 #include <rex/memory.h>
+#include <rex/perf/counter.h>
 #include <rex/hook.h>
 #include <rex/types.h>
 #include <rex/system/info/file.h>
@@ -168,6 +170,8 @@ u32 NtCreateFile_entry(mapped_u32 handle_out, u32 desired_access,
     return X_STATUS_INVALID_PARAMETER;
   }
   assert_not_null(handle_out);
+  rex::perf::ScopedCounterNs open_census(rex::perf::CounterId::kFileOpenNs,
+                                         rex::perf::CounterId::kFileOpens);
 
   auto object_name = REX_KERNEL_MEMORY()->TranslateVirtual<X_ANSI_STRING*>(object_attrs->name_ptr);
 
@@ -212,6 +216,7 @@ u32 NtCreateFile_entry(mapped_u32 handle_out, u32 desired_access,
     bool synchronous = (create_options & CreateOptions::FILE_SYNCHRONOUS_IO_ALERT) ||
                        (create_options & CreateOptions::FILE_SYNCHRONOUS_IO_NONALERT);
     file = object_ref<XFile>(new XFile(REX_KERNEL_STATE(), vfs_file, synchronous));
+    if (!synchronous) PERF_counter_inc(kFileOpensAsync);
 
     // Handle ref is incremented, so return that.
     handle = file->handle();
@@ -237,6 +242,7 @@ u32 NtCreateFile_entry(mapped_u32 handle_out, u32 desired_access,
         static_cast<uint32_t>(result), static_cast<uint32_t>(file_action), handle);
   }
   if (XFAILED(result)) {
+    PERF_counter_inc(kFileOpenMisses);
     if (result == X_STATUS_NO_SUCH_FILE || result == X_STATUS_OBJECT_NAME_NOT_FOUND) {
       REXKRNL_IMPORT_TRACE("NtCreateFile", "path='{}' -> {:#x}", target_path, result);
     } else {
@@ -285,9 +291,13 @@ u32 NtReadFile_entry(u32 file_handle, u32 event_handle, mapped_void apc_routine_
   if (XSUCCEEDED(result)) {
     if (true || file->is_synchronous()) {
       // Synchronous.
+      rex::perf::ScopedCounterNs read_census(rex::perf::CounterId::kFileReadNs,
+                                             rex::perf::CounterId::kFileReads);
+      if (!file->is_synchronous()) PERF_counter_inc(kFileReadsAsync);
       result = file->Read(buffer.guest_address(), buffer_length,
                           byte_offset_ptr ? static_cast<uint64_t>(*byte_offset_ptr) : -1,
                           &bytes_read, apc_context.guest_address());
+      PERF_counter_add(kFileReadBytes, bytes_read);
       if (io_status_block) {
         io_status_block->status = result;
         io_status_block->information = bytes_read;
@@ -397,9 +407,12 @@ u32 NtReadFileScatter_entry(u32 file_handle, u32 event_handle, mapped_void apc_r
     if (true || file->is_synchronous()) {
       // Synchronous.
       uint32_t bytes_read = 0;
+      rex::perf::ScopedCounterNs read_census(rex::perf::CounterId::kFileReadNs,
+                                             rex::perf::CounterId::kFileScatterReads);
       result = file->ReadScatter(segment_array.guest_address(), length,
                                  byte_offset_ptr ? static_cast<uint64_t>(*byte_offset_ptr) : -1,
                                  &bytes_read, apc_context.guest_address());
+      PERF_counter_add(kFileScatterBytes, bytes_read);
       if (io_status_block) {
         io_status_block->status = result;
         io_status_block->information = bytes_read;
@@ -614,6 +627,9 @@ u32 NtRemoveIoCompletion_entry(u32 handle, mapped_u32 key_context, mapped_u32 ap
 
 u32 NtQueryFullAttributesFile_entry(ppc_ptr_t<X_OBJECT_ATTRIBUTES> obj_attribs,
                                     ppc_ptr_t<X_FILE_NETWORK_OPEN_INFORMATION> file_info) {
+  const bool trace = session_probe::ExternalEnabled();
+  if (trace) { session_probe::Scalar(session_probe::Kind::kIoReadRequest, 3, obj_attribs.guest_address()); auto n = REX_KERNEL_MEMORY()->TranslateVirtual<X_ANSI_STRING*>(obj_attribs->name_ptr); auto path = util::TranslateAnsiPath(REX_KERNEL_MEMORY(), n); session_probe::Scalar(session_probe::Kind::kIoReadRequest, 0, session_probe::Digest(path.data(), path.size())); }
+  auto live = [&]() -> u32 {
   auto object_name = REX_KERNEL_MEMORY()->TranslateVirtual<X_ANSI_STRING*>(obj_attribs->name_ptr);
   auto path_str = util::TranslateAnsiPath(REX_KERNEL_MEMORY(), object_name);
   REXKRNL_IMPORT_TRACE("NtQueryFullAttributesFile", "path={}", path_str);
@@ -652,6 +668,15 @@ u32 NtQueryFullAttributesFile_entry(ppc_ptr_t<X_OBJECT_ATTRIBUTES> obj_attribs,
 
   REXKRNL_IMPORT_RESULT("NtQueryFullAttributesFile", "X_STATUS_NO_SUCH_FILE");
   return X_STATUS_NO_SUCH_FILE;
+
+  };
+  u32 status = trace && session_probe::Replaying() ? X_STATUS_SUCCESS : live();
+  if (trace) {
+    status = u32(session_probe::Scalar(session_probe::Kind::kIoResult, 3, status, true));
+    if (XSUCCEEDED(status) && file_info) session_probe::Blob(session_probe::Kind::kIoMetadata, 0,
+        file_info.host_address(), sizeof(X_FILE_NETWORK_OPEN_INFORMATION));
+  }
+  return status;
 }
 
 u32 NtQueryDirectoryFile_entry(u32 file_handle, u32 event_handle, u32 apc_routine,
@@ -659,6 +684,9 @@ u32 NtQueryDirectoryFile_entry(u32 file_handle, u32 event_handle, u32 apc_routin
                                ppc_ptr_t<X_IO_STATUS_BLOCK> io_status_block,
                                ppc_ptr_t<X_FILE_DIRECTORY_INFORMATION> file_info_ptr, u32 length,
                                ppc_ptr_t<X_ANSI_STRING> file_name, u32 restart_scan) {
+  const bool trace = session_probe::ExternalEnabled();
+  if (trace) { session_probe::Scalar(session_probe::Kind::kIoReadRequest, 4, (uint64_t(file_handle) << 32) | length); session_probe::Scalar(session_probe::Kind::kIoReadRequest, restart_scan, file_info_ptr.guest_address()); auto name = util::TranslateAnsiPath(REX_KERNEL_MEMORY(), file_name); session_probe::Scalar(session_probe::Kind::kIoReadRequest, 0, session_probe::Digest(name.data(), name.size())); }
+  auto live = [&]() -> u32 {
   if (length < 72) {
     return X_STATUS_INFO_LENGTH_MISMATCH;
   }
@@ -694,6 +722,17 @@ u32 NtQueryDirectoryFile_entry(u32 file_handle, u32 event_handle, u32 apc_routin
   }
 
   return result;
+
+  };
+  u32 status = trace && session_probe::Replaying() ? X_STATUS_SUCCESS : live();
+  if (trace) {
+    status = u32(session_probe::Scalar(session_probe::Kind::kIoResult, 4, status, true));
+    if (io_status_block) session_probe::Blob(session_probe::Kind::kIoMetadata, 0,
+        io_status_block.host_address(), sizeof(X_IO_STATUS_BLOCK));
+    if (XSUCCEEDED(status) && file_info_ptr) session_probe::Bytes(session_probe::Kind::kIoMetadata, 1,
+        file_info_ptr.host_address(), length);
+  }
+  return status;
 }
 
 u32 NtFlushBuffersFile_entry(u32 file_handle, ppc_ptr_t<X_IO_STATUS_BLOCK> io_status_block_ptr) {

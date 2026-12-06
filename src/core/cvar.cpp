@@ -708,10 +708,14 @@ std::vector<std::string> Init(int argc, char** argv) {
           },
           entry.description);
     } else {
+      // A repeated option takes its last value. CLI11's default throws on
+      // the second one, and the parse error then applies no option at all
+      // (Android activities add arguments from more than one source).
       app.add_option_function<std::string>(
-          "--" + entry.name,
-          [&entry](const std::string& val) { ApplyFromSource(entry, val, Source::kCommandLine); },
-          entry.description);
+             "--" + entry.name,
+             [&entry](const std::string& val) { ApplyFromSource(entry, val, Source::kCommandLine); },
+             entry.description)
+          ->multi_option_policy(CLI::MultiOptionPolicy::TakeLast);
     }
   }
 
@@ -758,10 +762,10 @@ std::vector<std::string> Init(int argc, char** argv) {
   return positional;
 }
 
-void LoadConfig(const std::filesystem::path& config_path) {
+std::string LoadConfig(const std::filesystem::path& config_path) {
   if (!std::filesystem::exists(config_path)) {
     REXLOG_DEBUG("Config file not found: {}", rex::path_to_utf8(config_path));
-    return;
+    return {};
   }
 
   // Read through the path: path::string() is in the ANSI code page on
@@ -772,7 +776,7 @@ void LoadConfig(const std::filesystem::path& config_path) {
     std::ifstream file(config_path, std::ios::binary);
     if (!file) {
       REXLOG_ERROR("Failed to open config {}", name);
-      return;
+      return "cannot be opened";
     }
     const std::string text{std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>()};
     auto config = toml::parse(text, name);
@@ -780,9 +784,12 @@ void LoadConfig(const std::filesystem::path& config_path) {
     REXLOG_DEBUG("Loaded config from {}", name);
   } catch (const toml::parse_error& err) {
     REXLOG_ERROR("Failed to parse config {}: {}", name, err.what());
+    const auto& where = err.source().begin;
     g_last_config_error += "file not read, built-in defaults used: " + std::string(err.description()) + " (line " +
-                           std::to_string(err.source().begin.line) + "); ";
+                           std::to_string(where.line) + "); ";
+    return fmt::format("line {}, column {}: {}", where.line, where.column, err.description());
   }
+  return {};
 }
 
 const std::string& LastConfigError() { return g_last_config_error; }

@@ -12,6 +12,7 @@ set(REXSYSTEM_SOURCES
     gpu_write_signal.cpp
     d3d_census.cpp
     d3d_draw.cpp
+    d3d_program.cpp
     xfile.cpp
     xmutant.cpp
     xsemaphore.cpp
@@ -45,6 +46,7 @@ set(REXSYSTEM_SOURCES
     map_parser.cpp
     module.cpp
     function_dispatcher.cpp
+    fh1_occlusion_grid.cpp
     gpu_plugin_loader.cpp
     thread.cpp
     thread_state.cpp
@@ -68,6 +70,9 @@ set_target_properties(rexruntime PROPERTIES WINDOWS_EXPORT_ALL_SYMBOLS TRUE)
 # the targets linking rexruntime; rexruntime and the object libraries built
 # into it do not get this definition.
 target_compile_definitions(rexruntime INTERFACE REX_RUNTIME_IMPORTS=1)
+if(REXGLUE_ENABLE_CS_PROBES)
+    target_compile_definitions(rexruntime PUBLIC REXGLUE_ENABLE_CS_PROBES=1)
+endif()
 
 rex_target_pch(rexruntime
     <mutex>
@@ -138,6 +143,10 @@ endif()
 if(REXGLUE_USE_D3D12)
     target_link_libraries(rexruntime PUBLIC dxc-headers)
     target_compile_definitions(rexruntime PUBLIC REX_HAS_D3D12=1)
+endif()
+if(REXGLUE_USE_D3D11)
+    target_link_libraries(rexruntime PUBLIC d3d11)
+    target_compile_definitions(rexruntime PUBLIC REX_HAS_D3D11=1)
 endif()
 if(REXGLUE_USE_VULKAN)
     target_link_libraries(rexruntime PUBLIC

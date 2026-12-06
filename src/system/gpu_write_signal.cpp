@@ -1,5 +1,6 @@
 #include <rex/system/gpu_write_signal.h>
 #include <rex/platform.h>
+#include <rex/cs_scheduler.h>
 
 #include <atomic>
 #include <condition_variable>
@@ -44,6 +45,13 @@ void SignalGpuWrite() {
 }
 
 void WaitForGpuWrite(uint32_t seen, std::chrono::microseconds timeout) {
+  if (cs_scheduler::InActor()) [[unlikely]] {
+    const auto start = cs_scheduler::Now();
+    const auto ns = uint64_t(timeout.count()) * 1000;
+    while (g_sequence.load() == seen && cs_scheduler::Now() - start < ns)
+      cs_scheduler::Point(seen, cs_scheduler::PointKind::kWait, true, 100000);
+    return;
+  }
 #if REX_PLATFORM_SWITCH
   g_waiters.fetch_add(1, std::memory_order_seq_cst);
   if (g_sequence.load(std::memory_order_seq_cst) == seen) {

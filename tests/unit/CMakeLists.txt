@@ -22,10 +22,13 @@ add_executable(unit_tests
     system/guest_path_test.cpp
     system/achievement_manager_test.cpp
     system/function_dispatcher_test.cpp
+    system/d3d_program_test.cpp
     input/input_assignment_test.cpp
     input/joystick_mapping_test.cpp
     input/wheel_test.cpp
+    input/wheel_mapping_test.cpp
     input/dualsense_test.cpp
+    input/xinputd_ffb_test.cpp
     codegen/codegen_writer_test.cpp
     codegen/output_partition_test.cpp
     codegen/output_stamp_test.cpp
@@ -35,6 +38,8 @@ add_executable(unit_tests
     graphics/native_guest_output_test.cpp
     graphics/vulkan_shader_overrides_test.cpp
     graphics/cube_lut_test.cpp
+    graphics/texture_cache_test.cpp
+    graphics/fh1_edram_resolve_test.cpp
     ui/presentation_pacer_test.cpp
 )
 
@@ -43,11 +48,21 @@ target_sources(unit_tests PRIVATE
     ${PROJECT_SOURCE_DIR}/src/rexglue/ui/progress.cpp
     ${PROJECT_SOURCE_DIR}/src/graphics/vulkan/shader_overrides.cpp
     ${PROJECT_SOURCE_DIR}/src/graphics/cube_lut.cpp
+    ${PROJECT_SOURCE_DIR}/src/graphics/register_file.cpp
+    ${PROJECT_SOURCE_DIR}/src/graphics/registers.cpp
+    ${PROJECT_SOURCE_DIR}/src/graphics/fh1_edram_resolve.cpp
+    ${PROJECT_SOURCE_DIR}/src/graphics/util/draw.cpp
+    ${PROJECT_SOURCE_DIR}/src/graphics/pipeline/texture/util.cpp
+    ${PROJECT_SOURCE_DIR}/src/ui/graphics_util.cpp
+    ${PROJECT_SOURCE_DIR}/src/graphics/flags.cpp
+    ${PROJECT_SOURCE_DIR}/src/graphics/shared_memory.cpp
+    ${PROJECT_SOURCE_DIR}/src/graphics/pipeline/texture/cache.cpp
 )
 
 target_include_directories(unit_tests PRIVATE
     ${PROJECT_SOURCE_DIR}/include
     ${PROJECT_SOURCE_DIR}/src
+    ${PROJECT_SOURCE_DIR}/thirdparty/renderdoc
     ${CMAKE_CURRENT_SOURCE_DIR}
 )
 
@@ -88,6 +103,22 @@ endif()
 
 # Discover tests
 include(Catch)
+if(UNIX AND NOT APPLE)
+    # Compile the production backend into the executable so --wrap intercepts
+    # its mmap calls as well as the test's calls (not calls inside rexruntime).
+    add_executable(memory_posix_tests
+        core/memory_posix_test.cpp
+        ${PROJECT_SOURCE_DIR}/src/core/memory_posix.cpp
+    )
+    target_link_libraries(memory_posix_tests PRIVATE rexruntime Catch2::Catch2WithMain)
+    target_link_options(memory_posix_tests PRIVATE -Wl,--wrap=mmap)
+    set_target_properties(memory_posix_tests PROPERTIES
+        RUNTIME_OUTPUT_DIRECTORY $<TARGET_FILE_DIR:rexruntime>
+        INSTALL_RPATH "$ORIGIN"
+        BUILD_WITH_INSTALL_RPATH ON
+    )
+    catch_discover_tests(memory_posix_tests TEST_PREFIX "unit." PROPERTIES LABELS "unit" TIMEOUT 60)
+endif()
 catch_discover_tests(unit_tests
     TEST_PREFIX "unit."
     PROPERTIES

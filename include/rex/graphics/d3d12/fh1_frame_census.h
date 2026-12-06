@@ -36,6 +36,28 @@ struct Fh1CensusDraw {
 
 class Fh1FrameCensus {
  public:
+#if defined(REXGPU_FH1_ORDERED_CENSUS)
+  // Optional Vulkan ordered census: selected cache-entry identity per emitted
+  // guest draw, grouped by actual host rendering instance. Process-local IDs.
+  static bool OrderedEnabled();
+  // What an owned renderer would have to share to merge draws (FR-3's
+  // batching census): the texture and vertex fetch constants the draw's
+  // shaders read, its guest index base and RB_BLENDCONTROL0.
+  struct OrderedDrawInputs {
+    uint64_t textures = 0;
+    uint64_t vertices = 0;
+    uint32_t index_base = 0;
+    uint32_t blend = 0;
+    // The innermost indirect buffer the draw came from, and a hash of the
+    // dynamic state a merged draw would also have to share (viewport,
+    // scissors, window offset, depth bias, stencil reference, face mode).
+    uint32_t list = 0;
+    uint64_t dynamic_state = 0;
+  };
+  static void ObserveOrderedDraw(uint64_t frame, uint64_t pass, const void* pipeline,
+                                 const OrderedDrawInputs& inputs);
+  static void ObserveOrderedSwap(uint64_t frame, uint64_t output_frame);
+#endif
   static bool Enabled();
   static void ObserveDraw(const RegisterFile& regs, const Fh1CensusDraw& draw);
   static void ObserveOptimizedClear(uint64_t frame, uint32_t mode);

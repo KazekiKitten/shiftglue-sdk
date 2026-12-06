@@ -6,9 +6,11 @@
 #include <cstdint>
 #include <deque>
 #include <functional>
+#include <fstream>
 #include <map>
 #include <memory>
 #include <mutex>
+#include <set>
 #include <string>
 #include <tuple>
 #include <unordered_map>
@@ -19,10 +21,12 @@
 #include <rex/graphics/fh1_edram_surfaces.h>
 #include <rex/graphics/fh1_edram_tiles.h>
 #include <rex/graphics/fh1_executor_counters.h>
+#include <rex/graphics/fh1_frame_inspector.h>
 #include <rex/graphics/pipeline/texture/cache.h>
 #include <rex/graphics/registers.h>
 #include <rex/graphics/util/draw_extent_estimator.h>
 #include <rex/graphics/vulkan/render_target_cache.h>
+#include <rex/graphics/vulkan/shader.h>
 #include <rex/graphics/xenos.h>
 #include <rex/thread.h>
 #include <rex/ui/vulkan/api.h>
@@ -77,6 +81,8 @@ class Fh1NativeExecutor {
   void Shutdown();
   // Counts an event in the rendering stats (such as occlusion query ends).
   void CountEvent(const char* stat) { Count(stat); }
+  // MR-0 knock-out: suppress only the selected rendering's draw commands.
+  bool DebugSkipRenderingDraw(const Fh1DrawInfo& draw);
   // fh1_untile_predicated_tiling: after the last tile, the bands the later
   // tiles resolved are copied down to the EDRAM rows of their surfaces, where
   // the last tile leaves them on the console.
@@ -84,10 +90,12 @@ class Fh1NativeExecutor {
   // The host sample count of surfaces the guest renders with this many
   // samples (fh1_msaa_single_sample, fh1_msaa_2x).
   xenos::MsaaSamples HostMsaaSamples(xenos::MsaaSamples guest) const {
+    if (shared_depth_alias_draw_) return xenos::MsaaSamples::k1X;
     if (guest == xenos::MsaaSamples::k1X || single_sample_msaa_) return xenos::MsaaSamples::k1X;
     return two_sample_msaa_ && guest == xenos::MsaaSamples::k4X ? xenos::MsaaSamples::k2X
                                                                  : guest;
   }
+  uint32_t draw_coordinate_scale() const { return shared_depth_alias_draw_ ? 2u : 1u; }
 
   // Before the targets are bound for a draw: derives the surfaces the draw
   // writes and takes their EDRAM tiles, transferring the previous owners'
@@ -102,8 +110,15 @@ class Fh1NativeExecutor {
   // After BindTargets: the draw's fragment shading rate, coarser than 1x1 in
   // the renderings fh1_coarse_shading names.
   VkExtent2D draw_shading_rate() const { return draw_shading_rate_; }
+  // After BindTargets: the share of the viewport the draw rasterizes
+  // (fh1_debug_raster_percent; 1 otherwise).
+  float draw_raster_fraction() const { return draw_raster_fraction_; }
   // Enters dynamic rendering with the bound surfaces (after all barriers).
   void BeginDrawRendering();
+  // Local one-frame shader identities and the actual bound render surfaces.
+  void DiscoverShaderDraw(const VulkanShader::VulkanTranslation* vertex,
+                          const VulkanShader::VulkanTranslation* pixel, uint32_t texture_mask,
+                          const Fh1DrawInfo& draw, bool suppressed);
   // After BindTargets: the draw has no depth, stencil or color target to use.
   bool BoundNothing() const { return bound_bits_ == 0; }
   void CountDrawSkippedWithoutEffect() { Count("draw_skipped_without_effect"); }
@@ -113,6 +128,10 @@ class Fh1NativeExecutor {
   // Copies one-off resolve read-backs into guest memory, waiting for the GPU.
   void FlushResolveReadbacks();
   void OnSwap(uint64_t frame);
+  void BeginInspection();
+  void InspectTextures(uint32_t mask);
+  bool inspection_active() const { return inspection_ != nullptr; }
+  const Fh1VulkanExecutorConfig& config() const { return config_; }
   // present_hdr: before PrepareTargets, notes the scene's 2_10_10_10 target
   // and, at the first HUD draw over it (through its 2_10_10_10_AS_10_10_10_10
   // view), copies it, so the swap can tell the HUD from the scene.
@@ -141,6 +160,14 @@ class Fh1NativeExecutor {
     float reprojection[16];
     float near_plane;
     float far_plane;
+    // The stored scene depth (1 near, 0 far, as the camera depth snapshot
+    // holds it) as A + B / view z, so view z is B / (depth - A). From the
+    // matrix's z and w rows; B is 0 when the rows do not fit.
+    float depth_a;
+    float depth_b;
+    // The matrix's depth is 1 minus the stored one (FH1, flipped by its
+    // viewport); FH2's matrix gives the stored depth itself.
+    bool depth_matrix_flipped;
     // Vertical field of view, radians.
     float fov_y;
     // No continuation of the previous frame (a cut, a load, a rebase): the
@@ -156,6 +183,24 @@ class Fh1NativeExecutor {
   // readable from compute shaders) and camera, if the depth covers width x
   // height; null otherwise.
   VkImageView TakeCameraFrame(uint32_t width, uint32_t height, Camera& camera_out);
+  // SR-11, from a mid-frame hook before the swap: this frame's depth if every
+  // band is copied (untiled, copied now) and the last swap's camera. Unlike
+  // TakeCameraFrame it leaves the frame's copy for the swap.
+  VkImageView PeekCameraFrame(uint32_t width, uint32_t height, Camera& camera_out);
+  // SR-12: a colour resolve to `base` from a 16-bit unorm surface is also
+  // copied as it is into `image` (RGBA16 unorm), and the resolves of
+  // RGBA16 float surfaces into rows of the same texture (the scene's bands)
+  // into `band_image` (RGBA16 float) at those rows. Both stay in
+  // shader-read layout, their layouts in *layout and *band_layout. base 0
+  // or no images stops it.
+  void SetSceneCopyTarget(VkImage image, VkImageLayout* layout, VkImage band_image,
+                          VkImageLayout* band_layout, uint32_t width, uint32_t height,
+                          uint32_t base) {
+    scene_copy_ = {image, layout, band_image, band_layout, width, height, base};
+  }
+  // The exponent biases of the last resolves copied there.
+  int32_t scene_copy_exp_bias() const { return scene_copy_exp_bias_; }
+  int32_t scene_band_exp_bias() const { return scene_band_exp_bias_; }
   // UP-1.5: jitter the scene with a Halton(2, 3) sequence of this length
   // from the next frame (0: none).
   void SetJitterPhases(uint32_t phases) { jitter_phases_ = phases; }
@@ -167,6 +212,7 @@ class Fh1NativeExecutor {
   // each pixel's depth with its slot's matrix.
   static constexpr uint32_t kMaxObjectSlots = 256;
   void SetObjectMotionEnabled(bool enabled) { object_motion_enabled_ = enabled; }
+  bool ObjectMotionEnabled() const { return object_motion_enabled_; }
   // Whether the current draw should write its slot: a draw testing and
   // writing the scene's depth whose vertex shader reads the camera's matrix
   // or an object's own (DrawObjectMatrixRegister).
@@ -213,8 +259,22 @@ class Fh1NativeExecutor {
     if (token == UINT64_MAX || uint32_t(token) == UINT32_MAX) return;
     GpuEnd(GpuPhase(kGpuPhases + uint32_t(token >> 32)), uint32_t(token));
   }
+  // fh1_visibility_census: an occlusion query around each draw of a sampled
+  // frame, to count draws that pass no samples (the item-2 ceiling).
+  uint32_t VisBegin(const Fh1DrawInfo& draw, reg::RB_DEPTHCONTROL depth,
+                    uint32_t vertex_count);
+  // fh1_visibility_census_no_depth: census frames draw without the depth
+  // test, so draws that still pass no samples are off screen (or discard).
+  bool VisNoDepth() const;
+  bool VisActive() const { return vis_query_pool_ != VK_NULL_HANDLE; }
+  // fh1_visibility_oracle_skip (item-2 ceiling, renders wrong): the draw
+  // with this key (and ordinal in the frame) passed no samples at its last
+  // census, so it is dropped before its derivation.
+  bool VisOracleSkip(uint64_t key);
+  void VisEnd(uint32_t query);
 
  private:
+  bool debug_skip_rendering_ = false;
   using SurfaceKey = Fh1SurfaceKey;
   struct Rect {
     int32_t left, top, right, bottom;
@@ -264,6 +324,23 @@ class Fh1NativeExecutor {
     Rect rect = {};
     bool unowned = false;
   };
+  void FinishInspection(uint64_t frame);
+  void DestroyInspector();
+  Fh1InspectionImage QueueInspectionImage(Surface& surface, Rect rect);
+  struct CopyPlan;
+  void InspectResolve(const CopyPlan& plan, uint32_t untile_band);
+  std::shared_ptr<Fh1FrameInspection> inspection_;
+  uint64_t inspection_generation_ = 0;
+  std::map<uint32_t, uint32_t> inspection_draws_;
+  std::map<uint64_t, Fh1InspectionTexture> inspection_textures_;
+  struct InspectionReadback {
+    VkBuffer buffer;
+    VkDeviceMemory memory;
+  };
+  std::vector<InspectionReadback> inspection_readbacks_;
+  VkDescriptorSetLayout inspection_set_layout_ = VK_NULL_HANDLE;
+  VkPipelineLayout inspection_pipeline_layout_ = VK_NULL_HANDLE;
+  VkPipeline inspection_pipelines_[2] = {};
   struct CopyPlan : Fh1ResolvePlan {
     std::vector<SourceRect> sources;
   };
@@ -300,6 +377,13 @@ class Fh1NativeExecutor {
     uint32_t length;
     // In readback_buffer_.
     VkDeviceSize offset;
+  };
+  struct DeferredReadback {
+    uint32_t address;
+    uint32_t length;
+    // In deferred_readback_buffer_.
+    VkDeviceSize offset;
+    uint64_t submission;
   };
   struct ResolveReadback {
     uint64_t last_used_frame = 0;
@@ -397,6 +481,11 @@ class Fh1NativeExecutor {
   uint32_t pending_clear_surfaces_ = 0;
   bool IsOneOffResolve(uint32_t address, uint32_t length);
   void QueueResolveReadback(uint32_t address, uint32_t length);
+  // Small resolves the CPU reads every frame (the auto exposure's luminance,
+  // #548): copied into a ring and written to guest memory once their
+  // submission has completed, a frame or two late, never waiting for the GPU.
+  void QueueDeferredReadback(uint32_t address, uint32_t length);
+  void ApplyCompletedDeferredReadbacks();
 
   // Dynamic rendering into one surface for transfers and clears.
   void BeginSurfaceRendering(Surface& surface, bool uint_view);
@@ -470,6 +559,20 @@ class Fh1NativeExecutor {
   bool hud_snapshot_taken_ = false;
   bool hud_snapshot_ready_ = false;
   Surface hud_snapshot_;
+  struct SceneCopyTarget {
+    VkImage image = VK_NULL_HANDLE;
+    VkImageLayout* layout = nullptr;
+    VkImage band_image = VK_NULL_HANDLE;
+    VkImageLayout* band_layout = nullptr;
+    uint32_t width = 0;
+    uint32_t height = 0;
+    uint32_t base = 0;
+  };
+  SceneCopyTarget scene_copy_;
+  int32_t scene_copy_exp_bias_ = 0;
+  int32_t scene_band_exp_bias_ = 0;
+  void CopySceneForHost(Surface& surface, const Rect& rect, VkImage dest, VkImageLayout& layout,
+                        uint32_t dest_row);
   void DestroyHudSnapshot();
 
   // UP-1.3 camera tracking (fh1_camera.cpp).
@@ -514,11 +617,11 @@ class Fh1NativeExecutor {
   uint32_t current_object_slot_ = 0;
   std::vector<std::array<float, 16>> object_reprojections_;
   std::unordered_map<uint64_t, uint32_t> object_slot_by_matrix_;
-  // Draws of each mesh so far this frame, and each draw's matrix by mesh
-  // and order this frame and the last.
+  // Draws of each mesh so far this frame, and the matrices of each mesh's
+  // draws this frame and the last, in draw order.
   std::unordered_map<uint64_t, uint32_t> object_occurrences_;
-  std::unordered_map<uint64_t, std::array<float, 16>> object_current_wvp_;
-  std::unordered_map<uint64_t, std::array<float, 16>> object_previous_wvp_;
+  std::unordered_map<uint64_t, std::vector<std::array<float, 16>>> object_current_wvp_;
+  std::unordered_map<uint64_t, std::vector<std::array<float, 16>>> object_previous_wvp_;
   std::vector<std::array<float, 16>> object_reprojections_ready_;
   uint32_t AssignObjectSlot(uint64_t object, const std::array<float, 16>& wvp);
   // The first register of the draw's world-view-projection (c128 the
@@ -548,6 +651,44 @@ class Fh1NativeExecutor {
   std::array<VkPipeline, 2> camera_depth_pipelines_ = {};
   VkDescriptorPool camera_depth_descriptor_pool_ = VK_NULL_HANDLE;
   std::array<VkDescriptorSet, 4> camera_depth_sets_ = {};
+  // The world group's matrix of the frame camera_ready_ describes.
+  std::array<float, 16> camera_world_wvp_ = {};
+
+  // FR-3b occlusion grid (fh1_occlusion.cpp): the swapped frame's camera
+  // depth reduced to tiles of the farthest depth, read back a few frames
+  // late and published to the title (rex/system/fh1_occlusion_grid.h).
+  struct OcclusionPending {
+    uint32_t slot;
+    uint64_t submission;
+    uint64_t frame;
+    std::array<float, 16> wvp;
+    float depth_a;
+    float depth_b;
+    uint32_t columns;
+    uint32_t rows;
+  };
+  // Untiled, at the scene's first resolve: reduce its depth into a slot.
+  void ReduceOcclusionDepth();
+  void UpdateOcclusionGrid();
+  bool EnsureOcclusionPipeline();
+  void DestroyOcclusion();
+  bool occlusion_failed_ = false;
+  VkDescriptorSetLayout occlusion_set_layout_ = VK_NULL_HANDLE;
+  VkPipelineLayout occlusion_pipeline_layout_ = VK_NULL_HANDLE;
+  // Single-sampled and multisampled sources.
+  std::array<VkPipeline, 2> occlusion_pipelines_ = {};
+  VkDescriptorPool occlusion_descriptor_pool_ = VK_NULL_HANDLE;
+  std::array<VkDescriptorSet, 4> occlusion_sets_ = {};
+  VkBuffer occlusion_buffer_ = VK_NULL_HANDLE;
+  VkDeviceMemory occlusion_memory_ = VK_NULL_HANDLE;
+  const float* occlusion_mapped_ = nullptr;
+  std::deque<OcclusionPending> occlusion_pending_;
+  uint32_t occlusion_next_slot_ = 0;
+  bool occlusion_published_ = false;
+  // This frame's reduction, waiting for the frame's camera at the swap.
+  OcclusionPending occlusion_reduced_ = {};
+  bool occlusion_reduced_valid_ = false;
+  uint64_t occlusion_published_frame_ = 0;
 
   // Descriptor set layouts (set 0): source images (bindings 16 and 17) with
   // the storage buffer (binding 32) for compute, the source images for
@@ -567,6 +708,8 @@ class Fh1NativeExecutor {
   std::vector<TextureCache::DirectResolveTarget> direct_resolve_targets_;
   std::vector<TextureCache::DirectResolveTarget> direct_resolve_candidates_;
   std::vector<uint32_t> direct_resolve_conversions_;
+  // fh1_debug_resolve_textures_only for the resolve being dispatched.
+  bool resolve_textures_only_ = false;
   // A descriptor pool per frame in flight, reset when the frame reopens.
   static constexpr uint32_t kDescriptorPoolFrames = 3;
   std::array<std::vector<VkDescriptorPool>, kDescriptorPoolFrames> descriptor_pools_;
@@ -579,6 +722,8 @@ class Fh1NativeExecutor {
   // Specialized resolves by {image, source kind, msaa, specialization constants}.
   std::map<std::array<uint32_t, 9>, VkPipeline> specialized_resolve_pipelines_;
   uint32_t specialized_transfer_pipelines_ = 0;
+  bool transfer_capacity_logged_ = false;
+  bool resolve_capacity_logged_ = false;
   bool async_specialize_ = false;
   std::unique_ptr<rex::thread::Thread> specialize_thread_;
   std::mutex specialize_mutex_;
@@ -611,6 +756,12 @@ class Fh1NativeExecutor {
   VkDeviceSize readback_size_ = 0;
   VkDeviceSize readback_used_ = 0;
   const uint8_t* readback_mapped_ = nullptr;
+  static constexpr VkDeviceSize kDeferredReadbackSize = 64 * 1024;
+  std::deque<DeferredReadback> deferred_readbacks_;
+  VkBuffer deferred_readback_buffer_ = VK_NULL_HANDLE;
+  VkDeviceMemory deferred_readback_memory_ = VK_NULL_HANDLE;
+  const uint8_t* deferred_readback_mapped_ = nullptr;
+  VkDeviceSize deferred_readback_next_ = 0;
   std::map<uint64_t, ResolveReadback> resolve_readbacks_;
 
   // Targets PrepareTargets derived for the draw BindTargets binds.
@@ -618,6 +769,14 @@ class Fh1NativeExecutor {
   uint32_t pending_used_bits_ = 0;
   SurfaceKey pending_keys_[1 + xenos::kMaxColorRenderTargets];
   uint32_t bound_bits_ = 0;
+  std::ofstream shader_discovery_draws_;
+  std::ofstream shader_discovery_resolves_;
+  uint32_t shader_discovery_draw_index_ = 0;
+  bool shader_discovery_started_ = false;
+  std::set<std::string> shader_discovery_written_;
+  bool BeginShaderDiscovery();
+  void DiscoverShaderResolve(const CopyPlan& plan, uint32_t address, uint32_t length,
+                              uint32_t untile_band);
   // DrawRenderingId(bound_bits_), set by BindTargets for BeginDrawRendering.
   uint64_t bound_rendering_id_ = 0;
   // fh1_coarse_shading, parsed at swaps, and the rate of each draw rendering.
@@ -626,6 +785,7 @@ class Fh1NativeExecutor {
   std::vector<std::pair<std::string, VkExtent2D>> coarse_shading_;
   std::unordered_map<uint64_t, VkExtent2D> shading_rate_by_rendering_;
   VkExtent2D draw_shading_rate_ = {1, 1};
+  float draw_raster_fraction_ = 1.0f;
   // Identifies the attachments of the current dynamic rendering scope for the
   // command processor (0: none).
   uint64_t rendering_id_ = 0;
@@ -666,6 +826,8 @@ class Fh1NativeExecutor {
   uint32_t recent_prepare_next_ = 0;
 
   uint64_t frame_ = 0;
+  bool shared_depth_alias_enabled_ = false;
+  bool shared_depth_alias_draw_ = false;
   // fh1_scaled_msaa_single_sample at a scale above 1x.
   bool single_sample_msaa_ = false;
   bool two_sample_msaa_ = false;
@@ -730,6 +892,43 @@ class Fh1NativeExecutor {
   std::map<std::pair<uint32_t, std::string>, uint64_t> gpu_label_enders_;
   void GpuMarkRendering(uint32_t label);
   uint32_t GpuLabel(const std::string& label);
+  static constexpr uint32_t kVisQueries = 16384;
+  struct VisDraw {
+    uint64_t key;
+    uint32_t label;
+    uint32_t vertices;
+    uint32_t kind;
+  };
+  // By label and kind (0 depth tested and written with early depth, 1 the
+  // same with late depth (the pixel shader kills or writes depth, or alpha
+  // decides coverage), 2 tested only, 3 not tested): draws, draws with no
+  // samples, draws under 64 samples, vertices, vertices of draws with no
+  // samples.
+  static constexpr uint32_t kVisKinds = 4;
+  struct VisTotals {
+    uint64_t v[kVisKinds][5] = {};
+  };
+  void VisDrain();
+  void VisMarkRendering();
+  VkQueryPool vis_query_pool_ = VK_NULL_HANDLE;
+  bool vis_frame_ = false;
+  bool vis_reset_ = false;
+  bool vis_pending_ = false;
+  uint64_t vis_submission_ = 0;
+  uint32_t vis_retries_ = 0;
+  uint32_t vis_label_ = UINT32_MAX;
+  uint32_t vis_frames_ = 0;
+  uint32_t vis_skipped_ = 0;
+  std::vector<VisDraw> vis_draws_;
+  std::vector<std::string> vis_labels_;
+  std::unordered_map<std::string, uint32_t> vis_label_ids_;
+  std::vector<VisTotals> vis_totals_;
+  uint64_t vis_key_ = 0;
+  std::unordered_map<uint64_t, uint32_t> vis_ordinals_;
+  // Bit 0: no samples at the last census; bit 1: late depth.
+  std::unordered_map<uint64_t, uint8_t> vis_oracle_;
+  uint64_t vis_oracle_skips_ = 0;
+  uint64_t vis_oracle_draws_ = 0;
   uint64_t gpu_frames_ = 0;
   uint64_t draws_ = 0;
   uint64_t resolves_ = 0;

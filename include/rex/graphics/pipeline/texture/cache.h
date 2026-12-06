@@ -21,6 +21,7 @@
 
 #include <rex/assert.h>
 #include <rex/graphics/pipeline/texture/util.h>
+#include <rex/graphics/fh1_frame_inspector.h>
 #include <rex/graphics/register_file.h>
 #include <rex/graphics/shared_memory.h>
 #include <rex/graphics/xenos.h>
@@ -128,8 +129,21 @@ class TextureCache {
   }
 
   virtual void RequestTextures(uint32_t used_texture_mask);
+  void InspectActiveTextures(uint32_t mask, std::map<uint64_t, Fh1InspectionTexture>& out) const;
 
   // "ActiveTexture" means as of the latest RequestTextures call.
+
+  // Unscaled guest (address, length) ranges for the base and mip allocations.
+  // Diagnostics use the same padded layout as uploads, including packed mips.
+  std::array<std::pair<uint32_t, uint32_t>, 2> GetActiveTextureGuestRanges(
+      uint32_t fetch_constant_index) const {
+    const TextureBinding* binding = GetValidTextureBinding(fetch_constant_index);
+    if (!binding) return {};
+    const auto& key = binding->key;
+    const auto layout = key.GetGuestLayout();
+    return {{{key.base_page << 12, key.base_page ? layout.base.level_data_extent_bytes : 0},
+             {key.mip_page << 12, key.mip_page ? layout.mips_total_extent_bytes : 0}}};
+  }
 
   uint32_t GetActiveTextureHostSwizzle(uint32_t fetch_constant_index) const {
     const TextureBinding* binding = GetValidTextureBinding(fetch_constant_index);

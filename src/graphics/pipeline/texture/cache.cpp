@@ -123,13 +123,20 @@ REXCVAR_DEFINE_DOUBLE(texture_mip_lod_bias, 0.0, "GPU",
     .range(-3.0, 3.0)
     .lifecycle(rex::cvar::Lifecycle::kHotReload);
 
+REXCVAR_DEFINE_BOOL(texture_mip_lod_bias_upscaler, true, "GPU",
+                    "Vulkan: under a temporal upscaler (FSR 2 and 3, DLSS), also add "
+                    "log2(render width / output width) to the texture LOD bias, so textures "
+                    "keep the detail of the output size")
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
+
+// Both backends switch the scale between frames (up to 4x, square scales).
 REXCVAR_DEFINE_INT32(draw_resolution_scale_x, 1, "GPU", "Draw resolution scale X (1 = no scaling)")
     .range(1, 8)
-    .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
 
 REXCVAR_DEFINE_INT32(draw_resolution_scale_y, 1, "GPU", "Draw resolution scale Y (1 = no scaling)")
     .range(1, 8)
-    .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
 
 REXCVAR_DEFINE_INT32(resolution_scale, 1, "GPU",
                      "Draw resolution scale for both X and Y axes (same as setting "
@@ -186,6 +193,36 @@ REXCVAR_DEFINE_BOOL(pre_mask_resolve_l2_block, true, "GPU",
 //     "GPU");
 
 namespace rex::graphics {
+
+void TextureCache::InspectActiveTextures(
+    uint32_t mask, std::map<uint64_t, Fh1InspectionTexture>& out) const {
+  for (uint32_t slot = 0; slot < 32 && out.size() < 512; ++slot) {
+    if (!(mask & (1u << slot))) continue;
+    const auto* binding = GetValidTextureBinding(slot);
+    if (!binding) continue;
+    const auto& key = binding->key;
+    const uint64_t identity = TextureKey::Hasher()(key);
+    if (out.contains(identity)) continue;
+    Fh1InspectionTexture item;
+    item.address = key.base_page << 12;
+    item.width = key.GetWidth();
+    item.height = key.GetHeight();
+    item.format = uint32_t(key.format);
+    const auto layout = key.GetGuestLayout();
+    // Same byte domain as texture replacement names. Resolve-backed textures
+    // have no stable CPU payload; do not present their stale RAM as a hash.
+    const auto* texture = binding->texture ? binding->texture : binding->texture_signed;
+    if (key.base_page && !key.scaled_resolve && texture &&
+        layout.base.level_data_extent_bytes && layout.base.level_data_extent_bytes <= (16u << 20)) {
+      std::vector<uint8_t> data(layout.base.level_data_extent_bytes);
+      if (shared_memory_.CopyCpuRange(item.address, data)) {
+        item.hash = XXH3_64bits(data.data(), data.size());
+        item.hash_valid = true;
+      }
+    }
+    out.emplace(identity, item);
+  }
+}
 
 // critical_region_census (NN-3.10): this file's global lock acquisitions.
 constexpr auto kTextureCacheLockSource = rex::thread::LockSource::kTextureCache;
@@ -706,7 +743,11 @@ void TextureCache::RequestTextures(uint32_t used_texture_mask) {
     const BindingMemo* memo = nullptr;
     const BindingMemo& memo_slot = binding_memos_[BindingMemoSlot(fetch_words)];
     if (memo_slot.epoch == binding_memo_epoch_ &&
-        !std::memcmp(memo_slot.fetch_words, fetch_words, sizeof(memo_slot.fetch_words))) {
+        !std::memcmp(memo_slot.fetch_words, fetch_words, sizeof(memo_slot.fetch_words)) &&
+        (!IsDrawResolutionScaled() ||
+         ((!memo_slot.texture || !memo_slot.texture->outdated_mask()) &&
+          (!memo_slot.texture_signed || !memo_slot.texture_signed->outdated_mask())))) {
+      // Scaled resolve ownership can change without changing the fetch words.
       memo = &memo_slot;
     }
     if (memo) {
@@ -1112,13 +1153,20 @@ void TextureCache::DestroyAllTextures(bool from_destructor) {
 TextureCache::Texture* TextureCache::FindOrCreateTexture(TextureKey key) {
   // Check if the texture is a scaled resolve texture.
   if (IsDrawResolutionScaled() && key.tiled && IsScaledResolveSupportedForFormat(key)) {
-    texture_util::TextureGuestLayout scaled_resolve_guest_layout = key.GetGuestLayout();
-    if ((scaled_resolve_guest_layout.base.level_data_extent_bytes &&
-         IsRangeScaledResolved(key.base_page << 12,
-                               scaled_resolve_guest_layout.base.level_data_extent_bytes)) ||
-        (scaled_resolve_guest_layout.mips_total_extent_bytes &&
-         IsRangeScaledResolved(key.mip_page << 12,
-                               scaled_resolve_guest_layout.mips_total_extent_bytes))) {
+    const auto layout = key.GetGuestLayout();
+    const uint32_t base_size = layout.base.level_data_extent_bytes;
+    const uint32_t mips_size = layout.mips_total_extent_bytes;
+    const FormatInfo* format = FormatInfo::Get(key.format);
+    const bool compressed = format->block_width > 1 || format->block_height > 1;
+    // A compressed asset can reuse part of an old resolve allocation. One
+    // leftover GPU page must not redirect its CPU base and mips to that buffer.
+    const bool base_scaled =
+        base_size && IsRangeScaledResolved(key.base_page << 12, base_size, compressed);
+    const bool mips_scaled =
+        mips_size && IsRangeScaledResolved(key.mip_page << 12, mips_size, compressed);
+    if ((base_size || mips_size) &&
+        (compressed ? ((!base_size || base_scaled) && (!mips_size || mips_scaled))
+                    : (base_scaled || mips_scaled))) {
       key.scaled_resolve = 1;
     }
   }
@@ -1353,10 +1401,9 @@ void TextureCache::BindingInfoFromFetchConstant(const xenos::xe_gpu_texture_fetc
 }
 
 void TextureCache::ResetOutdatedTextureBindings() {
-  // Only a binding whose texture is outdated needs its load rechecked: the
-  // others, and the memo's derivations (fetch words to key to texture, which
-  // an outdated texture keeps), stay valid. A texture outdated after the flag
-  // was taken sets it again, so the next draw rechecks it.
+  // Only a binding whose texture is outdated needs its load rechecked. The
+  // memo re-derives outdated entries at scale, where ownership may have changed.
+  // A texture outdated after the flag was taken sets it again for the next draw.
   auto outdated = [](const Texture* texture) {
     return texture != nullptr && texture->outdated_mask() != 0;
   };

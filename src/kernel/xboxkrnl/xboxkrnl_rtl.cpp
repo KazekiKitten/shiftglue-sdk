@@ -1,3 +1,4 @@
+#include <rex/cs_scheduler.h>
 /**
  ******************************************************************************
  * Xenia : Xbox 360 Emulator Research Project                                 *
@@ -22,6 +23,7 @@
 #include <rex/kernel/xboxkrnl/rtl.h>
 #include <rex/kernel/xboxkrnl/threading.h>
 #include <rex/logging.h>
+#include <rex/session_probe.h>
 #include <rex/hook.h>
 #include <rex/types.h>
 #include <rex/string.h>
@@ -401,6 +403,24 @@ constexpr int32_t kBeOne =
 
 static const bool* const g_cs_pcr_thread = &REXCVAR_GET(rtl_critical_section_pcr_thread);
 
+static uint64_t SessionCriticalKey(X_RTL_CRITICAL_SECTION* cs) {
+  return (UINT64_C(1) << 32) | uint32_t(reinterpret_cast<uint8_t*>(cs) -
+      REX_KERNEL_MEMORY()->virtual_membase());
+}
+
+static void SessionEnterCriticalSection(X_RTL_CRITICAL_SECTION* cs, uint32_t thread) {
+  session_probe::LockGrant grant(SessionCriticalKey(cs));
+  // Keep private waiter-event allocations out of the input log. The guest's
+  // owning thread and recursion semantics remain those of the HLE lock.
+  if (cs->owning_thread == thread) {
+    rex::thread::atomic_inc(&cs->lock_count); ++cs->recursion_count;
+  } else {
+    while (!rex::thread::atomic_cas(-1, 0, &cs->lock_count)) rex::thread::MaybeYield();
+    cs->owning_thread = thread; cs->recursion_count = 1;
+  }
+  grant.Acquired();
+}
+
 // The guest thread object of the caller in guest big-endian wire format,
 // matching X_RTL_CRITICAL_SECTION::owning_thread.value without byte swaps.
 [[gnu::always_inline]] inline uint32_t CriticalSectionThreadRawBe(const PPCContext& ctx,
@@ -479,6 +499,10 @@ static const bool* const g_cs_pcr_thread = &REXCVAR_GET(rtl_critical_section_pcr
 
 [[gnu::always_inline]] inline void RtlEnterCriticalSectionFast(X_RTL_CRITICAL_SECTION* cs,
                                                                uint32_t cur_thread_be) {
+  if (session_probe::Enabled()) [[unlikely]] {
+    SessionEnterCriticalSection(cs, rex::byte_swap(cur_thread_be));
+    return;
+  }
   std::atomic_ref<int32_t> lock_count(cs->lock_count);
   int32_t expected = -1;
   if (lock_count.compare_exchange_strong(expected, 0, std::memory_order_acquire,
@@ -503,6 +527,24 @@ static const bool* const g_cs_pcr_thread = &REXCVAR_GET(rtl_critical_section_pcr
 
 [[gnu::always_inline]] inline uint32_t RtlTryEnterCriticalSectionFast(X_RTL_CRITICAL_SECTION* cs,
                                                                       uint32_t cur_thread_be) {
+  if (session_probe::Enabled()) [[unlikely]] {
+    const uint32_t thread = rex::byte_swap(cur_thread_be);
+    const auto key = SessionCriticalKey(cs);
+    if (session_probe::Replaying()) {
+      const bool result = session_probe::Scalar(session_probe::Kind::kTryLock, key, 0, true);
+      if (result) SessionEnterCriticalSection(cs, thread);
+      return result;
+    }
+    uint32_t result = 0;
+    if (rex::thread::atomic_cas(-1, 0, &cs->lock_count)) {
+      cs->owning_thread = thread; cs->recursion_count = 1; result = 1;
+    } else if (cs->owning_thread == thread) {
+      rex::thread::atomic_inc(&cs->lock_count); ++cs->recursion_count; result = 1;
+    }
+    session_probe::Scalar(session_probe::Kind::kTryLock, key, result);
+    if (result) { session_probe::LockGrant grant(key); grant.Acquired(); }
+    return result;
+  }
   std::atomic_ref<int32_t> lock_count(cs->lock_count);
   int32_t expected = -1;
   if (lock_count.compare_exchange_strong(expected, 0, std::memory_order_acquire,
@@ -601,7 +643,7 @@ u32 RtlTimeFieldsToTime_entry(ppc_ptr_t<X_TIME_FIELDS> time_fields_ptr, mapped_u
     return 0;
   }
   auto dp = static_cast<std::chrono::sys_days>(year_month_day);
-  std::chrono::system_clock::time_point time = dp;
+  std::chrono::sys_time<WinSystemClock::duration> time = dp;
   time += std::chrono::hours{time_fields_ptr->hour};
   time += std::chrono::minutes{time_fields_ptr->minute};
   time += std::chrono::seconds{time_fields_ptr->second};
@@ -728,6 +770,7 @@ REX_EXPORT(__imp__RtlInitializeCriticalSectionAndSpinCount,
 // Raw hooks: avoid REX_EXPORT/MappedPtr marshaling overhead and read the
 // calling guest thread directly from r13 in big-endian wire format.
 extern "C" REX_FUNC(__imp__RtlEnterCriticalSection) {
+  rex::cs_scheduler::Kernel scheduled(reinterpret_cast<uintptr_t>(&__imp__RtlEnterCriticalSection));
   REX_TRACE_IMPORT_REACH(__imp__RtlEnterCriticalSection);
   using namespace rex::kernel::xboxkrnl;
   // GuestPtr adds the 0xE0000000 view's host offset (Apple silicon): critical
@@ -738,6 +781,7 @@ extern "C" REX_FUNC(__imp__RtlEnterCriticalSection) {
 static rex::ppc::detail::PPCFuncRegistrar _ppc_reg___imp__RtlEnterCriticalSection(
     "__imp__RtlEnterCriticalSection", &__imp__RtlEnterCriticalSection);
 extern "C" REX_FUNC(__imp__RtlTryEnterCriticalSection) {
+  rex::cs_scheduler::Kernel scheduled(reinterpret_cast<uintptr_t>(&__imp__RtlTryEnterCriticalSection));
   REX_TRACE_IMPORT_REACH(__imp__RtlTryEnterCriticalSection);
   using namespace rex::kernel::xboxkrnl;
   ctx.r3.u64 = RtlTryEnterCriticalSectionFast(

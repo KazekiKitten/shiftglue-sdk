@@ -190,7 +190,22 @@ TEST_CASE("cvar TOML config loading", "[cvar]") {
 
   SECTION("Nonexistent config is handled gracefully") {
     auto missing = temp_dir / "nonexistent.toml";
-    rex::cvar::LoadConfig(missing);
+    CHECK(rex::cvar::LoadConfig(missing).empty());
+  }
+
+  SECTION("A config that does not parse reports where and applies nothing") {
+    std::ofstream file(config_path);
+    file << "test_int32_flag = 999\n";
+    file << "test_string_flag = off\n";
+    file.close();
+
+    REXCVAR_SET(test_int32_flag, 0);
+    const std::string error = rex::cvar::LoadConfig(config_path);
+
+    CHECK(error.find("line 2") != std::string::npos);
+    CHECK(REXCVAR_GET(test_int32_flag) == 0);
+
+    std::filesystem::remove(config_path);
   }
 }
 
@@ -322,6 +337,18 @@ TEST_CASE("cvar source precedence", "[cvar]") {
     CHECK(REXCVAR_GET(test_string_flag).empty());
     CHECK(rex::cvar::GetFlagSource("test_string_flag") == rex::cvar::Source::kCommandLine);
     CHECK(REXCVAR_GET(test_int32_flag) == 333);
+  }
+
+  SECTION("A repeated option takes its last value and keeps the others") {
+    char argv0[] = "cvar_test";
+    char arg1[] = "--test_int32_flag=111";
+    char arg2[] = "--test_string_flag=first";
+    char arg3[] = "--test_int32_flag=222";
+    char* argv[] = {argv0, arg1, arg2, arg3};
+    rex::cvar::Init(4, argv);
+
+    CHECK(REXCVAR_GET(test_int32_flag) == 222);
+    CHECK(REXCVAR_GET(test_string_flag) == "first");
   }
 
   SECTION("Boolean negation from the command line beats the config file") {

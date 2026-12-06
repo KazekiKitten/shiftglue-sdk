@@ -71,6 +71,8 @@ class GraphicsSystem : public system::IGraphicsSystem {
 
   RegisterFile* register_file() { return &register_file_; }
   CommandProcessor* command_processor() const { return command_processor_.get(); }
+  std::shared_ptr<Fh1FrameInspector> frame_inspector() const override;
+  bool OpenInspectionDump(const std::filesystem::path& path, Fh1InspectionView view) override;
   void SetShaderTranslationObserver(
       system::GraphicsShaderTranslationObserver observer) override {
     shader_translation_observer_.store(observer, std::memory_order_release);
@@ -87,6 +89,7 @@ class GraphicsSystem : public system::IGraphicsSystem {
   }
   uint32_t draw_resolution_scale() const override;
   bool fh1_shadow_mask(uint32_t* base, uint32_t* length, uint32_t* resolves) const override;
+  void set_fh1_scene_size(uint32_t width, uint32_t height) override;
   const system::NativeGuestOutputRendererRegistration&
   native_guest_output_renderer() const {
     return native_guest_output_renderer_;
@@ -138,6 +141,7 @@ class GraphicsSystem : public system::IGraphicsSystem {
   bool provider_supports_presentation_ = false;
 
   uint32_t interrupt_callback_ = 0;
+  std::atomic<uint64_t> session_interrupt_callback_{0};
   uint32_t interrupt_callback_data_ = 0;
 
   std::atomic<bool> vsync_worker_running_;

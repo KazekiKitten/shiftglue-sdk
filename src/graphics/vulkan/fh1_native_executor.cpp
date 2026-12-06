@@ -13,17 +13,31 @@
 #include <rex/cvar.h>
 #include <rex/graphics/flags.h>
 #include <rex/graphics/register_file.h>
+#include <rex/graphics/pipeline/shader/shader.h>
+#include <rex/graphics/pipeline/texture/util.h>
 #include <rex/graphics/registers.h>
+#include <rex/graphics/util/draw.h>
 #include <rex/graphics/vulkan/command_processor.h>
 #include <rex/graphics/vulkan/shared_memory.h>
+#include <rex/graphics/vulkan/shader_override_files.h>
 #include <rex/graphics/vulkan/texture_cache.h>
 #include <rex/graphics/xenos.h>
 #include <rex/logging.h>
 #include <rex/memory.h>
+#include <rex/perf/counter.h>
 #include <rex/thread.h>
+#include <rex/system/fh1_occlusion_grid.h>
 #include <rex/system/thread_state.h>
 #include <rex/ui/vulkan/util.h>
 
+
+REXCVAR_DEFINE_STRING(vulkan_shader_discovery_dir, "", "GPU/Vulkan",
+                      "Local output directory for one frame's translated shaders, draws.jsonl "
+                      "(including sampled texture bindings) and ordered resolves.jsonl")
+    .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
+REXCVAR_DEFINE_INT32(vulkan_shader_discovery_frame, 0, "GPU/Vulkan",
+                     "Swap count to discover shaders on (0 disables discovery)")
+    .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
 
 REXCVAR_DEFINE_BOOL(fh1_scaled_msaa_single_sample, false, "GPU",
                     "Above 1x resolution scale, keep the guest's 2x and 4x MSAA surfaces as "
@@ -39,7 +53,7 @@ REXCVAR_DEFINE_BOOL(fh1_msaa_2x, false, "GPU",
                     "Store FH1's 4x MSAA surfaces with 2 host samples (its top and bottom "
                     "sample pairs each in one): smoother edges than fh1_msaa_single_sample "
                     "for about half the cost of 4x (Vulkan FH1 native executor)")
-    .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
 REXCVAR_DEFINE_BOOL(fh1_specialize_edram_passes, true, "GPU",
                     "Vulkan FH1 resolves and EDRAM transfers use pipelines specialized for "
                     "each kind (formats, MSAA, pitches); GPUs otherwise run every kind's code "
@@ -54,7 +68,7 @@ REXCVAR_DEFINE_BOOL(fh1_msaa_single_sample, true, "GPU",
                     "Keep the guest's 2x and 4x MSAA surfaces as single-sampled images at any "
                     "resolution scale (Vulkan): at 1x the game renders without MSAA - harder "
                     "edges - for much less GPU work, the cheaper choice for phones")
-    .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
 REXCVAR_DEFINE_BOOL(fh1_native_stencil_export, true, "GPU",
                     "Transfer depth and stencil into a depth surface in one pass where the "
                     "device exports stencil from shaders (FH1 native executor, Vulkan), "
@@ -69,6 +83,26 @@ REXCVAR_DEFINE_INT32(fh1_native_stats_frames, 600, "GPU",
                      "Frames between the FH1 native executor's periodic stats and GPU profile "
                      "logs (Vulkan); shorter windows separate heavy stretches of play")
     .range(1, 100000);
+REXCVAR_DEFINE_BOOL(fh1_shared_depth_alias, true, "GPU",
+                    "Share the base-0 half-pitch 4x depth image when draw inputs allow it")
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
+REXCVAR_DEFINE_INT32(fh1_visibility_census, 0, "GPU",
+                     "Diagnostics: every N frames, an occlusion query around each draw, logging "
+                     "by rendering how many draws pass no samples (FH1 native executor, Vulkan); "
+                     "0 off")
+    .range(0, 100000)
+    .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
+REXCVAR_DEFINE_BOOL(fh1_visibility_census_no_depth, false, "GPU",
+                    "Diagnostics: census frames of fh1_visibility_census draw without the depth "
+                    "test, so the draws that pass no samples are the ones off screen")
+    .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
+REXCVAR_DEFINE_BOOL(fh1_visibility_oracle_skip, false, "GPU",
+                    "Diagnostics (renders wrong): with fh1_visibility_census, drop each draw "
+                    "outside census frames that passed no samples at its last census, before "
+                    "its derivation, for the ceiling of culling hidden draws");
+REXCVAR_DEFINE_BOOL(fh1_visibility_oracle_late_only, false, "GPU",
+                    "Diagnostics: fh1_visibility_oracle_skip drops only draws with late depth "
+                    "(the pixel shader kills or writes depth, or alpha decides coverage)");
 REXCVAR_DEFINE_BOOL(fh1_fold_clears, true, "GPU",
                     "Record EDRAM clears inside the next draw rendering on the surface (or as "
                     "its load op) instead of in a rendering of their own: on tiled GPUs each "
@@ -93,6 +127,16 @@ REXCVAR_DEFINE_STRING(fh1_debug_skip_transfers, "", "GPU",
                       "<source>=<destination> descriptions (wrong image if they are needed)")
     .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
 REXCVAR_DECLARE(bool, fh1_texture_reload_probe);
+REXCVAR_DEFINE_BOOL(fh1_readback_small_float_resolves, true, "GPU",
+                    "Read completed 32_FLOAT resolves of 4 KB or less back to guest RAM for "
+                    "the title's CPU auto exposure")
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
+REXCVAR_DEFINE_BOOL(fh1_debug_resolve_textures_only, false, "GPU",
+                    "Diagnostics (renders wrong where guest memory is read): a resolve with a "
+                    "current texture over its destination writes that texture only, not the "
+                    "guest memory copy, for the cost of the memory writes (MR-6). Resolves "
+                    "of 4 KB or less, which the CPU reads, keep writing memory")
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
 REXCVAR_DEFINE_BOOL(fh1_resolve_two_textures, true, "GPU",
                     "Resolves write up to two textures over their destination directly (such as "
                     "a depth texture and an 8_8_8_8 one reading the same words), not one")
@@ -102,14 +146,51 @@ REXCVAR_DEFINE_STRING(fh1_coarse_shading, "", "GPU",
                       "VK_KHR_fragment_shading_rate (vulkan_fragment_shading_rate), as "
                       "comma-separated rendering=WxH entries, the rendering named as in the GPU "
                       "profile (such as 0/16/1x/d1+720/16/1x/c0=2x2)");
+REXCVAR_DEFINE_INT32(fh1_debug_attachment_ops, 0, "GPU",
+                     "Diagnostics: draw renderings drop attachment loads (1), stores of "
+                     "MSAA attachments (2) or depth stores (4); wrong image, bounds what "
+                     "load and store ops could save on a tiled GPU")
+    .range(0, 7)
+    .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
+REXCVAR_DEFINE_INT32(fh1_debug_raster_percent, 100, "GPU",
+                     "Diagnostics (RS-0.3): draws into surfaces whose pitch is listed in "
+                     "fh1_debug_raster_pitches rasterize only this percentage of their "
+                     "viewport and scissor, in the top-left corner (wrong image), to measure "
+                     "what rendering below 1x would save")
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
+REXCVAR_DEFINE_STRING(fh1_debug_raster_pitches, "16", "GPU",
+                      "Diagnostics: comma-separated surface pitches in 32bpp tiles, as in the GPU "
+                      "profile's rendering names, that fh1_debug_raster_percent shrinks")
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
 REXCVAR_DEFINE_BOOL(fh1_debug_skip_clears, false, "GPU",
                     "Diagnostics: skip every EDRAM clear (wrong image), to bound what clears "
                     "cost")
     .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
+REXCVAR_DEFINE_STRING(fh1_debug_skip_renderings, "", "GPU",
+                      "Diagnostics (MR-0): comma-separated exact draw-rendering labels from "
+                      "fh1_native_gpu_profile for fh1_debug_skip_rendering_draws; empty selects "
+                      "nothing. State, clears, resolves, queries and fences still run")
+    .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
+REXCVAR_DEFINE_BOOL(fh1_debug_skip_rendering_draws, false, "GPU",
+                    "Diagnostics (renders wrong): suppress draw commands for the renderings "
+                    "selected by fh1_debug_skip_renderings, to measure their marginal GPU cost")
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
+REXCVAR_DEFINE_UINT64(fh1_debug_skip_pixel_shader, 0, "GPU",
+                     "Diagnostics: restrict fh1_debug_skip_rendering_draws to this decimal "
+                     "guest pixel-shader hash (0: any shader), to separate post work from HUD "
+                     "draws sharing the same attachments")
+    .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
 REXCVAR_DEFINE_BOOL(fh1_debug_skip_resolve_dispatches, false, "GPU",
                     "Diagnostics: keep every resolve's barriers but not its compute dispatch "
                     "(wrong image), to bound what the resolve shaders cost (Vulkan)")
-    .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
+REXCVAR_DEFINE_INT32(fh1_debug_skip_resolve_classes, 0, "GPU",
+                     "Diagnostics (FR-1): skip the compute dispatch of resolves whose class "
+                     "bit is set (class = 1 multisampled source | 2 depth | 4 writes a current "
+                     "texture | 8 spans the surface's width; bit n is class n), and count "
+                     "resolved pixels per class")
+    .range(0, 0xffff)
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
 #if REX_HAS_D3D12
 REXCVAR_DECLARE(std::string, fh1_resolve_dump_dir);
 REXCVAR_DECLARE(int32_t, fh1_resolve_dump_frame);
@@ -453,6 +534,17 @@ bool Fh1NativeExecutor::Initialize(const Fh1VulkanExecutorConfig& config) {
       REXGPU_WARN("FH1 native executor (Vulkan): no timestamp query pool for the GPU profile");
     }
   }
+  if (REXCVAR_GET(fh1_visibility_census) > 0) {
+    VkQueryPoolCreateInfo query_pool_info = {};
+    query_pool_info.sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO;
+    query_pool_info.queryType = VK_QUERY_TYPE_OCCLUSION;
+    query_pool_info.queryCount = kVisQueries;
+    if (dfn.vkCreateQueryPool(device, &query_pool_info, nullptr, &vis_query_pool_) !=
+        VK_SUCCESS) {
+      vis_query_pool_ = VK_NULL_HANDLE;
+      REXGPU_WARN("FH1 native executor (Vulkan): no occlusion query pool for the census");
+    }
+  }
 
   auto create_set_layout = [&](const VkDescriptorSetLayoutBinding* bindings, uint32_t count,
                                VkDescriptorSetLayout& layout_out) {
@@ -515,6 +607,11 @@ bool Fh1NativeExecutor::Initialize(const Fh1VulkanExecutorConfig& config) {
   }
   tiles_.Reset();
   initialized_ = true;
+#if !defined(__ANDROID__)
+  const auto& properties = command_processor_.GetVulkanDevice()->properties();
+  command_processor_.frame_inspector()->SetCapabilities(
+      {bool(properties.fillModeNonSolid), bool(properties.independentBlend), true});
+#endif
   REXGPU_INFO("FH1 native executor enabled: native (Vulkan)");
   return true;
 }
@@ -526,6 +623,12 @@ void Fh1NativeExecutor::Shutdown() {
                                                   nullptr);
     gpu_query_pool_ = VK_NULL_HANDLE;
   }
+  if (vis_query_pool_ != VK_NULL_HANDLE) {
+    const ui::vulkan::VulkanDevice* vulkan_device = command_processor_.GetVulkanDevice();
+    vulkan_device->functions().vkDestroyQueryPool(vulkan_device->device(), vis_query_pool_,
+                                                  nullptr);
+    vis_query_pool_ = VK_NULL_HANDLE;
+  }
   if (initialized_) LogStats(frame_);
   const ui::vulkan::VulkanDevice* vulkan_device = command_processor_.GetVulkanDevice();
   if (!vulkan_device) return;
@@ -535,12 +638,14 @@ void Fh1NativeExecutor::Shutdown() {
     command_processor_.Fh1AwaitAllQueueOperations();
   }
   initialized_ = false;
+  DestroyInspector();
   StopSpecializeThread();
   ReleaseRetiredImages(true);
   for (auto& [packed, surface] : surfaces_) DestroySurface(surface);
   surfaces_.clear();
   DestroyHudSnapshot();
   DestroyCamera();
+  DestroyOcclusion();
   for (auto& [key, pipeline] : transfer_pipelines_) dfn.vkDestroyPipeline(device, pipeline, nullptr);
   transfer_pipelines_.clear();
   specialized_transfer_pipelines_ = 0;
@@ -570,6 +675,10 @@ void Fh1NativeExecutor::Shutdown() {
   retired_buffers_.clear();
   pending_readbacks_.clear();
   destroy_buffer(readback_buffer_, readback_memory_);
+  deferred_readbacks_.clear();
+  destroy_buffer(deferred_readback_buffer_, deferred_readback_memory_);
+  deferred_readback_mapped_ = nullptr;
+  deferred_readback_next_ = 0;
   readback_mapped_ = nullptr;
   readback_size_ = 0;
   readback_used_ = 0;
@@ -853,6 +962,20 @@ bool Fh1NativeExecutor::CreateSurfaceImage(Surface& surface) {
                                                         ui::vulkan::util::MemoryPurpose::kDeviceLocal,
                                                         surface.image, surface.memory)) {
     Skip("surface_create");
+    // A failed surface is retried by every draw that needs it, so log the
+    // first few and then one in 1024. Without this the only trace was the
+    // skips counter in the periodic stats line.
+    static uint32_t create_failures = 0;
+    if (create_failures < 8 || (create_failures & 1023) == 0) {
+      REXGPU_ERROR(
+          "FH1 native executor: could not allocate a {}x{} surface image (format {}, {} samples, "
+          "{}) with {} surfaces ({} MB) alive; draws using it lose that target "
+          "(failure {})",
+          surface.width * scale_, surface.image_height * scale_, uint32_t(surface.format),
+          surface.samples, key.is_depth ? "depth" : "color", surfaces_.size(), surface_bytes_ >> 20,
+          create_failures + 1);
+    }
+    ++create_failures;
     return false;
   }
   auto create_view = [&](VkFormat format, VkImageAspectFlags aspect, VkImageView& view_out) {
@@ -864,6 +987,8 @@ bool Fh1NativeExecutor::CreateSurfaceImage(Surface& surface) {
     view_info.subresourceRange = {aspect, 0, 1, 0, 1};
     return dfn.vkCreateImageView(device, &view_info, nullptr, &view_out) == VK_SUCCESS;
   };
+  vulkan_device->ReportImageCompression(surface.image, image_info,
+                                        key.is_depth ? "depth surface" : "color surface");
   bool views_created;
   if (key.is_depth) {
     views_created =
@@ -925,6 +1050,14 @@ void Fh1NativeExecutor::EnsureSurfaceRows(Surface& surface, uint32_t rows) {
   grown.pending_clears.clear();
   if (!CreateSurfaceImage(grown)) {
     Skip("surface_grow");
+    static uint32_t grow_failures = 0;
+    if (grow_failures < 8 || (grow_failures & 1023) == 0) {
+      REXGPU_ERROR(
+          "FH1 native executor: could not grow a surface from {} to {} rows with {} surfaces "
+          "({} MB) alive; the surface keeps its old height (failure {})",
+          old_rows, new_rows, surfaces_.size(), surface_bytes_ >> 20, grow_failures + 1);
+    }
+    ++grow_failures;
     return;
   }
   // Copy the old rows in; the rows past them are cleared to zero below, as a
@@ -1210,17 +1343,26 @@ void Fh1NativeExecutor::SpecializeTransfer(TransferPipelineKey& key,
     // Like resolves, a few dozen kinds; past the cap, generic.
     if (specialized_transfer_pipelines_ < 256 || transfer_pipelines_.count(specialized)) {
       key = specialized;
+      return;
+    }
+  } else {
+    CollectSpecialized();
+    auto it = transfer_pipelines_.find(specialized);
+    if (it != transfer_pipelines_.end()) {
+      // Null while the worker builds it, or if it failed: generic.
+      if (it->second) key = specialized;
+      return;
+    }
+  }
+  if (specialized_transfer_pipelines_ >= 256) {
+    PERF_counter_inc(kFh1TransferSpecializationFallbacks);
+    if (!transfer_capacity_logged_) {
+      transfer_capacity_logged_ = true;
+      REXGPU_WARN("FH1 transfer specialization cache full (256 entries); "
+                  "using generic pipelines");
     }
     return;
   }
-  CollectSpecialized();
-  auto it = transfer_pipelines_.find(specialized);
-  if (it != transfer_pipelines_.end()) {
-    // Null while the worker builds it, or if it failed: generic.
-    if (it->second) key = specialized;
-    return;
-  }
-  if (specialized_transfer_pipelines_ >= 256) return;
   VkShaderModule vertex_module, fragment_module;
   if (!GetTransferModules(specialized, vertex_module, fragment_module)) return;
   ++specialized_transfer_pipelines_;
@@ -1254,7 +1396,15 @@ VkPipeline Fh1NativeExecutor::GetSpecializedResolvePipeline(bool image, uint32_t
   auto it = specialized_resolve_pipelines_.find(key);
   if (it != specialized_resolve_pipelines_.end()) return it->second;
   // Every kind the title resolves takes a few dozen; past the cap, generic.
-  if (specialized_resolve_pipelines_.size() >= 256) return VK_NULL_HANDLE;
+  if (specialized_resolve_pipelines_.size() >= 256) {
+    PERF_counter_inc(kFh1ResolveSpecializationFallbacks);
+    if (!resolve_capacity_logged_) {
+      resolve_capacity_logged_ = true;
+      REXGPU_WARN("FH1 resolve specialization cache full (256 entries); "
+                  "using generic pipelines");
+    }
+    return VK_NULL_HANDLE;
+  }
   const SpirvShader& shader =
       image ? kImageShaders[source_kind][msaa] : kComputeShaders[false][source_kind][msaa];
   const VkShaderModule module =
@@ -1952,14 +2102,24 @@ bool Fh1NativeExecutor::ClaimDepthOverwriteTiles(const SurfaceKey& key, uint32_t
   const uint32_t msaa_y_log2 = uint32_t(key.msaa >= uint32_t(xenos::MsaaSamples::k2X));
   const uint32_t tile_width = xenos::kEdramTileWidthSamples >> msaa_x_log2;
   const uint32_t tile_height = xenos::kEdramTileHeightSamples >> msaa_y_log2;
-  for (const auto& rect : depth_overwrite_.rects()) {
+  const auto image_rect = [this](Fh1DepthOverwrite::Rect rect) {
+    // The interpreter's rectangles are in guest pixels, before alias scaling.
+    if (shared_depth_alias_draw_) {
+      for (auto& coordinate : rect.inner) coordinate *= 2;
+      for (auto& coordinate : rect.outer) coordinate *= 2;
+    }
+    return rect;
+  };
+  for (const auto& guest_rect : depth_overwrite_.rects()) {
+    const auto rect = image_rect(guest_rect);
     const uint32_t column_end = (uint32_t(rect.outer[2]) + tile_width - 1) / tile_width;
     const uint32_t row_end = (uint32_t(rect.outer[3]) + tile_height - 1) / tile_height;
     if (column_end > key.pitch_tiles || (row_end - 1) * key.pitch_tiles + column_end > length) {
       return false;
     }
   }
-  for (const auto& rect : depth_overwrite_.rects()) {
+  for (const auto& guest_rect : depth_overwrite_.rects()) {
+    const auto rect = image_rect(guest_rect);
     ClaimOverwrittenDepthTiles(key, rect.inner, stencil_overwritten);
     const uint32_t column_first = uint32_t(rect.outer[0]) / tile_width;
     const uint32_t column_end = (uint32_t(rect.outer[2]) + tile_width - 1) / tile_width;
@@ -2036,8 +2196,45 @@ void Fh1NativeExecutor::ClaimOverwrittenDepthTiles(const SurfaceKey& key,
 
 void Fh1NativeExecutor::PrepareTargets(const Fh1DrawInfo& draw) {
   if (!initialized_) return;
+  const bool enabled = REXCVAR_GET(fh1_shared_depth_alias);
+  if (enabled != shared_depth_alias_enabled_) {
+    shared_depth_alias_enabled_ = enabled;
+    for (auto& memo : prepare_memos_) memo = {};
+    for (auto& recent : recent_prepares_) recent = {};
+  }
+  shared_depth_alias_draw_ = false;
+  const auto depth_control = draw.normalized_depth_control;
+  const bool reads_depth = depth_control.z_enable &&
+      depth_control.zfunc != xenos::CompareFunction::kAlways &&
+      depth_control.zfunc != xenos::CompareFunction::kNever;
+  const auto window = register_file_.Get<reg::PA_SC_WINDOW_OFFSET>();
+  const bool untile_shifted = untile_height_ &&
+      (window.window_x_offset || window.window_y_offset);
+  if (enabled && !single_sample_msaa_ && !two_sample_msaa_ && !untile_shifted &&
+      !draw.memexport && !draw.occlusion_query_active && !reads_depth &&
+      (register_file_[XE_GPU_REG_PA_SC_AA_MASK] & 0xFFFF) == 0xFFFF &&
+      (!draw.pixel_shader || !draw.pixel_shader->writes_depth()) && draw.rasterization_done &&
+      (draw.normalized_depth_control.z_enable || draw.normalized_depth_control.stencil_enable)) {
+    const auto surface = register_file_.Get<reg::RB_SURFACE_INFO>();
+    const auto depth = register_file_.Get<reg::RB_DEPTH_INFO>();
+    shared_depth_alias_draw_ = surface.msaa_samples == xenos::MsaaSamples::k4X &&
+        Fh1PitchTiles(surface.surface_pitch, uint32_t(surface.msaa_samples)) == 16 &&
+        depth.depth_base == 0 && depth.depth_format == xenos::DepthRenderTargetFormat::kD24FS8;
+    if (shared_depth_alias_draw_ && draw.pixel_shader) {
+      uint32_t position;
+      const uint32_t interpolators = draw.pixel_shader->GetInterpolatorInputMask(
+          register_file_.Get<reg::SQ_PROGRAM_CNTL>(),
+          register_file_.Get<reg::SQ_CONTEXT_MISC>(), position);
+      const auto color = register_file_.Get<reg::RB_COLORCONTROL>();
+      // Position generation and texture derivatives still use the shader's global scale.
+      shared_depth_alias_draw_ = !interpolators && position == UINT32_MAX &&
+          !draw.pixel_shader->uses_texture_fetch_instruction_results() &&
+          !draw.pixel_shader->kills_pixels() && !color.alpha_test_enable &&
+          !color.alpha_to_mask_enable;
+    }
+  }
   // The extent estimate reads vertices when clipping is off.
-  const bool memo_allowed = draw.state_epoch && !draw.memexport &&
+  const bool memo_allowed = draw.state_epoch && !draw.memexport && !shared_depth_alias_draw_ &&
                             !register_file_.Get<reg::PA_CL_CLIP_CNTL>().clip_disable;
   PrepareMemo& memo =
       prepare_memos_[draw.state_is_hash ? (draw.state_epoch >> 40) & (std::size(prepare_memos_) - 1)
@@ -2107,8 +2304,17 @@ void Fh1NativeExecutor::PrepareTargetsImpl(const Fh1DrawInfo& draw) {
       }
     }
   }
+  shared_depth_alias_draw_ &= bool(used_bits & 1);
   pending_used_bits_ = used_bits;
   if (!used_bits) return;
+
+  if (shared_depth_alias_draw_) {
+    // The 4x samples occupy the same 2x2 EDRAM words as the 1x pixels.
+    for (uint32_t i = 0; i < 1 + xenos::kMaxColorRenderTargets; ++i) {
+      if (used_bits & (1u << i)) keys[i].msaa = uint32_t(xenos::MsaaSamples::k1X);
+    }
+    Count("shared_depth_alias_draw");
+  }
 
   const uint32_t msaa_y_log2 = uint32_t(msaa >= uint32_t(xenos::MsaaSamples::k2X));
   auto length_for_height = [&](uint32_t height) {
@@ -2152,7 +2358,8 @@ void Fh1NativeExecutor::PrepareTargetsImpl(const Fh1DrawInfo& draw) {
   if (same_targets && length_tiles_32bpp <= same_targets->length_tiles) return;
 
   for (uint32_t i = 0; i < 1 + xenos::kMaxColorRenderTargets; ++i) {
-    if ((used_bits & (1u << i)) && !GetOrCreateSurface(keys[i], height_used)) {
+    if ((used_bits & (1u << i)) &&
+        !GetOrCreateSurface(keys[i], height_used * draw_coordinate_scale())) {
       used_bits &= ~(1u << i);
     }
   }
@@ -2215,7 +2422,7 @@ bool Fh1NativeExecutor::BindTargets(VulkanRenderTargetCache::RenderPassKey& key_
   const uint32_t used_bits = pending_used_bits_;
   const SurfaceKey* keys = pending_keys_;
   const uint64_t rendering_id = DrawRenderingId(used_bits);
-  key_out.msaa_samples = single_sample_msaa_
+  key_out.msaa_samples = single_sample_msaa_ || shared_depth_alias_draw_
                              ? xenos::MsaaSamples::k1X
                              : register_file_.Get<reg::RB_SURFACE_INFO>().msaa_samples;
   if (two_sample_msaa_ && key_out.msaa_samples == xenos::MsaaSamples::k4X) {
@@ -2252,6 +2459,19 @@ bool Fh1NativeExecutor::BindTargets(VulkanRenderTargetCache::RenderPassKey& key_
   // Every used surface was bound, so this is the bound surfaces' scope.
   bound_rendering_id_ = rendering_id;
   if (!used_bits) Count("draw_writes_nothing");
+  draw_raster_fraction_ = 1.0f;
+  const int32_t raster_percent = REXCVAR_GET(fh1_debug_raster_percent);
+  if (raster_percent > 0 && raster_percent < 100 && !shared_depth_alias_draw_) {
+    const std::string pitches = "," + REXCVAR_GET(fh1_debug_raster_pitches) + ",";
+    for (uint32_t i = 0; i < 1 + xenos::kMaxColorRenderTargets; ++i) {
+      if ((bound_bits_ & (1u << i)) &&
+          pitches.find("," + std::to_string(keys[i].pitch_tiles) + ",") != std::string::npos) {
+        draw_raster_fraction_ = float(raster_percent) * 0.01f;
+        Count("draw_raster_fraction");
+        break;
+      }
+    }
+  }
   draw_shading_rate_ = {1, 1};
   if (!coarse_shading_.empty()) {
     const uint64_t id = rendering_id;
@@ -2308,6 +2528,127 @@ uint64_t Fh1NativeExecutor::DrawRenderingId(uint32_t used_bits) const {
   return id | 1;
 }
 
+bool Fh1NativeExecutor::BeginShaderDiscovery() {
+  const auto& dir = REXCVAR_GET(vulkan_shader_discovery_dir);
+  if (dir.empty() || REXCVAR_GET(vulkan_shader_discovery_frame) <= 0) return false;
+  if (frame_ != uint64_t(REXCVAR_GET(vulkan_shader_discovery_frame))) {
+    if (shader_discovery_draws_.is_open()) shader_discovery_draws_.close();
+    if (shader_discovery_resolves_.is_open()) shader_discovery_resolves_.close();
+    return false;
+  }
+  const auto root = rex::to_path(dir);
+  if (!shader_discovery_started_) {
+    shader_discovery_started_ = true;
+    std::error_code error;
+    std::filesystem::create_directories(root, error);
+    if (!error) {
+      shader_discovery_draws_.open(root / "draws.jsonl", std::ios::trunc);
+      shader_discovery_resolves_.open(root / "resolves.jsonl", std::ios::trunc);
+    }
+    if (!shader_discovery_draws_.is_open() || !shader_discovery_resolves_.is_open()) {
+      REXGPU_WARN("Cannot write shader discovery to {}", dir);
+    }
+  }
+  return shader_discovery_draws_.is_open() && shader_discovery_resolves_.is_open();
+}
+
+void Fh1NativeExecutor::DiscoverShaderDraw(const VulkanShader::VulkanTranslation* vertex,
+                                          const VulkanShader::VulkanTranslation* pixel,
+                                          uint32_t texture_mask, const Fh1DrawInfo& draw,
+                                          bool suppressed) {
+  if (!BeginShaderDiscovery()) return;
+  const auto root = rex::to_path(REXCVAR_GET(vulkan_shader_discovery_dir));
+  auto capture = [&](const VulkanShader::VulkanTranslation* translation) {
+    if (!translation || !translation->is_valid()) return std::string();
+    const auto& bytes = translation->replaced_binary().empty()
+                            ? translation->translated_binary() : translation->replaced_binary();
+    const auto name = VulkanShaderOverrideFilename(translation->shader().ucode_data_hash(),
+                                                    translation->modification(), bytes);
+    if (shader_discovery_written_.insert(name).second) {
+      std::ofstream out(root / name, std::ios::binary);
+      if (!out.write(reinterpret_cast<const char*>(bytes.data()), bytes.size())) {
+        REXGPU_WARN("Cannot write discovered shader {}", name);
+        return std::string();
+      }
+    }
+    return name;
+  };
+  const auto vs = capture(vertex), ps = capture(pixel);
+  shader_discovery_draws_ << fmt::format(
+      "{{\"frame\":{},\"index\":{},\"vertex\":\"{}\",\"pixel\":\"{}\",\"hud\":{},"
+      "\"probe_shader\":\"{:016X}\",\"probe_rendering\":{},\"probe_on\":{},"
+      "\"draw_pixel\":\"{:016X}\",\"suppressed\":{},\"surfaces\":[",
+      frame_, shader_discovery_draw_index_++, vs, ps, hud_draw_,
+      REXCVAR_GET(fh1_debug_skip_pixel_shader), debug_skip_rendering_,
+      REXCVAR_GET(fh1_debug_skip_rendering_draws),
+      draw.pixel_shader ? draw.pixel_shader->ucode_data_hash() : 0, suppressed);
+  bool first = true;
+  for (uint32_t i = 0; i < 1 + xenos::kMaxColorRenderTargets; ++i) {
+    if (!(bound_bits_ & (1u << i))) continue;
+    const auto& key = pending_keys_[i];
+    const auto* surface = FindSurface(key.Pack());
+    if (!surface) continue;
+    shader_discovery_draws_ << fmt::format(
+        "{}{{\"slot\":{},\"key\":\"{:08X}\",\"depth\":{},\"base_tiles\":{},"
+        "\"pitch_tiles\":{},\"format\":{},\"width\":{},\"height\":{},\"samples\":{}}}",
+        first ? "" : ",", i, key.Pack(), key.is_depth, key.base_tiles, key.pitch_tiles,
+        key.format, surface->width * scale_, surface->image_height * scale_, surface->samples);
+    first = false;
+  }
+  shader_discovery_draws_ << "],\"textures\":[";
+  first = true;
+  for (uint32_t slot = 0; slot < 32; ++slot) {
+    if (!(texture_mask & (1u << slot))) continue;
+    const auto fetch = register_file_.GetTextureFetch(slot);
+    const bool valid = fetch.type == xenos::FetchConstantType::kTexture ||
+        (fetch.type == xenos::FetchConstantType::kInvalidTexture &&
+         REXCVAR_GET(gpu_allow_invalid_fetch_constants));
+    shader_discovery_draws_ << fmt::format("{}{{\"slot\":{},\"valid\":{}", first ? "" : ",",
+                                           slot, valid);
+    if (valid) {
+      uint32_t width, height, layers, base, mips, mip_min, mip_max;
+      texture_util::GetSubresourcesFromFetchConstant(fetch, &width, &height, &layers, &base,
+                                                      &mips, &mip_min, &mip_max);
+      const auto ranges = config_.textures->GetActiveTextureGuestRanges(slot);
+      shader_discovery_draws_ << fmt::format(
+          ",\"base\":{},\"base_length\":{},\"mips\":{},\"mips_length\":{},"
+          "\"width\":{},\"height\":{},\"layers\":{},"
+          "\"format\":{},\"dimension\":{},\"pitch\":{},\"tiled\":{},\"packed_mips\":{},"
+          "\"mip_min\":{},\"mip_max\":{}",
+          base << 12, ranges[0].second, mips << 12, ranges[1].second,
+          width + 1, height + 1, layers + 1, uint32_t(fetch.format),
+          uint32_t(fetch.dimension), uint32_t(fetch.pitch) << 5, bool(fetch.tiled),
+          bool(fetch.packed_mips), mip_min, mip_max);
+    }
+    shader_discovery_draws_ << "}";
+    first = false;
+  }
+  shader_discovery_draws_ << "]}\n";
+}
+
+void Fh1NativeExecutor::DiscoverShaderResolve(const CopyPlan& plan, uint32_t address,
+                                             uint32_t length, uint32_t untile_band) {
+  if (!BeginShaderDiscovery()) return;
+  shader_discovery_resolves_ << fmt::format(
+      "{{\"frame\":{},\"after_draw\":{},\"address\":{},\"length\":{},\"base\":{},"
+      "\"pitch\":{},\"format\":{},\"sample_select\":{},\"dest_info\":{},"
+      "\"untile_band\":{},\"resolve_key\":\"{:08X}\","
+      "\"rect\":[{},{},{},{}],\"sources\":[",
+      frame_, shader_discovery_draw_index_, address, length, plan.dest_base, plan.dest_pitch,
+      uint32_t(plan.info.copy_dest_info.copy_dest_format), plan.sample_select, plan.dest_info,
+      untile_band,
+      plan.resolve_key.Pack(), plan.x0, plan.y0, plan.x1, plan.y1);
+  bool first = true;
+  for (const auto& source : plan.sources) {
+    shader_discovery_resolves_ << fmt::format(
+        "{}{{\"key\":\"{:08X}\",\"rect\":[{},{},{},{}]}}", first ? "" : ",",
+        source.surface->key.Pack(), source.rect.left, source.rect.top, source.rect.right,
+        source.rect.bottom);
+    first = false;
+  }
+  shader_discovery_resolves_ << "]}\n";
+}
+
 void Fh1NativeExecutor::BeginDrawRendering() {
   // Pending clears of the draw's surfaces are folded into its rendering.
   Surface* bound[1 + xenos::kMaxColorRenderTargets] = {};
@@ -2361,6 +2702,13 @@ void Fh1NativeExecutor::BeginDrawRendering() {
     attachment.resolveMode = VK_RESOLVE_MODE_NONE;
     attachment.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
     attachment.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+    {
+      static const int32_t debug_ops = REXCVAR_GET(fh1_debug_attachment_ops);
+      if (debug_ops & 1) attachment.loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+      if (((debug_ops & 2) && surface->samples > 1) || ((debug_ops & 4) && !i)) {
+        attachment.storeOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+      }
+    }
     if (i) color_count = i;
     width = std::min(width, surface->width * scale_);
     height = std::min(height, surface->image_height * scale_);
@@ -2402,20 +2750,41 @@ void Fh1NativeExecutor::BeginDrawRendering() {
   }
   if (clears) FoldPendingClears(bound, clear_width, clear_height, colors, &depth, true);
   rendering_id_ = id;
-  if (gpu_query_pool_ != VK_NULL_HANDLE) {
+  const auto& skip_renderings = REXCVAR_GET(fh1_debug_skip_renderings);
+  if (gpu_query_pool_ != VK_NULL_HANDLE || !skip_renderings.empty()) {
     std::string label;
     for (uint32_t i = 0; i < 1 + xenos::kMaxColorRenderTargets; ++i) {
       if (bound_bits_ & (1u << i)) label += (label.empty() ? "" : "+") + pending_keys_[i].Describe();
     }
     if (label.empty()) label = "none";
-    GpuMarkRendering(GpuLabel(label));
+    debug_skip_rendering_ = !skip_renderings.empty() &&
+        ("," + skip_renderings + ",").find("," + label + ",") != std::string::npos;
+    if (gpu_query_pool_ != VK_NULL_HANDLE) GpuMarkRendering(GpuLabel(label));
   }
+  if (vis_frame_) VisMarkRendering();
   command_processor_.SubmitBarriersAndBeginFh1Rendering(info, id);
   if (clears) FoldPendingClears(bound, clear_width, clear_height, nullptr, nullptr, false);
 }
 
+bool Fh1NativeExecutor::DebugSkipRenderingDraw(const Fh1DrawInfo& draw) {
+  if (!debug_skip_rendering_ || !REXCVAR_GET(fh1_debug_skip_rendering_draws)) return false;
+  const uint64_t shader = REXCVAR_GET(fh1_debug_skip_pixel_shader);
+  if (shader && (!draw.pixel_shader || draw.pixel_shader->ucode_data_hash() != shader)) return false;
+  if (draw.memexport || draw.occlusion_query_active) {
+    Count("debug_rendering_draw_preserved");
+    return false;
+  }
+  Count("debug_rendering_draw_skipped");
+  return true;
+}
+
 void Fh1NativeExecutor::NativeDrawIssued(const Fh1DrawInfo& draw) {
   if (!initialized_) return;
+  if (inspection_) {
+    for (uint32_t i = 0; i < 1 + xenos::kMaxColorRenderTargets; ++i) {
+      if (bound_bits_ & (1u << i)) ++inspection_draws_[pending_keys_[i].Pack()];
+    }
+  }
   pending_targets_valid_ = false;
   if (draw.occlusion_query_active) Count("draw_in_occlusion_query");
   ++draws_;
@@ -2705,6 +3074,10 @@ bool Fh1NativeExecutor::ResolveToMemory(const SourceRect& source, const SurfaceK
   constants[8] = image_row * scale_;
   constants[9] = image_endian;
   constants[10] = image2_view != VK_NULL_HANDLE ? image2_endian | (1u << 5) : 0u;
+  if (image_view != VK_NULL_HANDLE && resolve_textures_only_) {
+    constants[10] |= 1u << 6;
+    Count("debug_resolve_textures_only");
+  }
   if (const VkPipeline specialized = GetSpecializedResolvePipeline(
           image_view != VK_NULL_HANDLE, kind, msaa, constants)) {
     pipeline = specialized;
@@ -2721,9 +3094,24 @@ bool Fh1NativeExecutor::ResolveToMemory(const SourceRect& source, const SurfaceK
   command_processor_.BeginDebugLabel(image_view != VK_NULL_HANDLE ? "fh1 resolve and texture"
                                                                   : "fh1 resolve");
   // 16x16 groups, as fh1_native_resolve_memory.cs.hlsl's Vulkan variants.
-  if (!REXCVAR_GET(fh1_debug_skip_resolve_dispatches)) {
+  // FR-1 census: which kinds of resolve hold the pool.
+  const uint32_t rect_width = uint32_t(source.rect.right - source.rect.left);
+  const uint32_t resolve_class = (msaa ? 1u : 0u) | (depth ? 2u : 0u) |
+                                 (image_view != VK_NULL_HANDLE ? 4u : 0u) |
+                                 (rect_width >= surface.width ? 8u : 0u);
+  static constexpr const char* kClassNames[16] = {
+      "resolve_class_0",  "resolve_class_1",  "resolve_class_2",  "resolve_class_3",
+      "resolve_class_4",  "resolve_class_5",  "resolve_class_6",  "resolve_class_7",
+      "resolve_class_8",  "resolve_class_9",  "resolve_class_10", "resolve_class_11",
+      "resolve_class_12", "resolve_class_13", "resolve_class_14", "resolve_class_15"};
+  counters_.Count(kClassNames[resolve_class],
+                  rect_width * uint32_t(source.rect.bottom - source.rect.top));
+  if (!REXCVAR_GET(fh1_debug_skip_resolve_dispatches) &&
+      !((uint32_t(REXCVAR_GET(fh1_debug_skip_resolve_classes)) >> resolve_class) & 1)) {
     command_buffer.CmdVkDispatch((uint32_t(rect.right - rect.left) + 15) / 16,
                                  (uint32_t(rect.bottom - rect.top) + 15) / 16, 1);
+  } else {
+    Count("debug_resolve_dispatch_skipped");
   }
   command_processor_.EndDebugLabel();
   return true;
@@ -2863,7 +3251,68 @@ void Fh1NativeExecutor::QueueResolveReadback(uint32_t address, uint32_t length) 
   Count("resolve_readback_one_off");
 }
 
+void Fh1NativeExecutor::QueueDeferredReadback(uint32_t address, uint32_t length) {
+  const ui::vulkan::VulkanDevice* vulkan_device = command_processor_.GetVulkanDevice();
+  const auto& dfn = vulkan_device->functions();
+  const VkDevice device = vulkan_device->device();
+  if (length > kDeferredReadbackSize) return;
+  if (!deferred_readback_buffer_) {
+    void* mapped = nullptr;
+    if (!ui::vulkan::util::CreateDedicatedAllocationBuffer(
+            vulkan_device, kDeferredReadbackSize, VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+            ui::vulkan::util::MemoryPurpose::kReadback, deferred_readback_buffer_,
+            deferred_readback_memory_) ||
+        dfn.vkMapMemory(device, deferred_readback_memory_, 0, VK_WHOLE_SIZE, 0, &mapped) !=
+            VK_SUCCESS) {
+      return Skip("resolve_readback_deferred_buffer");
+    }
+    deferred_readback_mapped_ = static_cast<const uint8_t*>(mapped);
+  }
+  const VkDeviceSize size = (VkDeviceSize(length) + 255) & ~VkDeviceSize(255);
+  if (deferred_readback_next_ + size > kDeferredReadbackSize) deferred_readback_next_ = 0;
+  const VkDeviceSize offset = deferred_readback_next_;
+  // The ring is far larger than the copies in flight; if the GPU is that far
+  // behind, this frame's copy is dropped rather than waited for.
+  ApplyCompletedDeferredReadbacks();
+  for (const DeferredReadback& pending : deferred_readbacks_) {
+    if (pending.offset < offset + size && offset < pending.offset + pending.length) {
+      Count("resolve_readback_deferred_dropped");
+      return;
+    }
+  }
+  deferred_readback_next_ = offset + size;
+  config_.memory->Use(VulkanSharedMemory::Usage::kRead);
+  command_processor_.SubmitBarriers(true);
+  const VkBufferCopy region = {address, offset, length};
+  command_processor_.deferred_command_buffer().CmdVkCopyBuffer(
+      config_.memory->buffer(), deferred_readback_buffer_, 1, &region);
+  deferred_readbacks_.push_back(
+      {address, length, offset, command_processor_.GetCurrentSubmission()});
+  Count("resolve_readback_deferred");
+}
+
+void Fh1NativeExecutor::ApplyCompletedDeferredReadbacks() {
+  if (deferred_readbacks_.empty()) return;
+  const uint64_t completed = command_processor_.GetCompletedSubmission();
+  if (deferred_readbacks_.front().submission > completed) return;
+  const ui::vulkan::VulkanDevice* vulkan_device = command_processor_.GetVulkanDevice();
+  VkMappedMemoryRange range = {};
+  range.sType = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE;
+  range.memory = deferred_readback_memory_;
+  range.size = VK_WHOLE_SIZE;
+  vulkan_device->functions().vkInvalidateMappedMemoryRanges(vulkan_device->device(), 1, &range);
+  // In order: a later resolve over the same bytes wins, as on the GPU.
+  while (!deferred_readbacks_.empty() && deferred_readbacks_.front().submission <= completed) {
+    const DeferredReadback& pending = deferred_readbacks_.front();
+    config_.memory->CopyReadbackToGuest(pending.address,
+                                        deferred_readback_mapped_ + pending.offset,
+                                        pending.length);
+    deferred_readbacks_.pop_front();
+  }
+}
+
 void Fh1NativeExecutor::FlushResolveReadbacks() {
+  ApplyCompletedDeferredReadbacks();
   if (pending_readbacks_.empty()) return;
   command_processor_.Fh1AwaitAllQueueOperations();
   const ui::vulkan::VulkanDevice* vulkan_device = command_processor_.GetVulkanDevice();
@@ -2881,6 +3330,8 @@ void Fh1NativeExecutor::FlushResolveReadbacks() {
   }
   pending_readbacks_.clear();
   readback_used_ = 0;
+  // Everything has completed now, the deferred copies included.
+  ApplyCompletedDeferredReadbacks();
   Count("resolve_readback_flush");
 }
 
@@ -2924,20 +3375,27 @@ bool Fh1NativeExecutor::Resolve(uint32_t* written_address, uint32_t* written_len
       untile_height_ ? uint32_t(std::max(0, -int32_t(regs.Get<reg::PA_SC_WINDOW_OFFSET>()
                                                          .window_y_offset)))
                      : 0u;
-  if (untile_height_ && !untile_band) EndUntiledTiling();
   // UP-1.3: each predicated tile's resolve ends a band of the scene depth
   // (the window offset moves its screen rows to the top of EDRAM).
-  if (!untile_height_ && camera_tracking_enabled_ && camera_scene_depth_valid_) {
+  // Untiled, the scene is whole at its first tile's resolve, before the
+  // last band is copied down over it: the FR-3b occlusion grid reduces it
+  // there (the camera copy still waits for the HUD).
+  if (camera_tracking_enabled_ && camera_scene_depth_valid_ && (!untile_height_ || !untile_band)) {
     const auto depth_info = regs.Get<reg::RB_DEPTH_INFO>();
     const auto surface_info = regs.Get<reg::RB_SURFACE_INFO>();
     const uint32_t msaa = uint32_t(surface_info.msaa_samples);
     if (MakeDepthKey(depth_info.depth_base, Fh1PitchTiles(surface_info.surface_pitch, msaa),
                      msaa, depth_info.depth_format)
             .Pack() == camera_scene_depth_) {
-      SnapshotCameraDepth(uint32_t(
-          std::max(0, -int32_t(regs.Get<reg::PA_SC_WINDOW_OFFSET>().window_y_offset))));
+      if (untile_height_) {
+        ReduceOcclusionDepth();
+      } else {
+        SnapshotCameraDepth(uint32_t(
+            std::max(0, -int32_t(regs.Get<reg::PA_SC_WINDOW_OFFSET>().window_y_offset))));
+      }
     }
   }
+  if (untile_height_ && !untile_band) EndUntiledTiling();
   CopyPlan plan;
   if (!PlanCopy(plan)) {
     if (plan.empty) {
@@ -2949,6 +3407,7 @@ bool Fh1NativeExecutor::Resolve(uint32_t* written_address, uint32_t* written_len
     return false;
   }
   bool succeeded = true;
+  if (inspection_ && plan.copy) InspectResolve(plan, untile_band);
   const int32_t x0 = plan.x0, y0 = plan.y0, x1 = plan.x1, y1 = plan.y1;
   const Rect rect = {x0, y0, x1, y1};
   const uint32_t msaa = plan.msaa;
@@ -3039,6 +3498,8 @@ bool Fh1NativeExecutor::Resolve(uint32_t* written_address, uint32_t* written_len
         direct_resolve_conversion = direct_resolve_conversions_[0];
       }
     }
+    resolve_textures_only_ = REXCVAR_GET(fh1_debug_resolve_textures_only) &&
+                             extent_length > 4096;
     // Up to two textures, written by the resolve's own dispatch; any others
     // reload.
     VkImageView direct_resolve_view = VK_NULL_HANDLE, direct_resolve_view2 = VK_NULL_HANDLE;
@@ -3077,12 +3538,19 @@ bool Fh1NativeExecutor::Resolve(uint32_t* written_address, uint32_t* written_len
                                      .Pack())) {
         Count("resolve_through_alias");
       }
-      // The screen's shadow mask: 1x 8888 color at EDRAM tile 720, a 1280x720
-      // copy without clears (fh1_shadow_mask, read by a title hook).
+      // The screen's shadow mask: 1x 8888 color at EDRAM tile 720, pitch 16
+      // tiles, a copy of the whole scene without clears (fh1_shadow_mask, read
+      // by a title hook). 1280x720, or with set_fh1_scene_size the scene's
+      // width and its height rounded up to 16 rows (960x544).
+      const uint32_t scene_w =
+          command_processor_.fh1_scene_width() ? command_processor_.fh1_scene_width() : 1280;
+      const uint32_t scene_h = command_processor_.fh1_scene_width()
+                                   ? (command_processor_.fh1_scene_height() + 15) & ~15u
+                                   : 720;
       if (!plan.copying_depth && msaa == 0 && pitch_tiles == 16 &&
           color_info.color_base == 720 &&
           color_info.color_format == xenos::ColorRenderTargetFormat::k_8_8_8_8 && x0 == 0 &&
-          y0 == 0 && x1 == 1280 && y1 == 720 &&
+          y0 == 0 && x1 == scene_w && y1 == scene_h &&
           !regs.Get<reg::RB_COPY_CONTROL>().color_clear_enable) {
         command_processor_.set_fh1_shadow_mask(extent_start, extent_length);
       }
@@ -3107,15 +3575,40 @@ bool Fh1NativeExecutor::Resolve(uint32_t* written_address, uint32_t* written_len
         complete = false;
       }
     }
+    if (scene_copy_.base && !plan.copying_depth && x0 == 0 && y0 == 0 &&
+        plan.sources.size() == 1 && plan.sources[0].surface &&
+        plan.sources[0].surface->key.Pack() == plan.resolve_key.Pack()) {
+      Surface& surface = *plan.sources[0].surface;
+      const int32_t exp_bias = int32_t(int8_t((plan.dest_info >> 8) & 0xFF));
+      const uint32_t row_bytes = plan.dest_pitch * 4;
+      const uint32_t offset = resolve_info.copy_dest_base - scene_copy_.base;
+      if (surface.format == VK_FORMAT_R16G16B16A16_UNORM && scene_copy_.image &&
+          scene_copy_.layout && !offset) {
+        CopySceneForHost(surface, plan.sources[0].rect, scene_copy_.image, *scene_copy_.layout,
+                         0);
+        scene_copy_exp_bias_ = exp_bias;
+      } else if (surface.format == VK_FORMAT_R16G16B16A16_SFLOAT && scene_copy_.band_image &&
+                 scene_copy_.band_layout && (plan.dest_info & 7u) == 1u && row_bytes &&
+                 resolve_info.copy_dest_base >= scene_copy_.base && offset % row_bytes == 0 &&
+                 (offset / row_bytes) % 32 == 0 &&
+                 offset / row_bytes * scale_ < scene_copy_.height) {
+        // A band: its rows of the texture are 32-row aligned, so its offset
+        // is whole rows in the tiled layout too.
+        CopySceneForHost(surface, plan.sources[0].rect, scene_copy_.band_image,
+                         *scene_copy_.band_layout, offset / row_bytes * scale_);
+        scene_band_exp_bias_ = exp_bias;
+      }
+    }
     // One-off captures the CPU reads also need the guest layout at scale:
     // resolved again unscaled into the guest memory copy, from each guest
-    // pixel's first host pixel, and read back. So are small resolves, without
-    // the readback: the 32x32 scene luminance the auto exposure samples is
+    // pixel's first host pixel, and read back. Small resolves also need an
+    // unscaled copy: the 32x32 scene luminance the auto exposure samples is
     // also read at guest size, and stale there it pins the exposure at its
     // daytime limit, overexposing the screen until about noon (#444).
     constexpr uint32_t kUnscaledCopyMaxLength = 4096;
     const bool one_off =
         scale_ > 1 && written_address && IsOneOffResolve(extent_start, extent_length);
+    bool unscaled_copy_complete = scale_ == 1 && complete;
     if (scale_ > 1 && written_address &&
         (one_off || extent_length <= kUnscaledCopyMaxLength)) {
       config_.memory->RequestRange(extent_start, extent_length);
@@ -3136,6 +3629,15 @@ bool Fh1NativeExecutor::Resolve(uint32_t* written_address, uint32_t* written_len
             range, true);
       }
       if (unscaled_complete && one_off) QueueResolveReadback(extent_start, extent_length);
+      unscaled_copy_complete = complete && unscaled_complete;
+    }
+    // GPU validity tracking preserves this resolve, but CPU exposure reads
+    // still need its bytes in guest RAM (seen at lr 830A4880 on Apple silicon).
+    if (written_address && unscaled_copy_complete && extent_length &&
+        extent_length <= kUnscaledCopyMaxLength &&
+        plan.info.copy_dest_info.copy_dest_format == xenos::ColorFormat::k_32_FLOAT &&
+        REXCVAR_GET(fh1_readback_small_float_resolves)) {
+      QueueDeferredReadback(extent_start, extent_length);
     }
     // Invalidates textures over the range (and marks it scaled at scale).
     config_.textures->MarkRangeAsResolved(extent_start, extent_length);
@@ -3169,6 +3671,7 @@ bool Fh1NativeExecutor::Resolve(uint32_t* written_address, uint32_t* written_len
     if (written_address) *written_address = extent_start;
     if (written_length) *written_length = extent_length;
     if (complete) {
+      DiscoverShaderResolve(plan, extent_start, extent_length, untile_band);
       ++resolves_;
       Count(plan.sources.size() > 1 ? "resolve_multi_owner" : "resolve_single_owner");
     }
@@ -3179,8 +3682,16 @@ bool Fh1NativeExecutor::Resolve(uint32_t* written_address, uint32_t* written_len
   // ownership of the cleared tiles.
   const uint32_t msaa_x_log2 = uint32_t(msaa >= uint32_t(xenos::MsaaSamples::k4X));
   const uint32_t msaa_y_log2 = uint32_t(msaa >= uint32_t(xenos::MsaaSamples::k2X));
-  auto clear = [&](const SurfaceKey& key, uint32_t value, uint32_t value_lo) {
-    Surface* surface = GetOrCreateSurface(key, std::max(uint32_t(y1), 1u));
+  auto clear = [&](SurfaceKey key, uint32_t value, uint32_t value_lo) {
+    const auto window = regs.Get<reg::PA_SC_WINDOW_OFFSET>();
+    const bool shared = REXCVAR_GET(fh1_shared_depth_alias) &&
+        !single_sample_msaa_ && !two_sample_msaa_ &&
+        (!untile_height_ || (!window.window_x_offset && !window.window_y_offset)) && key.is_depth &&
+        key.base_tiles == 0 && key.pitch_tiles == 16 &&
+        key.msaa == uint32_t(xenos::MsaaSamples::k4X) &&
+        key.format == uint32_t(xenos::DepthRenderTargetFormat::kD24FS8);
+    if (shared) key.msaa = uint32_t(xenos::MsaaSamples::k1X);
+    Surface* surface = GetOrCreateSurface(key, std::max(uint32_t(y1), 1u) * (shared ? 2u : 1u));
     if (!surface) return Skip("resolve_clear_surface");
     const uint32_t is_64bpp = key.Is64bpp() ? 1 : 0;
     const uint32_t tile_width = (xenos::kEdramTileWidthSamples >> msaa_x_log2) >> is_64bpp;
@@ -3220,6 +3731,9 @@ bool Fh1NativeExecutor::Resolve(uint32_t* written_address, uint32_t* written_len
     }
     FlushTransfers();
     Rect clear_rect = rect;
+    if (shared) {
+      clear_rect = {rect.left * 2, rect.top * 2, rect.right * 2, rect.bottom * 2};
+    }
     if (untile_band) {
       clear_rect.top += int32_t(untile_band);
       clear_rect.bottom += int32_t(untile_band);
@@ -3241,6 +3755,8 @@ bool Fh1NativeExecutor::Resolve(uint32_t* written_address, uint32_t* written_len
 }
 
 void Fh1NativeExecutor::OnSwap(uint64_t frame) {
+  if (inspection_) FinishInspection(frame);
+  BeginInspection();
   hud_snapshot_ready_ = hud_snapshot_taken_;
   hud_snapshot_taken_ = false;
   hud_scene_base_ = UINT32_MAX;
@@ -3249,10 +3765,30 @@ void Fh1NativeExecutor::OnSwap(uint64_t frame) {
   FinishCameraFrame();
   AdvanceJitter();
   if (!initialized_) return;
+  UpdateOcclusionGrid();
+  ApplyCompletedDeferredReadbacks();
   ReleaseRetiredImages(false);
   UpdateCoarseShading();
   GpuDrain();
+  if (vis_query_pool_ != VK_NULL_HANDLE) {
+    if (vis_frame_) {
+      vis_frame_ = false;
+      vis_pending_ = vis_reset_;
+      vis_submission_ = command_processor_.GetCurrentSubmission();
+      vis_retries_ = 0;
+    }
+    VisDrain();
+    vis_ordinals_.clear();
+    if (!vis_pending_ && frame % uint64_t(REXCVAR_GET(fh1_visibility_census)) == 0) {
+      vis_frame_ = true;
+      vis_reset_ = false;
+      vis_label_ = UINT32_MAX;
+      vis_draws_.clear();
+    }
+  }
   frame_ = frame;
+  PERF_counter_set(kFh1TransferSpecializationEntries, specialized_transfer_pipelines_);
+  PERF_counter_set(kFh1ResolveSpecializationEntries, specialized_resolve_pipelines_.size());
   if (frame % uint64_t(REXCVAR_GET(fh1_native_stats_frames)) == 0) LogStats(frame);
 }
 
@@ -3362,6 +3898,42 @@ void Fh1NativeExecutor::MaybeSnapshotBeforeHud(const Fh1DrawInfo& draw) {
   Count("hud_snapshot");
 }
 
+void Fh1NativeExecutor::CopySceneForHost(Surface& surface, const Rect& rect, VkImage dest,
+                                          VkImageLayout& layout, uint32_t dest_row) {
+  if (surface.samples != 1) {
+    Count("scene_copy_samples");
+    return;
+  }
+  const uint32_t width = std::min(uint32_t(rect.right - rect.left) * scale_, scene_copy_.width);
+  const uint32_t height =
+      std::min(uint32_t(rect.bottom - rect.top) * scale_, scene_copy_.height - dest_row);
+  if (!width || !height) return;
+  Transition(surface, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_PIPELINE_STAGE_TRANSFER_BIT,
+             VK_ACCESS_TRANSFER_READ_BIT);
+  const VkImageSubresourceRange range = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+  command_processor_.PushImageMemoryBarrier(
+      dest, range, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+      VK_ACCESS_SHADER_READ_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, layout,
+      VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+  command_processor_.SubmitBarriers(true);
+  VkImageCopy region = {};
+  region.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+  region.dstSubresource = region.srcSubresource;
+  region.srcOffset = {int32_t(uint32_t(rect.left) * scale_), int32_t(uint32_t(rect.top) * scale_),
+                      0};
+  region.dstOffset = {0, int32_t(dest_row), 0};
+  region.extent = {width, height, 1};
+  command_processor_.deferred_command_buffer().CmdVkCopyImage(
+      surface.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, dest,
+      VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, region);
+  command_processor_.PushImageMemoryBarrier(
+      dest, range, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+      VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+      VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+  layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+  Count(dest == scene_copy_.band_image ? "scene_band_copy" : "scene_copy");
+}
+
 VkImageView Fh1NativeExecutor::TakeHudSnapshot(uint32_t width, uint32_t height) {
   const bool ready = hud_snapshot_ready_;
   hud_snapshot_ready_ = false;
@@ -3390,6 +3962,14 @@ void Fh1NativeExecutor::LogStats(uint64_t frame) {
       "stats={{{}}}",
       frame, draws_, resolves_, surfaces_.size(), counters_.FormatSkips(),
       counters_.FormatStats());
+  {
+    uint64_t tested = 0, culled = 0;
+    rex::system::TakeFh1OcclusionCounts(tested, culled);
+    if (tested) {
+      REXGPU_INFO("FH1 occlusion culling: tested={} culled={} ({:.1f} %)", tested, culled,
+                  100.0 * double(culled) / double(tested));
+    }
+  }
   if (gpu_frames_) {
     const double tick_ns = command_processor_.GetVulkanDevice()->properties().timestampPeriod;
     const double scale = tick_ns / 1e6 / double(gpu_frames_);
@@ -3536,6 +4116,148 @@ void Fh1NativeExecutor::GpuRenderingEnded(const char* ender) {
   GpuEnd(GpuPhase(kGpuPhases + gpu_rendering_label_), gpu_rendering_begin_);
   gpu_rendering_label_ = UINT32_MAX;
   gpu_rendering_begin_ = UINT32_MAX;
+}
+
+void Fh1NativeExecutor::VisMarkRendering() {
+  // Outside rendering: the queries are reset once, before the frame's first
+  // draw rendering; draws before it are not counted.
+  if (!vis_reset_) {
+    command_processor_.EndRenderPass();
+    command_processor_.deferred_command_buffer().CmdVkResetQueryPool(vis_query_pool_, 0,
+                                                                     kVisQueries);
+    vis_reset_ = true;
+  }
+  std::string label;
+  for (uint32_t i = 0; i < 1 + xenos::kMaxColorRenderTargets; ++i) {
+    if (bound_bits_ & (1u << i)) label += (label.empty() ? "" : "+") + pending_keys_[i].Describe();
+  }
+  if (label.empty()) label = "none";
+  auto [it, inserted] = vis_label_ids_.try_emplace(label, uint32_t(vis_labels_.size()));
+  if (inserted) {
+    vis_labels_.push_back(label);
+    vis_totals_.emplace_back();
+  }
+  vis_label_ = it->second;
+}
+
+bool Fh1NativeExecutor::VisOracleSkip(uint64_t key) {
+  const uint64_t ordinal = vis_ordinals_[key]++;
+  vis_key_ = key ^ (ordinal + 1) * 0x9E3779B97F4A7C15ull;
+  ++vis_oracle_draws_;
+  if (vis_frame_ || !REXCVAR_GET(fh1_visibility_oracle_skip)) return false;
+  const auto it = vis_oracle_.find(vis_key_);
+  if (it == vis_oracle_.end() || !(it->second & 1) ||
+      (REXCVAR_GET(fh1_visibility_oracle_late_only) && !(it->second & 2))) {
+    return false;
+  }
+  ++vis_oracle_skips_;
+  return true;
+}
+
+bool Fh1NativeExecutor::VisNoDepth() const {
+  return vis_frame_ && REXCVAR_GET(fh1_visibility_census_no_depth);
+}
+
+uint32_t Fh1NativeExecutor::VisBegin(const Fh1DrawInfo& draw, reg::RB_DEPTHCONTROL depth,
+                                     uint32_t vertex_count) {
+  if (!vis_frame_ || !vis_reset_ || vis_label_ == UINT32_MAX) return UINT32_MAX;
+  // Queries of one type cannot nest: the title's own query owns the pool.
+  if (draw.occlusion_query_active || vis_draws_.size() >= kVisQueries) {
+    ++vis_skipped_;
+    return UINT32_MAX;
+  }
+  uint32_t kind = 3;
+  if (depth.z_enable && depth.zfunc != xenos::CompareFunction::kAlways) {
+    const Shader* pixel = draw.pixel_shader;
+    const bool late =
+        pixel && (!pixel->implicit_early_z_write_allowed() ||
+                  (pixel->writes_color_target(0) &&
+                   draw_util::DoesCoverageDependOnAlpha(register_file_.Get<reg::RB_COLORCONTROL>())));
+    kind = depth.z_write_enable ? (late ? 1 : 0) : 2;
+  }
+  const uint32_t query = uint32_t(vis_draws_.size());
+  vis_draws_.push_back({vis_key_, vis_label_, vertex_count, kind});
+  command_processor_.deferred_command_buffer().CmdVkBeginQuery(vis_query_pool_, query, 0);
+  return query;
+}
+
+void Fh1NativeExecutor::VisEnd(uint32_t query) {
+  if (query == UINT32_MAX) return;
+  command_processor_.deferred_command_buffer().CmdVkEndQuery(vis_query_pool_, query);
+}
+
+void Fh1NativeExecutor::VisDrain() {
+  if (!vis_pending_ || command_processor_.GetCompletedSubmission() < vis_submission_) return;
+  const ui::vulkan::VulkanDevice* vulkan_device = command_processor_.GetVulkanDevice();
+  std::vector<uint64_t> results(vis_draws_.size() * 2);
+  if (!vis_draws_.empty()) {
+    const VkResult result = vulkan_device->functions().vkGetQueryPoolResults(
+        vulkan_device->device(), vis_query_pool_, 0, uint32_t(vis_draws_.size()),
+        results.size() * sizeof(uint64_t), results.data(), 2 * sizeof(uint64_t),
+        VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WITH_AVAILABILITY_BIT);
+    bool unavailable = result != VK_SUCCESS && result != VK_NOT_READY;
+    for (size_t i = 0; i < vis_draws_.size() && !unavailable; ++i) {
+      unavailable = !results[i * 2 + 1];
+    }
+    if (unavailable && vis_retries_++ < 8) return;
+    if (unavailable) {
+      REXGPU_WARN("FH1 native executor (Vulkan): visibility census frame dropped");
+      vis_pending_ = false;
+      return;
+    }
+  }
+  vis_pending_ = false;
+  for (size_t i = 0; i < vis_draws_.size(); ++i) {
+    const VisDraw& draw = vis_draws_[i];
+    const uint64_t samples = results[i * 2];
+    uint64_t* v = vis_totals_[draw.label].v[draw.kind];
+    v[0] += 1;
+    v[1] += samples == 0;
+    v[2] += samples < 64;
+    v[3] += draw.vertices;
+    v[4] += samples == 0 ? draw.vertices : 0;
+    vis_oracle_[draw.key] = uint8_t(samples == 0) | uint8_t(draw.kind == 1) << 1;
+  }
+  if (vis_oracle_.size() > 1000000) vis_oracle_.clear();
+  if (++vis_frames_ % 10) return;
+  // Cumulative, by label and kind, the busiest renderings first.
+  std::vector<std::pair<uint64_t, uint32_t>> order;
+  uint64_t all[5] = {};
+  for (uint32_t label = 0; label < vis_totals_.size(); ++label) {
+    uint64_t draws = 0;
+    for (const auto& kind : vis_totals_[label].v) {
+      draws += kind[0];
+      for (int i = 0; i < 5; ++i) all[i] += kind[i];
+    }
+    order.emplace_back(draws, label);
+  }
+  std::sort(order.begin(), order.end(), std::greater<>());
+  const double frames = double(vis_frames_);
+  const auto share = [](uint64_t part, uint64_t whole) {
+    return 100.0 * double(part) / double(std::max<uint64_t>(whole, 1));
+  };
+  REXGPU_INFO(
+      "FH1 visibility census over {} frames: {:.0f} draws a frame, {:.1f} % pass no samples "
+      "({:.1f} % of vertices), {:.1f} % under 64; {} skipped",
+      vis_frames_, double(all[0]) / frames, share(all[1], all[0]), share(all[4], all[3]),
+      share(all[2], all[0]), vis_skipped_);
+  REXGPU_INFO("FH1 visibility oracle: {} of {} draws dropped since the last report",
+              vis_oracle_skips_, vis_oracle_draws_);
+  vis_oracle_skips_ = 0;
+  vis_oracle_draws_ = 0;
+  static const char* const kKinds[] = {"z-write", "z-write-late", "z-test", "no-z"};
+  for (size_t i = 0; i < order.size() && i < 12; ++i) {
+    const VisTotals& totals = vis_totals_[order[i].second];
+    for (uint32_t kind = 0; kind < kVisKinds; ++kind) {
+      const uint64_t* v = totals.v[kind];
+      if (!v[0]) continue;
+      REXGPU_INFO(
+          "FH1 visibility census {} {}: {:.1f} draws a frame, hidden {:.1f} % (vertices "
+          "{:.1f} % of {:.0f} a frame), under 64 samples {:.1f} %",
+          vis_labels_[order[i].second], kKinds[kind], double(v[0]) / frames, share(v[1], v[0]),
+          share(v[4], v[3]), double(v[3]) / frames, share(v[2], v[0]));
+    }
+  }
 }
 
 void Fh1NativeExecutor::GpuEndFrame() {

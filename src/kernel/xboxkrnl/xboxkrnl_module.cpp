@@ -20,6 +20,8 @@
 #include <fmt/format.h>
 
 #include <rex/chrono/clock.h>
+#include <rex/session_probe.h>
+#include <rex/cs_scheduler.h>
 #include <rex/cvar.h>
 #include <rex/dbg.h>
 #include <rex/kernel/xboxkrnl/cert_monitor.h>
@@ -199,13 +201,23 @@ XboxkrnlModule::XboxkrnlModule(Runtime* emulator, KernelState* kernel_state)
   memory::store_and_swap<uint32_t>(lpKeTimeStampBundle + 16,
                                    chrono::Clock::QueryGuestUptimeMillis());
   memory::store_and_swap<uint32_t>(lpKeTimeStampBundle + 20, 0);
-  timestamp_timer_ = rex::thread::HighResolutionTimer::CreateRepeating(
-      std::chrono::milliseconds(std::clamp(REXCVAR_GET(kernel_timestamp_interval_ms), 1, 50)),
-      [lpKeTimeStampBundle]() {
-        REX_SYS_COUNT(rex::syscount::kTimestampTick, 1);
-        memory::store_and_swap<uint32_t>(lpKeTimeStampBundle + 16,
-                                         chrono::Clock::QueryGuestUptimeMillis());
-      });
+  if (cs_scheduler::Enabled()) {
+    cs_scheduler::SetTimestampWriter([lpKeTimeStampBundle](uint64_t ms) {
+      memory::store_and_swap<uint32_t>(lpKeTimeStampBundle + 16, uint32_t(ms));
+    });
+  } else {
+    timestamp_timer_ = rex::thread::HighResolutionTimer::CreateRepeating(
+        std::chrono::milliseconds(std::clamp(REXCVAR_GET(kernel_timestamp_interval_ms), 1, 50)),
+        [lpKeTimeStampBundle]() {
+          REX_SYS_COUNT(rex::syscount::kTimestampTick, 1);
+          if (session_probe::Enabled()) {
+            session_probe::SetHostRole(1);
+            session_probe::Delivery(session_probe::Kind::kTimestampDelivery, 0, 0);
+          }
+          memory::store_and_swap<uint32_t>(lpKeTimeStampBundle + 16,
+                                           chrono::Clock::QueryGuestUptimeMillis());
+        });
+  }
 
   // Wire kernel object type variables to KernelGuestGlobals.
   // KernelGuestGlobals is allocated in KernelState ctor, which runs before this.

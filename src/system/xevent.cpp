@@ -13,6 +13,7 @@
 #include <rex/stream.h>
 #include <rex/sys_counters.h>
 #include <rex/system/xevent.h>
+#include <rex/session_probe.h>
 
 namespace rex::system {
 
@@ -76,21 +77,25 @@ void XEvent::Query(uint32_t* out_type, uint32_t* out_state) {
 
 int32_t XEvent::Set(uint32_t priority_increment, bool wait) {
   REX_SYS_CENSUS(rex::syscount::kCensusEventSet, 1);
+  if (session_probe::Enabled()) session_probe::Scalar(session_probe::Kind::kSignal, session_probe::ObjectKey(this), 1);
   event_->Set();
   return 1;
 }
 
 int32_t XEvent::Pulse(uint32_t priority_increment, bool wait) {
+  if (session_probe::Enabled()) session_probe::Scalar(session_probe::Kind::kSignal, session_probe::ObjectKey(this), 2);
   event_->Pulse();
   return 1;
 }
 
 int32_t XEvent::Reset() {
+  if (session_probe::Enabled()) session_probe::Scalar(session_probe::Kind::kSignal, session_probe::ObjectKey(this), 3);
   event_->Reset();
   return 1;
 }
 
 void XEvent::Clear() {
+  if (session_probe::Enabled()) session_probe::Scalar(session_probe::Kind::kSignal, session_probe::ObjectKey(this), 4);
   event_->Reset();
 }
 

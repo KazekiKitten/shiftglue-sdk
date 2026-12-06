@@ -12,6 +12,7 @@ add_library(rexcore OBJECT
     filesystem.cpp
     filesystem_wildcard.cpp
     hash.cpp
+    huge_page_code.cpp
     logging.cpp
     memory.cpp
     mutex.cpp
@@ -24,6 +25,11 @@ add_library(rexcore OBJECT
     vec128.cpp
 )
 add_library(rex::core ALIAS rexcore)
+
+if(REXGLUE_ENABLE_CS_PROBES)
+    target_sources(rexcore PRIVATE session_probe.cpp cs_scheduler.cpp)
+    target_compile_definitions(rexcore PUBLIC REXGLUE_ENABLE_CS_PROBES=1)
+endif()
 
 if(APPLE)
     # Apple's libc++ still gates std::jthread/std::stop_token behind the
@@ -151,6 +157,9 @@ target_link_libraries(rexcore
 
 if(REXGLUE_USE_D3D12)
     target_compile_definitions(rexcore PUBLIC REX_HAS_D3D12=1)
+endif()
+if(REXGLUE_USE_D3D11)
+    target_compile_definitions(rexcore PUBLIC REX_HAS_D3D11=1)
 endif()
 if(REXGLUE_USE_VULKAN)
     target_compile_definitions(rexcore PUBLIC REX_HAS_VULKAN=1)

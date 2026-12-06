@@ -19,6 +19,10 @@ project(ReXGlue
 # Build Options
 #==========================================================
 option(REXGLUE_BUILD_TESTS       "Build PPC instruction and unit tests" OFF)
+option(REXGLUE_ENABLE_CS_PROBES "Compile clean-slate session and fence experiments" OFF)
+if(REXGLUE_ENABLE_CS_PROBES)
+    add_compile_definitions(REXGLUE_ENABLE_CS_PROBES=1)
+endif()
 option(REXGLUE_ENABLE_SANITIZERS "Enable UndefinedBehaviorSanitizer" OFF)
 option(REXGLUE_ENABLE_FIDELITYFX "Enable optional AMD FidelityFX integration (experimental)" OFF)
 option(REXGLUE_ENABLE_TRACY                "Enable Tracy profiler integration" ON)
@@ -38,8 +42,12 @@ endif()
 if(WIN32)
     option(REXGLUE_USE_D3D12  "Enable D3D12 graphics backend" ON)
     option(REXGLUE_USE_VULKAN "Enable Vulkan graphics backend" OFF)
+    # Direct3D 11 at feature level 11_0, for GPUs without Vulkan 1.3 or a
+    # usable Direct3D 12 driver. Translates shaders at runtime to SM 5.0.
+    option(REXGLUE_USE_D3D11  "Enable D3D11 graphics backend" ON)
 else()
     set(REXGLUE_USE_D3D12 OFF)
+    set(REXGLUE_USE_D3D11 OFF)
     option(REXGLUE_USE_VULKAN "Enable Vulkan graphics backend" ON)
 endif()
 

@@ -18,12 +18,14 @@
 #include <cstring>
 #include <deque>
 #include <filesystem>
+#include <map>
 #include <functional>
 #include <memory>
 #include <mutex>
 #include <queue>
 #include <set>
 #include <thread>
+#include <tuple>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -48,6 +50,26 @@ class VulkanCommandProcessor;
 
 // TODO(Triang3l): Create a common base for both the Vulkan and the Direct3D
 // implementations.
+// Shader translations kept across live renderer rebuilds, by draw resolution
+// scale (baked into the SPIR-V): a rebuild back to a scale used before loads
+// them as precompiled binaries instead of translating them again. Filled
+// from the outgoing pipeline cache at a rebuild only, so it costs nothing
+// until the scale changes.
+class VulkanRetainedTranslations {
+ public:
+  struct Entry {
+    std::vector<uint8_t> binary;
+    std::vector<SpirvShader::TextureBinding> texture_bindings;
+    std::vector<SpirvShader::SamplerBinding> sampler_bindings;
+    uint32_t used_texture_mask = 0;
+  };
+  // Scale x, scale y, shader type, ucode hash, modification.
+  using Key = std::tuple<uint32_t, uint32_t, uint32_t, uint64_t, uint64_t>;
+  std::mutex mutex;
+  std::map<Key, Entry> entries;
+  size_t bytes = 0;
+};
+
 class VulkanPipelineCache {
  public:
   static constexpr size_t kLayoutUIDEmpty = 0;
@@ -105,6 +127,21 @@ class VulkanPipelineCache {
   VkPipelineCache UsePersistentVkPipelineCache() {
     vk_pipeline_cache_creations_.fetch_add(1, std::memory_order_relaxed);
     return vk_pipeline_cache_;
+  }
+  // A live rebuild (draw resolution scale) hands the driver's pipeline cache
+  // from the old pipeline cache to the new one, so tens of megabytes are not
+  // saved and read back between frames. Release closes the shader storage and
+  // returns the cache (or null) and whether it holds unsaved pipelines; Adopt,
+  // before InitializeShaderStorage, makes the next load take it instead of
+  // the file.
+  VkPipelineCache ReleasePersistentVkPipelineCache(bool& unsaved);
+  // Adds this cache's translations to the store (for its draw resolution
+  // scale); the next caches take theirs from it (UseRetainedTranslations).
+  void RetainTranslations(VulkanRetainedTranslations& store);
+  void UseRetainedTranslations(VulkanRetainedTranslations* store) { retained_translations_ = store; }
+  void AdoptPersistentVkPipelineCache(VkPipelineCache cache, bool unsaved) {
+    adopted_vk_pipeline_cache_ = cache;
+    adopted_vk_pipeline_cache_unsaved_ = unsaved;
   }
 
   bool ConfigurePipeline(
@@ -222,12 +259,13 @@ class VulkanPipelineCache {
     xenos::StencilOp stencil_back_depth_fail_op : 3;     // 6
     xenos::CompareFunction stencil_back_compare_op : 3;  // 9
     uint32_t sample_rate_shading : 1;                    // 10
+    uint32_t inspection_view : 2;
 
     // Filled only for the attachments present in the render pass object.
     PipelineRenderTarget render_targets[xenos::kMaxColorRenderTargets];
 
     // Including all the padding, for a stable hash.
-    static constexpr uint32_t kVersion = 0x20260228;
+    static constexpr uint32_t kVersion = 0x20261018;
     PipelineDescription() {
       Reset();
     }
@@ -271,13 +309,17 @@ class VulkanPipelineCache {
     // destroyed by it while the pipeline cache is active.
     std::atomic<const PipelineLayoutProvider*> pipeline_layout{nullptr};
     std::atomic<bool> is_placeholder{false};
+    // A texture-sign variant's pipeline without the specialization, drawn
+    // with while the variant is built (vulkan_signs_generic_fallback).
+    const Pipeline* generic = nullptr;
     Pipeline() = default;
     Pipeline(const PipelineLayoutProvider* pipeline_layout_provider)
         : pipeline_layout(pipeline_layout_provider) {}
     Pipeline(const Pipeline& other)
         : pipeline(other.pipeline.load(std::memory_order_acquire)),
           pipeline_layout(other.pipeline_layout.load(std::memory_order_acquire)),
-          is_placeholder(other.is_placeholder.load(std::memory_order_acquire)) {}
+          is_placeholder(other.is_placeholder.load(std::memory_order_acquire)),
+          generic(other.generic) {}
     Pipeline& operator=(const Pipeline& other) {
       if (this == &other) {
         return *this;
@@ -287,9 +329,16 @@ class VulkanPipelineCache {
                             std::memory_order_release);
       is_placeholder.store(other.is_placeholder.load(std::memory_order_acquire),
                            std::memory_order_release);
+      generic = other.generic;
       return *this;
     }
   };
+
+  static bool IsBuilt(const Pipeline* pipeline);
+  void LoadAotPipelines(const std::filesystem::path& path,
+                        std::vector<PipelineStoredDescription>& descriptions,
+                        std::set<std::pair<uint64_t, uint64_t>>& translations_needed);
+  const Pipeline* FindSignsGenericFallback(const PipelineDescription& description) const;
 
   // Description that can be passed from the command processor thread to the
   // creation threads, with everything needed from caches pre-looked-up.
@@ -419,7 +468,8 @@ class VulkanPipelineCache {
   bool EnsurePipelineCreated(const PipelineCreationArguments& creation_arguments,
                              VkShaderModule fragment_shader_override = VK_NULL_HANDLE);
   void CreationThread(size_t thread_index);
-  void StartBackgroundPrewarm(std::vector<PipelineCreationArguments> creations);
+  void StartBackgroundPrewarm(std::vector<PipelineCreationArguments> creations,
+                              int32_t threads);
   // Creates the stored pipeline at the index, or waits for the thread that
   // already is.
   void RunBackgroundPrewarmEntry(size_t index);
@@ -508,6 +558,8 @@ class VulkanPipelineCache {
   // shader interlock when no Xenos pixel shader provided.
   VkShaderModule depth_only_fragment_shader_ = VK_NULL_HANDLE;
   VkShaderModule placeholder_pixel_shader_ = VK_NULL_HANDLE;
+  VkShaderModule inspection_overdraw_shader_ = VK_NULL_HANDLE;
+  std::mutex inspection_shader_mutex_;
   // Depth-only shaders for float24 emulation when no Xenos pixel shader is
   // provided in host render target mode.
   VkShaderModule depth_float24_truncate_fragment_shader_ = VK_NULL_HANDLE;
@@ -553,6 +605,12 @@ class VulkanPipelineCache {
   // The GPU commands thread's view: the creation count of the last save it
   // requested (the save itself runs on the storage write thread).
   uint64_t vk_pipeline_cache_requested_creations_ = 0;
+  // Release/Adopt: set while ShutdownShaderStorage keeps the cache.
+  bool release_vk_pipeline_cache_ = false;
+  VulkanRetainedTranslations* retained_translations_ = nullptr;
+  std::atomic<uint64_t> retained_translation_hits_{0};
+  VkPipelineCache adopted_vk_pipeline_cache_ = VK_NULL_HANDLE;
+  bool adopted_vk_pipeline_cache_unsaved_ = false;
   void LoadVkPipelineCache();
   void SaveVkPipelineCache();
 

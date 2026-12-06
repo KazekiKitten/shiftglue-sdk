@@ -99,6 +99,7 @@ class VulkanDevice {
     VkDeviceSize nonCoherentAtomSize = 256;
 
     bool robustBufferAccess = false;
+    bool timelineSemaphore = false;
     bool fullDrawIndexUint32 = false;
     bool independentBlend = false;
     bool geometryShader = false;
@@ -114,6 +115,8 @@ class VulkanDevice {
     bool occlusionQueryPrecise = false;
     bool vertexPipelineStoresAndAtomics = false;
     bool fragmentStoresAndAtomics = false;
+    bool shaderStorageImageReadWithoutFormat = false;
+    bool shaderStorageImageWriteWithoutFormat = false;
     bool shaderClipDistance = false;
     bool shaderCullDistance = false;
     bool sparseBinding = false;
@@ -130,6 +133,10 @@ class VulkanDevice {
     // VK_EXT_scalar_block_layout (#222, promoted to 1.2)
 
     bool scalarBlockLayout = false;
+
+    // VK_KHR_vulkan_memory_model (#212, promoted to 1.2)
+
+    bool vulkanMemoryModel = false;
 
     // VK_KHR_portability_subset (#164)
 
@@ -191,6 +198,8 @@ class VulkanDevice {
     // rate, with vulkan_fragment_shading_rate.
 
     bool pipelineFragmentShadingRate = false;
+    // VK_EXT_image_compression_control (vulkan_image_compression_report).
+    bool imageCompressionControl = false;
 
     // Descriptor indexing (promoted to 1.2), for bindless textures
     // (RECORDER_PER_DRAW_BACKLOG PD-4). Enabled only on Vulkan 1.2+ devices.
@@ -205,6 +214,9 @@ class VulkanDevice {
     uint32_t maxPerStageDescriptorUpdateAfterBindSampledImages = 0;
     uint32_t maxPerStageDescriptorUpdateAfterBindSamplers = 0;
     uint32_t maxUpdateAfterBindDescriptorsInAllPools = 0;
+    // Vulkan 1.1 (maintenance3): descriptors one set layout may hold in all;
+    // 0 when not reported (1.0 devices).
+    uint32_t maxPerSetDescriptors = 0;
   };
 
   // Properties of the core API and enabled extensions, and enabled features.
@@ -244,10 +256,14 @@ class VulkanDevice {
     bool ext_KHR_present_wait = false;  // #249
     // The mastering levels of an HDR10 swapchain.
     bool ext_EXT_hdr_metadata = false;  // #106
+    // NVIDIA Reflex, with timelineSemaphore for its sleep.
+    bool ext_NV_low_latency2 = false;  // #506
     // Only with vulkan_pipeline_statistics.
     bool ext_KHR_pipeline_executable_properties = false;  // #270
     // Has optional features not implied by this being true.
     bool ext_KHR_fragment_shading_rate = false;  // #227
+    // Only with vulkan_image_compression_report.
+    bool ext_EXT_image_compression_control = false;  // #339
   };
 
   const Extensions& extensions() const { return extensions_; }
@@ -277,6 +293,8 @@ class VulkanDevice {
 #include <rex/ui/vulkan/functions/device_khr_present_wait.inc>
     // VK_EXT_hdr_metadata (#106)
 #include <rex/ui/vulkan/functions/device_ext_hdr_metadata.inc>
+    // VK_NV_low_latency2 (#506)
+#include <rex/ui/vulkan/functions/device_nv_low_latency2.inc>
     // VK_KHR_fragment_shading_rate (#227)
 #include <rex/ui/vulkan/functions/device_khr_fragment_shading_rate.inc>
 #undef XE_UI_VULKAN_FUNCTION_PROMOTED
@@ -284,6 +302,13 @@ class VulkanDevice {
   };
 
   const Functions& functions() const { return functions_; }
+
+  // vulkan_image_compression_report: logs, once per kind of image (what,
+  // format, usage, flags, single or several levels), whether the driver
+  // compresses it (Arm AFBC and similar), through
+  // VK_EXT_image_compression_control. Does nothing otherwise.
+  void ReportImageCompression(VkImage image, const VkImageCreateInfo& info,
+                              const char* what) const;
 
   // vkWaitForFences until the fences signal or the device fails. Waits a
   // second at a time: an Adreno 830 driver (Snapdragon 8 Elite) returns
@@ -384,6 +409,9 @@ class VulkanDevice {
   uint32_t queue_family_sparse_binding_ = UINT32_MAX;
 
   MemoryTypes memory_types_;
+
+  mutable std::mutex image_compression_reported_mutex_;
+  mutable std::vector<uint64_t> image_compression_reported_;
 };
 
 }  // namespace vulkan

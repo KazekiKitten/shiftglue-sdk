@@ -20,8 +20,10 @@
 #include <iterator>
 #include <string_view>
 #include <unordered_map>
+#include <unordered_set>
 
 #include <fmt/format.h>
+#include <fmt/ranges.h>
 #include <xxhash.h>
 
 #include <rex/cvar.h>
@@ -40,8 +42,11 @@
 #include <rex/memory.h>
 #include <rex/memory/ring_buffer.h>
 #include <rex/stream.h>
+#include <rex/session_probe.h>
+#include <rex/cs_scheduler.h>
 #include <rex/system/d3d_census.h>
 #include <rex/system/d3d_draw.h>
+#include <rex/system/d3d_program.h>
 #include <rex/system/gpu_write_signal.h>
 #include <rex/system/kernel_state.h>
 #include <rex/system/thread_state.h>
@@ -64,6 +69,22 @@ REXCVAR_DEFINE_INT32(gpu_trace_bins_vblank, -1, "GPU",
                      "resolves (-1: off)")
     .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
 REXCVAR_DEFINE_BOOL(vsync, true, "GPU", "Enable vertical sync");
+REXCVAR_DEFINE_BOOL(gpu_log_shader_sources, false, "GPU",
+                    "Diagnostics: log each guest shader the first time a session loads it, "
+                    "with its hash, guest address and the memory around it, to find where "
+                    "the title keeps or builds its shaders")
+    .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
+
+#if defined(REXGLUE_ENABLE_CS_PROBES)
+REXCVAR_DECLARE(bool, gpu_async_fence_probe);
+REXCVAR_DEFINE_BOOL(gpu_async_fence_completion, false, "GPU",
+                    "CS-0.4: publish guest fences and interrupts after GPU completion without a CPU wait")
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
+REXCVAR_DEFINE_BOOL(gpu_true_fence_completion, false, "GPU",
+                    "CS-0.4 probe: submit and await host GPU work before guest fence writes, "
+                    "scratch writebacks, command-stream interrupts and WAIT_FOR_IDLE")
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
+#endif
 // FH1's race polls through WAIT_REG_MEM about 1.5 ms per frame on the GPU
 // commands thread, its bottleneck; yielding first ends those waits sooner
 // (NP-9.3: race frames 16.76-16.92 against 17.05-17.23 ms mean over three
@@ -118,6 +139,18 @@ REXCVAR_DEFINE_BOOL(gpu_record_merge_constant_runs, true, "GPU",
                     "constant run over a gap of up to 16 registers (their current values) "
                     "instead of recording another run, so the recorder handles fewer runs")
     .lifecycle(rex::cvar::Lifecycle::kHotReload);
+REXCVAR_DEFINE_INT32(gpu_d3d_program, 0, "GPU",
+                     "NA-2.4 (issue #753): draw the command buffers the game marks as pilot "
+                     "lists from an owned draw program: the backend keeps each draw's derived "
+                     "state (shaders, primitive processing, translations, pipeline, viewport) "
+                     "and reuses it while the draw's state hash, shaders and draw words hold "
+                     "(0: off; 1: shadow, derive as usual and compare with the program; 2: "
+                     "performance, draw from the program; 3: baseline, record and count but "
+                     "derive as usual, for A/B runs; 4: timed only, the lists bracketed and "
+                     "timed but no program looked up, the reference for the complete cost). "
+                     "Read at each swap; Vulkan")
+    .range(0, 4)
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
 REXCVAR_DEFINE_BOOL(gpu_template_stats, false, "GPU",
                     "Diagnostics (DR-4.2): with gpu_record_thread, compare every draw's "
                     "signature (register state, shaders, used fetch constants, draw packet) "
@@ -131,15 +164,20 @@ REXCVAR_DEFINE_BOOL(gpu_ib_identity_stats, false, "GPU",
                     "compiler's potential hit rate)")
     .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
 REXCVAR_DEFINE_INT32(gpu_replay_floor_probe, 0, "GPU",
-                     "Diagnostics (NN-0.10, G0): without gpu_record_thread, capture the exit "
+                     "Diagnostics (NN-0.10, G0; FR-3 M2 at 3): without gpu_record_thread, capture the exit "
                      "state (registers, bins, shaders) of every indirect buffer, at any depth, "
                      "whose bytes repeat its previous execution and, at 2, skip a buffer whose "
                      "bytes and nested buffers match its capture and "
                      "that holds only state, constants, shader loads and draws, applying the "
                      "exit state instead: its draws are dropped (a wrong image), so the CPU "
                      "left is the floor of re-executing recorded lists. 1 captures and counts "
-                     "only (the census)")
-    .range(0, 2)
+                     "only (the census). With gpu_record_thread, 3 captures such a buffer's "
+                     "record entries (none that are calls) and the decoder's exit registers, "
+                     "and replays a repeat by appending the entries and writing the exit "
+                     "registers to the decoder's shadow: its draws are recorded, the decode "
+                     "is skipped (registers the capture elided against its entry state may "
+                     "be missing on the recorder: an image may be wrong); 1 counts")
+    .range(0, 3)
     .lifecycle(rex::cvar::Lifecycle::kHotReload);
 REXCVAR_DEFINE_INT32(gpu_trace_ib_writers, 0, "GPU",
                      "Diagnostics (NN-0.10): watch the pages of the first N indirect buffers "
@@ -215,6 +253,14 @@ REXCVAR_DEFINE_INT32(gpu_idle_spin_count, 500, "GPU",
                      "when no other thread wants the core)")
     .range(0, 100000)
     .lifecycle(rex::cvar::Lifecycle::kHotReload);
+REXCVAR_DEFINE_INT32(gpu_read_pointer_publish_dwords, 0, "GPU",
+                     "Write the ring read pointer back every this many dwords inside a "
+                     "burst, not only at its end, and wake guest threads waiting on GPU "
+                     "writes whenever it moves. For titles whose D3D layer polls the read "
+                     "pointer while it waits for ring space (FH2); 0 keeps the end-of-burst "
+                     "writeback only")
+    .range(0, 1 << 20)
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
 REXCVAR_DEFINE_INT32(wait_reg_mem_sleep_us, -1, "GPU",
                      "How long each WAIT_REG_MEM sleep after the yield period lasts, even without vsync; "
                      "0 retains busy polling without vsync, or uses the packet interval with vsync. Short sleeps "
@@ -276,6 +322,11 @@ REXCVAR_DEFINE_STRING(fh1_debug_skip_draws, "", "GPU",
                       "<first>-<last>[,<first>-<last>...] counted from each frame's first draw "
                       "(bisecting a rendering fault in a frame replay)")
     .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
+REXCVAR_DEFINE_STRING(gpu_skip_pixel_shaders, "", "GPU",
+                      "Comma-separated guest pixel shader hashes (16 hex digits) whose draws are "
+                      "dropped, for a replacement that does their work itself (issue #5 SR-21: "
+                      "the game's bloom when the composite's POST builds its own)")
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
 REXCVAR_DEFINE_STRING(fh1_debug_null_fetch, "", "GPU",
                       "Diagnostics: <draw>:<fetch constant> - that draw of every frame sees "
                       "the texture fetch constant as invalid (a null texture)")
@@ -283,6 +334,12 @@ REXCVAR_DEFINE_STRING(fh1_debug_null_fetch, "", "GPU",
 REXCVAR_DEFINE_BOOL(fh1_debug_log_draws, false, "GPU",
                     "Diagnostics: log every draw's index in its frame, primitive type, index "
                     "count and vertex and pixel shader hashes (for frame replays)")
+    .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
+REXCVAR_DEFINE_STRING(gpu_pixel_constant_fixups, "", "GPU",
+                      "Title fixes for pixel shader constants, as comma-separated "
+                      "<ucode hash>:<constant>.<x|y|z|w>:<bits>=<bits> entries in hex (the "
+                      "constant in decimal): while a draw uses that pixel shader and the "
+                      "component holds the first bits, it sees the second")
     .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
 REXCVAR_DEFINE_BOOL(clear_memory_page_state, true, "GPU",
                     "Refresh page-valid state from GPU-written memory at frame end. "
@@ -414,6 +471,7 @@ void CommandProcessor::InitializeShaderStorage(const std::filesystem::path& cach
                                                uint32_t title_id, bool blocking) {}
 
 void CommandProcessor::CallInThread(std::function<void()> fn) {
+  cs_scheduler::Actor scheduled(cs_scheduler::kMain);
   if (!pending_any_ && system::XThread::IsInThread(worker_thread_.get())) {
     fn();
   } else {
@@ -428,9 +486,25 @@ void CommandProcessor::CallInThread(std::function<void()> fn) {
 }
 
 void CommandProcessor::CallInWorkerThread(std::function<void()> fn) {
+  cs_scheduler::Actor scheduled(cs_scheduler::kMain);
   std::lock_guard<std::mutex> lock(pending_mutex_);
   pending_fns_.push({std::move(fn), true});
   pending_any_ = true;
+}
+
+void CommandProcessor::RestoreFrameDumpRegisters(std::span<const uint32_t> registers) {
+  assert_true(registers.size() == RegisterFile::kRegisterCount);
+  for (uint32_t i = 0; i < registers.size(); ++i) {
+    if (!IsPerDrawRegister(i) &&
+        !(i >= XE_GPU_REG_SHADER_CONSTANT_000_X && i <= XE_GPU_REG_SHADER_CONSTANT_LOOP_31)) {
+      state_hash_ ^= StateHashTerm(i, register_file_->values[i]) ^ StateHashTerm(i, registers[i]);
+    }
+  }
+  ++state_epoch_;
+  ++render_state_epoch_;
+  std::memcpy(register_file_->values, registers.data(), registers.size_bytes());
+  active_vertex_shader_ = nullptr;
+  active_pixel_shader_ = nullptr;
 }
 
 void CommandProcessor::ClearCaches() {}
@@ -468,6 +542,8 @@ void CommandProcessor::SetDesiredSwapPostEffect(SwapPostEffect swap_post_effect)
 }
 
 void CommandProcessor::WorkerThreadMain() {
+  cs_scheduler::Actor scheduled(cs_scheduler::kGpu);
+  if (session_probe::Enabled()) session_probe::SetHostRole(3);
   if (!SetupContext()) {
     rex::FatalError("Unable to setup command processor internal state");
     return;
@@ -537,6 +613,9 @@ void CommandProcessor::WorkerThreadMain() {
         rex::thread::Wait(write_ptr_index_event_.get(), true, std::chrono::milliseconds(5));
         write_ptr_waiting_.store(false, std::memory_order_relaxed);
 #else
+        if (cs_scheduler::InActor()) {
+          cs_scheduler::Point(0, cs_scheduler::PointKind::kWait, true, 1000000);
+        } else {
         // If we spin around too much, revert to a "low-power" state.
         if (loop_count > uint32_t(REXCVAR_GET(gpu_idle_spin_count))) {
           const int wait_time_ms = 5;
@@ -546,6 +625,7 @@ void CommandProcessor::WorkerThreadMain() {
 
         rex::thread::MaybeYield();
         loop_count++;
+        }
 #endif
         write_ptr_index = write_ptr_index_.load();
       } while (worker_running_ && !pending_any_ &&
@@ -582,6 +662,7 @@ void CommandProcessor::WorkerThreadMain() {
     if (read_ptr_writeback_ptr_) {
       memory::store_and_swap<uint32_t>(memory_->TranslatePhysical(read_ptr_writeback_ptr_),
                                        read_ptr_index_);
+      if (REXCVAR_GET(gpu_read_pointer_publish_dwords) > 0) system::SignalGpuWrite();
     }
 
     // FIXME: We're supposed to process the WAIT_UNTIL register at this point,
@@ -647,6 +728,7 @@ void CommandProcessor::StopRecordThread() {
 }
 
 void CommandProcessor::RecordThreadMain() {
+  if (session_probe::Enabled()) session_probe::SetHostRole(4);
   // The thread's CPU time is a system call (GetThreadTimes cost 2 % of the
   // recorder when read around every batch), and it does not advance while the
   // thread waits, so read it before waiting and at most once a millisecond.
@@ -1134,9 +1216,21 @@ struct ReplayProbeIb {
   uint64_t exit_bin_select = 0, exit_bin_mask = 0;
   Shader* exit_vertex_shader = nullptr;
   Shader* exit_pixel_shader = nullptr;
+  // Split decoding (mode 3): the record entries the buffer appended, and the
+  // decoder's last shader load of each type at the buffer's end.
+  std::vector<uint32_t> words;
+  bool words_ok = false;
+  bool exit_shader_valid[2] = {};
+  uint64_t exit_shader_hash[2] = {};
+  uint32_t exit_shader_dwords[2] = {};
 };
 struct ReplayProbeCapture {
   bool skippable = true;
+  // Split decoding: entries appended so far (earlier batches) and where the
+  // capture starts in the current batch; false once a call is recorded.
+  std::vector<uint32_t> words;
+  size_t word_offset = 0;
+  bool words_ok = true;
   uint32_t generation = 0;
   std::vector<uint32_t> touched_generation;
   std::vector<uint32_t> touched;
@@ -1189,6 +1283,16 @@ void ReplayProbeTouch(uint32_t start_index, uint32_t count) {
   }
 }
 
+// Whether a register was written inside the innermost open capture (or no
+// capture is open): a capture may elide or merge against it, since a replay
+// of the capture sets it itself.
+bool ReplayProbeWritten(uint32_t index) {
+  if (!replay_probe.active) return true;
+  const ReplayProbeCapture& capture = replay_probe.levels[replay_probe.active - 1];
+  return index < capture.touched_generation.size() &&
+         capture.touched_generation[index] == capture.generation;
+}
+
 // Returns the new capture's level; levels may move when a nested one starts.
 uint32_t ReplayProbeBegin() {
   if (replay_probe.levels.size() <= replay_probe.active) {
@@ -1204,6 +1308,9 @@ uint32_t ReplayProbeBegin() {
   }
   capture.touched.clear();
   capture.nested.clear();
+  capture.words.clear();
+  capture.word_offset = 0;
+  capture.words_ok = true;
   return level;
 }
 
@@ -1286,11 +1393,47 @@ int64_t ReplayProbeNowNs() {
 }
 }  // namespace
 
+uint32_t CommandProcessor::Fh1SceneWindowRegister(uint32_t index, uint32_t value,
+                                                  uint32_t surface_info) const {
+  const uint32_t size = fh1_scene_size_.load(std::memory_order_relaxed);
+  const uint32_t width = size & 0xFFFF, height = size >> 16;
+  if (!size || (surface_info & 0x3FFF) != width) return value;
+  // The 720p bands are rows 0-256, 256-512 and 512-720 (0-512 and 512-720
+  // with 2x MSAA); the scaled bands never share those values.
+  const auto row = [height](uint32_t y, bool bottom) {
+    if (y == 256 || y == 512) return y * height / 720;
+    return bottom && y == 720 ? height : y;
+  };
+  switch (index) {
+    case XE_GPU_REG_PA_SC_WINDOW_OFFSET: {
+      const int32_t y = int32_t(value << 1) >> 17;
+      if (y != -256 && y != -512) return value;
+      const int32_t scaled = y * int32_t(height) / 720;
+      return (value & ~(0x7FFFu << 16)) | ((uint32_t(scaled) & 0x7FFF) << 16);
+    }
+    case XE_GPU_REG_PA_SC_WINDOW_SCISSOR_TL:
+      return (value & ~(0x3FFFu << 16)) | (row((value >> 16) & 0x3FFF, false) << 16);
+    case XE_GPU_REG_PA_SC_WINDOW_SCISSOR_BR: {
+      const uint32_t x = value & 0x7FFF;
+      return (value & ~0x3FFF7FFFu) | (x == 1280 ? width : x) |
+             (row((value >> 16) & 0x3FFF, true) << 16);
+    }
+    default:
+      return value;
+  }
+}
+
 void CommandProcessor::PacketWriteRegister(uint32_t index, uint32_t value) {
   if (decoder_capture_hook_) [[unlikely]] {
     OnDecoderRegisterWrite(index, 1);
   }
+  if (index >= XE_GPU_REG_PA_SC_WINDOW_OFFSET && index <= XE_GPU_REG_PA_SC_WINDOW_SCISSOR_BR &&
+      fh1_scene_size_.load(std::memory_order_relaxed)) [[unlikely]] {
+    value = Fh1SceneWindowRegister(index, value, decode_regs().values[XE_GPU_REG_RB_SURFACE_INFO]);
+  }
+  bool may_elide = true;
   if (replay_probe.capturing) [[unlikely]] {
+    may_elide = ReplayProbeWritten(index);
     ReplayProbeTouch(index, 1);
   }
   if (!record_split_) {
@@ -1300,7 +1443,7 @@ void CommandProcessor::PacketWriteRegister(uint32_t index, uint32_t value) {
   // All side-effect/scratch/always-matters registers are < 0x2200 (static_assert above).
   if (index >= 0x2200 && index < RegisterFile::kRegisterCount) [[likely]] {
     uint32_t& slot = decode_register_file_->values[index];
-    if (elide_unchanged_registers_ && slot == value) {
+    if (elide_unchanged_registers_ && may_elide && slot == value) {
       return;
     }
     slot = value;
@@ -1340,7 +1483,7 @@ void CommandProcessor::PacketWriteRegister(uint32_t index, uint32_t value) {
   } else if (index == XE_GPU_REG_SCRATCH_UMSK || index == XE_GPU_REG_SCRATCH_ADDR) {
     FlushPendingScratchWrites();
   }
-  if (elide_unchanged_registers_ && index < RegisterFile::kRegisterCount &&
+  if (elide_unchanged_registers_ && may_elide && index < RegisterFile::kRegisterCount &&
       decode_register_file_->values[index] == value && !RegisterWriteAlwaysMatters(index)) {
     // The recorder's register file already holds this value.
     return;
@@ -1369,7 +1512,41 @@ void CommandProcessor::PacketWriteRegistersFromMem(uint32_t start_index, const u
   if (decoder_capture_hook_) [[unlikely]] {
     OnDecoderRegisterWrite(start_index, num_registers);
   }
+  // set_fh1_scene_size: a run through the window registers is rewritten in
+  // a copy (base is guest memory, big-endian).
+  uint32_t scene_run[32];
+  if (start_index <= XE_GPU_REG_PA_SC_WINDOW_SCISSOR_BR &&
+      start_index + num_registers > XE_GPU_REG_PA_SC_WINDOW_OFFSET &&
+      fh1_scene_size_.load(std::memory_order_relaxed)) [[unlikely]] {
+    if (num_registers > 32) {
+      // A long run: write it in three parts around the window registers.
+      const uint32_t window = XE_GPU_REG_PA_SC_WINDOW_OFFSET;
+      const uint32_t window_end = XE_GPU_REG_PA_SC_WINDOW_SCISSOR_BR + 1;
+      const uint32_t end = start_index + num_registers;
+      const uint32_t first = std::max(start_index, window);
+      const uint32_t last = std::min(end, window_end);
+      if (first > start_index) PacketWriteRegistersFromMem(start_index, base, first - start_index);
+      PacketWriteRegistersFromMem(first, base + (first - start_index), last - first);
+      if (end > last) PacketWriteRegistersFromMem(last, base + (last - start_index), end - last);
+      return;
+    }
+    uint32_t surface_info = decode_regs().values[XE_GPU_REG_RB_SURFACE_INFO];
+    for (uint32_t i = 0; i < num_registers; ++i) {
+      const uint32_t index = start_index + i;
+      uint32_t value = rex::byte_swap(base[i]);
+      if (index == XE_GPU_REG_RB_SURFACE_INFO) surface_info = value;
+      if (index >= XE_GPU_REG_PA_SC_WINDOW_OFFSET && index <= XE_GPU_REG_PA_SC_WINDOW_SCISSOR_BR) {
+        value = Fh1SceneWindowRegister(index, value, surface_info);
+      }
+      scene_run[i] = rex::byte_swap(value);
+    }
+    base = scene_run;
+  }
+  bool run_may_elide = true;
   if (replay_probe.capturing) [[unlikely]] {
+    for (uint32_t i = 0; i < num_registers && run_may_elide; ++i) {
+      run_may_elide = ReplayProbeWritten(start_index + i);
+    }
     ReplayProbeTouch(start_index, num_registers);
   }
   if (!record_split_) {
@@ -1381,7 +1558,7 @@ void CommandProcessor::PacketWriteRegistersFromMem(uint32_t start_index, const u
   if (num_registers == 1 && start_index >= 0x2000 && start_index < RegisterFile::kRegisterCount) {
     const uint32_t value = rex::byte_swap(base[0]);
     uint32_t& slot = decode_register_file_->values[start_index];
-    if (elide_unchanged_registers_) {
+    if (elide_unchanged_registers_ && run_may_elide) {
       if (record_cost_enabled_) [[unlikely]] {
         decode_source_runs_.store(decode_source_runs_.load(std::memory_order_relaxed) + 1,
                                   std::memory_order_relaxed);
@@ -1439,7 +1616,7 @@ void CommandProcessor::PacketWriteRegistersFromMem(uint32_t start_index, const u
       return;
     }
   }
-  if (elide_unchanged_registers_) {
+  if (elide_unchanged_registers_ && run_may_elide) {
     // Record only the sub-runs that change a register (or whose write always
     // matters); the rest would leave the recorder's register file as it is.
     uint32_t* shadow = decode_register_file_->values + start_index;
@@ -1774,7 +1951,15 @@ void CommandProcessor::RecordRegisterRun(uint32_t start_index, uint32_t num_regi
     const uint32_t previous_start = words[last_constant_run_offset_ + 1];
     const uint32_t previous_count = words[last_constant_run_offset_ + 2];
     const uint32_t previous_end = previous_start + previous_count;
-    if (start_index >= previous_end && start_index - previous_end <= kConstantRunMergeGap) {
+    bool gap_written = true;
+    if (replay_probe.capturing && start_index >= previous_end &&
+        start_index - previous_end <= kConstantRunMergeGap) {
+      for (uint32_t i = previous_end; i < start_index && gap_written; ++i) {
+        gap_written = ReplayProbeWritten(i);
+      }
+    }
+    if (gap_written && start_index >= previous_end &&
+        start_index - previous_end <= kConstantRunMergeGap) {
       const uint32_t gap = start_index - previous_end;
       uint32_t* dst = words.Alloc(gap + num_registers);
       if (gap) {
@@ -1825,6 +2010,10 @@ void CommandProcessor::RecordCall(std::function<void()> fn) {
   }
   // A call may read any register.
   FlushPendingScratchWrites();
+  // A capture with a call can't be replayed by copying entries.
+  for (uint32_t level = 0; level < replay_probe.active; ++level) {
+    replay_probe.levels[level].words_ok = false;
+  }
   RecordBatch& batch = *record_batch_;
   uint32_t* dst = batch.words.Alloc(2);
   dst[0] = kRecordCall;
@@ -1845,6 +2034,12 @@ void CommandProcessor::PublishRecordBatch() {
   FlushPendingScratchWrites();
   if (record_batch_->words.empty()) {
     return;
+  }
+  for (uint32_t level = 0; level < replay_probe.active; ++level) {
+    ReplayProbeCapture& capture = replay_probe.levels[level];
+    const RecordWords& words = record_batch_->words;
+    capture.words.insert(capture.words.end(), words.begin() + capture.word_offset, words.end());
+    capture.word_offset = 0;
   }
   last_constant_run_batch_ = nullptr;
   std::unique_ptr<RecordBatch> next;
@@ -2084,7 +2279,20 @@ void CommandProcessor::WriteRegister(uint32_t index, uint32_t value) {
       // storing it again here, later, would put an older handshake's value over a newer one.)
       uint32_t scratch_addr = regs.values[XE_GPU_REG_SCRATCH_ADDR];
       uint32_t mem_addr = scratch_addr + (scratch_reg * 4);
-      memory::store_and_swap<uint32_t>(memory_->TranslatePhysical(mem_addr), value);
+#if defined(REXGLUE_ENABLE_CS_PROBES)
+      AwaitGuestGpuCompletionIfRequested();
+#endif
+      auto complete = [this, mem_addr, value]() {
+        memory::store_and_swap<uint32_t>(memory_->TranslatePhysical(mem_addr), value);
+#if defined(REXGLUE_ENABLE_CS_PROBES)
+        if (REXCVAR_GET(gpu_async_fence_probe)) system::SignalGpuWrite();
+#endif
+      };
+#if defined(REXGLUE_ENABLE_CS_PROBES)
+      PublishGuestCompletion(std::move(complete));
+#else
+      complete();
+#endif
     }
   } else {
     switch (index) {
@@ -2418,6 +2626,20 @@ void CommandProcessor::MakeCoherent() {
 
 void CommandProcessor::PrepareForWait() {}
 
+#if defined(REXGLUE_ENABLE_CS_PROBES)
+void CommandProcessor::AwaitGuestGpuCompletionIfRequested() {
+  if (REXCVAR_GET(gpu_true_fence_completion) && !AwaitGuestGpuCompletion()) {
+    rex::FatalError("CS-0.4 could not await host GPU completion; refusing an early guest signal");
+  }
+}
+
+void CommandProcessor::PublishGuestCompletion(std::function<void()> completion) {
+  if (REXCVAR_GET(gpu_async_fence_completion))
+    rex::FatalError("CS-0.4 async completion is only implemented for Vulkan");
+  completion();
+}
+
+#endif
 void CommandProcessor::ReturnFromWait() {}
 
 uint32_t CommandProcessor::ExecutePrimaryBuffer(uint32_t read_index, uint32_t write_index) {
@@ -2427,41 +2649,15 @@ uint32_t CommandProcessor::ExecutePrimaryBuffer(uint32_t read_index, uint32_t wr
   memory::RingBuffer reader(memory_->TranslatePhysical(primary_buffer_ptr_), primary_buffer_size_);
   reader.set_read_offset(read_index * sizeof(uint32_t));
   reader.set_write_offset(write_index * sizeof(uint32_t));
-
-  /*
-   * Publish the read pointer while executing, not only at the end
-   *
-   * The read pointer used to be written once, after draining the whole batch.
-   * And the game watches it in a tight loop to know how much room it has left in
-   * the ring: measured on the console, the guest main thread spent 70% of its
-   * time spinning in two guest functions that do exactly that, waits on
-   * this word.
-   *
-   * The result was that the two threads took turns instead of overlapping: the
-   * guest filled the ring and stopped, we drained it, and so on. That is why
-   * total CPU stayed at 185% of 400% with the main thread at 95% and the GPU
-   * thread at 49%: neither could make progress while the other was working.
-   *
-   * Real hardware does not do that: it releases the pointer as it consumes, and
-   * how often is set by the game itself in CP_RB_CNTL (RB_BLKSZ). That value was
-   * already stored in read_ptr_update_freq_ by EnableReadPointerWriteBack, but
-   * it was not used anywhere: the TODO below had been there from the start. It
-   * is used now.
-   *
-   * Publishing too often is safe: no handler keeps a pointer into the ring for
-   * later. The only one that might seem to, the one that loads shader
-   * microcode, copies it to a std::vector before returning.
-   */
   const uint32_t words_ring = primary_buffer_size_ / uint32_t(sizeof(uint32_t));
-  /*
-   * A small floor so as not to write after every packet: the guest is spinning
-   * on that same word from another core, and every write invalidates its cache
-   * line. With 0x20 words it is published about fifty times more often than
-   * writing it only at the end of the batch, which is plenty.
-   */
-  const uint32_t step = read_ptr_update_freq_ ? (read_ptr_update_freq_ < 0x20u ? 0x20u
-                                                                              : read_ptr_update_freq_)
-                                              : 0x100u;
+  // Publish the read pointer inside a long burst so a guest waiting on ring space
+  // wakes sooner (Switch floor 0x20 words to avoid cache-line bouncing).
+  const uint32_t cvar_step =
+      uint32_t(std::max(REXCVAR_GET(gpu_read_pointer_publish_dwords), 0));
+  const uint32_t base_step =
+      read_ptr_update_freq_ ? (read_ptr_update_freq_ < 0x20u ? 0x20u : read_ptr_update_freq_)
+                            : 0x100u;
+  const uint32_t step = cvar_step ? std::min(base_step, std::max(cvar_step, 0x20u)) : base_step;
   uint32_t published = read_index;
 
   do {
@@ -2476,9 +2672,10 @@ uint32_t CommandProcessor::ExecutePrimaryBuffer(uint32_t read_index, uint32_t wr
       const uint32_t now = uint32_t(reader.read_offset() / sizeof(uint32_t));
       // The ring wraps around, so the subtraction is masked with the size.
       const uint32_t advanced = (now - published) & (words_ring - 1);
-      if (advanced >= step) {
+      if (advanced >= step && reader.read_count()) {
         memory::store_and_swap<uint32_t>(memory_->TranslatePhysical(read_ptr_writeback_ptr_),
                                          now);
+        system::SignalGpuWrite();
         published = now;
       }
     }
@@ -2517,8 +2714,14 @@ void CommandProcessor::ExecuteIndirectBuffer(uint32_t ptr, uint32_t count) {
   ++trace_ib_depth_;
   struct DepthGuard {
     uint32_t& depth;
-    ~DepthGuard() { --depth; }
-  } depth_guard{trace_ib_depth_};
+    uint32_t& ptr;
+    uint32_t saved_ptr;
+    ~DepthGuard() {
+      --depth;
+      ptr = saved_ptr;
+    }
+  } depth_guard{trace_ib_depth_, trace_ib_ptr_, trace_ib_ptr_};
+  trace_ib_ptr_ = ptr;
   // DL-0.1 D3D source census (one flag check while it is off).
   d3d_census_decoder::IbBegin(ptr, count, trace_ib_depth_);
   d3d_skip_visible_ =
@@ -2530,6 +2733,22 @@ void CommandProcessor::ExecuteIndirectBuffer(uint32_t ptr, uint32_t count) {
       if (d3d_census_decoder::Active()) d3d_census_decoder::IbEnd(depth);
     }
   } census_guard{trace_ib_depth_};
+  // NA-2.4: a pilot list's draws run from the backend's program for it.
+  struct ProgramGuard {
+    CommandProcessor* processor = nullptr;
+    ~ProgramGuard() {
+      if (!processor) return;
+      processor->RecordCall([p = processor]() { p->DrawProgramEnd(); });
+      processor->d3d_program_depth_ = 0;
+    }
+  } program_guard;
+  if (d3d_program_mode_ && trace_ib_depth_ >= 2 && !d3d_program_depth_ &&
+      system::d3d_program::IsList(ptr)) {
+    d3d_program_depth_ = trace_ib_depth_;
+    program_guard.processor = this;
+    const uint64_t key = uint64_t(ptr & 0x1FFFFFFFu) << 32 | count;
+    RecordCall([this, key]() { DrawProgramBegin(key); });
+  }
 
   for (uint32_t level = 0; level < replay_probe.active; ++level) {
     replay_probe.levels[level].nested.emplace_back(ptr, count);
@@ -2578,7 +2797,9 @@ void CommandProcessor::ExecuteIndirectBuffer(uint32_t ptr, uint32_t count) {
       memory_->EnablePhysicalMemoryAccessCallbacks(physical, bytes, false, false, true);
     }
   }
-  const int32_t probe_mode = !record_split_ ? REXCVAR_GET(gpu_replay_floor_probe) : 0;
+  int32_t probe_mode = REXCVAR_GET(gpu_replay_floor_probe);
+  // 2 needs unsplit decoding, 3 split; otherwise they only count.
+  if (probe_mode >= 2 && (probe_mode == 3) != record_split_) probe_mode = 1;
   ReplayProbeIb* probe_ib = nullptr;
   bool probe_repeat = false, probe_outer_repeat = false;
   int32_t probe_level = -1;
@@ -2602,7 +2823,53 @@ void CommandProcessor::ExecuteIndirectBuffer(uint32_t ptr, uint32_t count) {
       PERF_counter_inc(kReplayProbeRepeatIbs);
     }
     probe_outer_repeat = probe_repeat && !replay_probe.repeat_depth;
-    if (probe_repeat && capture_valid && probe_ib->skippable && probe_mode >= 2) {
+    if (probe_repeat && capture_valid && probe_ib->skippable && probe_mode == 3 &&
+        probe_ib->words_ok) {
+      // M2's floor: the entries a decode would append, without the decode.
+      const int64_t apply_start_ns = ReplayProbeNowNs();
+      FlushPendingScratchWrites();
+      last_constant_run_batch_ = nullptr;
+      RecordWords& words = record_batch_->words;
+      const size_t offset = words.size();
+      words.resize(offset + probe_ib->words.size());
+      std::memcpy(words.data() + offset, probe_ib->words.data(),
+                  sizeof(uint32_t) * probe_ib->words.size());
+      uint32_t* shadow = decode_register_file_->values;
+      for (const auto& [index, value] : probe_ib->exit_registers) {
+        shadow[index] = value;
+      }
+      if (replay_probe.capturing) {
+        for (const auto& [index, value] : probe_ib->exit_registers) {
+          ReplayProbeTouch(index, 1);
+        }
+      }
+      bin_select_ = probe_ib->exit_bin_select;
+      bin_mask_ = probe_ib->exit_bin_mask;
+      for (int type = 0; type < 2; ++type) {
+        decode_last_shader_load_[type].valid = probe_ib->exit_shader_valid[type];
+        decode_last_shader_load_[type].hash = probe_ib->exit_shader_hash[type];
+        decode_last_shader_load_[type].dword_count = probe_ib->exit_shader_dwords[type];
+      }
+      replay_probe.replayed_draws += probe_ib->drawn_draws;
+      // Batches publish as decoding would (every 32 draws or 64 Ki words).
+      record_batch_draws_ += probe_ib->drawn_draws;
+      if (record_batch_draws_ >= 32 || words.size() >= 65536) {
+        PublishRecordBatch();
+      }
+      PERF_counter_add(kReplayProbeApplyNs, ReplayProbeNowNs() - apply_start_ns);
+      PERF_counter_inc(kReplayProbeSkippedIbs);
+      PERF_counter_add(kReplayProbeSkippedDrawnDraws, probe_ib->drawn_draws);
+      PERF_counter_add(kReplayProbeExitRegisters, probe_ib->exit_registers.size());
+      if (probe_outer_repeat) {
+        PERF_counter_add(kReplayProbeDrawnInRepeatIbs, probe_ib->drawn_draws);
+        PERF_counter_add(kReplayProbeDrawnInSkippableRepeatIbs, probe_ib->drawn_draws);
+      }
+      if (trace_ib_depth_ == 1) {
+        PERF_counter_add(kReplayProbeDrawnInIbs, probe_ib->drawn_draws);
+      }
+      return;
+    }
+    if (probe_repeat && capture_valid && probe_ib->skippable && probe_mode == 2) {
       // The floor: what is left without decoding or recording the buffer.
       const int64_t apply_start_ns = ReplayProbeNowNs();
       for (const auto& [index, value] : probe_ib->exit_registers) {
@@ -2635,6 +2902,15 @@ void CommandProcessor::ExecuteIndirectBuffer(uint32_t ptr, uint32_t count) {
       probe_ib->entry_bin_mask = bin_mask_;
       probe_ib->entry_select_all = untile_select_all_;
       probe_level = int32_t(ReplayProbeBegin());
+      if (record_split_) {
+        // The capture starts on an entry boundary and no run merges across it.
+        FlushPendingScratchWrites();
+        last_constant_run_batch_ = nullptr;
+        // Its loads are all recorded, so its exit load state is its own.
+        decode_last_shader_load_[0].valid = false;
+        decode_last_shader_load_[1].valid = false;
+        replay_probe.levels[probe_level].word_offset = record_batch_->words.size();
+      }
     }
     if (probe_repeat) {
       ++replay_probe.repeat_depth;
@@ -3276,8 +3552,51 @@ void CommandProcessor::ExecuteIndirectBuffer(uint32_t ptr, uint32_t count) {
       ib.nested.swap(capture.nested);
       ib.exit_registers.clear();
       ib.exit_registers.reserve(capture.touched.size());
+      const uint32_t* exit_values = decode_regs().values;
       for (uint32_t index : capture.touched) {
-        ib.exit_registers.emplace_back(index, register_file_->values[index]);
+        ib.exit_registers.emplace_back(index, exit_values[index]);
+      }
+      ib.words.clear();
+      ib.words_ok = false;
+      if (record_split_) {
+        FlushPendingScratchWrites();
+        last_constant_run_batch_ = nullptr;
+        const RecordWords& words = record_batch_->words;
+        capture.words.insert(capture.words.end(), words.begin() + capture.word_offset,
+                             words.end());
+        ib.words.swap(capture.words);
+        ib.words_ok = capture.words_ok;
+        for (int type = 0; type < 2; ++type) {
+          ib.exit_shader_valid[type] = decode_last_shader_load_[type].valid;
+          ib.exit_shader_hash[type] = decode_last_shader_load_[type].hash;
+          ib.exit_shader_dwords[type] = decode_last_shader_load_[type].dword_count;
+        }
+        uint32_t draws = 0;
+        for (size_t i = 0; i < ib.words.size();) {
+          switch (ib.words[i]) {
+            case kRecordRun:
+              i += 3 + ib.words[i + 2];
+              break;
+            case kRecordOne:
+              i += 3;
+              break;
+            case kRecordCall:
+              i += 2;
+              break;
+            case kRecordDraw:
+              ++draws;
+              i += 1 + kDrawRecordWords;
+              break;
+            case kRecordLoadShader:
+              i += 1 + kLoadShaderRecordWords;
+              break;
+            default:
+              ib.words_ok = false;
+              i = ib.words.size();
+              break;
+          }
+        }
+        ib.drawn_draws = draws;
       }
       ib.exit_bin_select = bin_select_;
       ib.exit_bin_mask = bin_mask_;
@@ -3480,7 +3799,7 @@ bool CommandProcessor::ExecuteHostPackets(const uint32_t* dwords, uint32_t count
                                                             uint32_t packet_offset) {
   const uint32_t packet_type = packet >> 30;
   if (d3d_census_decoder::Active()) {
-    d3d_census_decoder::Packet(packet_offset);
+    d3d_census_decoder::Packet(packet_offset, packet);
   }
   if (packet_recorder_) {
     uint32_t dword_count = 1;
@@ -3528,8 +3847,33 @@ bool CommandProcessor::InLaterTile() const {
     __builtin_prefetch(reinterpret_cast<const void*>(reader->read_ptr() + prefetch_l2_ahead_), 0, 2);
   }
   const uint32_t packet_offset = reader->read_offset();
+  if (cs_scheduler::Enabled()) [[unlikely]] {
+    cs_scheduler::Call(packet_offset);
+  }
   const uint32_t packet = reader->ReadAndSwap<uint32_t>();
   const uint32_t packet_type = packet >> 30;
+#if defined(REXGLUE_ENABLE_CS_PROBES)
+  if (session_probe::Enabled() || (cs_scheduler::Enabled() && cs_scheduler::Mode() != 3)) {
+    uint32_t words = 1;
+    if (packet && (packet_type == 0 || packet_type == 3)) words += ((packet >> 16) & 0x3FFF) + 1;
+    else if (packet_type == 1) words += 2;
+    memory::RingBuffer copy = *reader;
+    copy.set_read_offset(packet_offset);
+    auto range = copy.BeginRead(size_t(words) * 4);
+    if (range.first_length + range.second_length != size_t(words) * 4)
+      rex::FatalError("CS-0.1 cannot hash a truncated PM4 packet");
+    session_pm4_hash_ = session_probe::Digest(range.first, range.first_length, session_pm4_hash_);
+    session_pm4_hash_ = session_probe::Digest(range.second, range.second_length, session_pm4_hash_);
+    session_pm4_words_ += words;
+    if (packet_type == 3 && ((packet >> 8) & 0x7F) == PM4_XE_SWAP) {
+      session_probe::Scalar(session_probe::Kind::kPm4Frame, session_pm4_frame_, session_pm4_hash_);
+      session_probe::Scalar(session_probe::Kind::kPm4Words, session_pm4_frame_++, session_pm4_words_);
+      session_probe::Flush();
+      session_pm4_hash_ = UINT64_C(14695981039346656037);
+      session_pm4_words_ = 0;
+    }
+  }
+#endif
   if (packet == 0) {
     return true;
   }
@@ -3702,6 +4046,10 @@ bool CommandProcessor::ExecutePacketType3(memory::RingBuffer* reader, uint32_t p
     if (d3d_draw_) D3dDrawSwap();
     D3dListSwap();
     D3dShaderCacheSwap();
+    d3d_program_mode_ =
+        SupportsDrawPrograms() ? uint32_t(std::max(REXCVAR_GET(gpu_d3d_program), 0)) : 0;
+    system::d3d_program::SetMode(d3d_program_mode_);
+    system::d3d_program::Swap();
   }
   if (opcode == PM4_XE_SWAP) {
     trace_bins_vblank_ = REXCVAR_GET(gpu_trace_bins_vblank);
@@ -3904,6 +4252,12 @@ bool CommandProcessor::ExecutePacketType3(memory::RingBuffer* reader, uint32_t p
       assert_true(count == 1);
       uint32_t value = reader->ReadAndSwap<uint32_t>();
       REXGPU_INFO("GPU wait for idle = {:08X}", value);
+#if defined(REXGLUE_ENABLE_CS_PROBES)
+      if (REXCVAR_GET(gpu_true_fence_completion)) {
+        RecordCall([this]() { AwaitGuestGpuCompletionIfRequested(); });
+        PublishRecordBatch();
+      }
+#endif
       result = true;
       break;
     }
@@ -3983,16 +4337,27 @@ void CommandProcessor::ReplayInterrupt(uint32_t cpu_mask) {
     return;
   }
   RecordCall([this, cpu_mask]() {
+    if (session_probe::Enabled()) session_probe::Scalar(session_probe::Kind::kGpuInterrupt, 0, cpu_mask);
+#if defined(REXGLUE_ENABLE_CS_PROBES)
+    AwaitGuestGpuCompletionIfRequested();
+#endif
     if (record_split_) {
       FlushCpuVisibleResults();
     }
-    for (int n = 0; n < 6; n++) {
-      if (cpu_mask & (1 << n)) {
-        if (graphics_system_) {
-          graphics_system_->DispatchInterruptCallback(1, n);
+    auto complete = [this, cpu_mask]() {
+      for (int n = 0; n < 6; n++) {
+        if (cpu_mask & (1 << n)) {
+          if (graphics_system_) {
+            graphics_system_->DispatchInterruptCallback(1, n);
+          }
         }
       }
-    }
+    };
+#if defined(REXGLUE_ENABLE_CS_PROBES)
+    PublishGuestCompletion(std::move(complete));
+#else
+    complete();
+#endif
   });
   PublishRecordBatch();
 }
@@ -4277,6 +4642,10 @@ bool CommandProcessor::ExecutePacketType3_WAIT_REG_MEM(memory::RingBuffer* reade
         memory_->EnablePhysicalMemoryAccessCallbacks(poll_reg_addr & 0x1FFFFFFC, 4, false, false,
                                                      true);
       }
+      if (cs_scheduler::InActor()) {
+        cs_scheduler::Point(poll_reg_addr,cs_scheduler::PointKind::kWait,true,100000);
+        continue;
+      }
       // Wait.
       if (wait >= 0x100) {
         if (!record_split_) {
@@ -4519,7 +4888,21 @@ bool CommandProcessor::ExecutePacketType3_EVENT_WRITE_SHD(memory::RingBuffer* re
   address &= ~0x3;
   data_value = GpuSwap(data_value, endianness);
   if (!record_split_) {
-    memory::store(memory_->TranslatePhysical(address), data_value);
+#if defined(REXGLUE_ENABLE_CS_PROBES)
+    AwaitGuestGpuCompletionIfRequested();
+#endif
+    if (session_probe::Enabled()) session_probe::Scalar(session_probe::Kind::kGpuFence, address, data_value);
+    auto complete = [this, address, data_value]() {
+      memory::store(memory_->TranslatePhysical(address), data_value);
+#if defined(REXGLUE_ENABLE_CS_PROBES)
+      if (REXCVAR_GET(gpu_async_fence_probe)) system::SignalGpuWrite();
+#endif
+    };
+#if defined(REXGLUE_ENABLE_CS_PROBES)
+    PublishGuestCompletion(std::move(complete));
+#else
+    complete();
+#endif
     return true;
   }
   static const bool pending = REXCVAR_GET(gpu_wait_sees_pending_fences);
@@ -4556,9 +4939,22 @@ void CommandProcessor::ExecuteEventWriteShdRecord(const uint32_t* words) {
   const uint32_t address = words[0];
   const uint32_t data_value = words[1];
   const uint64_t number = uint64_t(words[2]) | (uint64_t(words[3]) << 32);
+#if defined(REXGLUE_ENABLE_CS_PROBES)
+  AwaitGuestGpuCompletionIfRequested();
+#endif
+  if (session_probe::Enabled()) [[unlikely]] {
+    session_probe::Scalar(session_probe::Kind::kGpuFence, address, data_value);
+  }
   FlushCpuVisibleResults();
-  memory::store(memory_->TranslatePhysical(address), data_value);
-  system::SignalGpuWrite();
+  auto complete = [this, address, data_value]() {
+    memory::store(memory_->TranslatePhysical(address), data_value);
+    system::SignalGpuWrite();
+  };
+#if defined(REXGLUE_ENABLE_CS_PROBES)
+  PublishGuestCompletion(std::move(complete));
+#else
+  complete();
+#endif
   if (number) {
     std::lock_guard lock(pending_fences_mutex_);
     for (size_t i = 0; i < pending_fences_.size(); ++i) {
@@ -4681,6 +5077,9 @@ bool CommandProcessor::ExecutePacketType3Draw(memory::RingBuffer* reader, uint32
   auto write_draw_register = [&](uint32_t index, uint32_t value) {
     if (fuse_registers) {
       decode_register_file_->values[index] = value;
+      if (replay_probe.capturing) {
+        ReplayProbeTouch(index, 1);
+      }
       ++fused_registers;
     } else {
       PacketWriteRegister(index, value);
@@ -4784,6 +5183,7 @@ bool CommandProcessor::ExecutePacketType3Draw(memory::RingBuffer* reader, uint32
     record.index_buffer_info = index_buffer_info;
     record.opcode_name = opcode_name;
     record.tiling_pass = TilingPassOfSelect();
+    record.list_ptr = trace_ib_ptr_;
     if (!record_split_) {
       ExecuteDrawRecord(record);
     } else {
@@ -4812,6 +5212,7 @@ bool CommandProcessor::ExecutePacketType3Draw(memory::RingBuffer* reader, uint32
 
 void CommandProcessor::ExecuteDrawRecord(const DrawRecord& record) {
   draw_tiling_pass_ = record.tiling_pass;
+  draw_list_ptr_ = record.list_ptr;
   if (record.fused_registers) {
     // Per-draw registers outside the state epoch and hash, with no write side
     // effect: stored as WriteRegister would.
@@ -4872,7 +5273,8 @@ void CommandProcessor::ExecuteDrawRecord(const DrawRecord& record) {
         REXGPU_INFO(
             "FH1 debug draw {} mode={} prim={} indices={} vs={:016X} ps={:016X} color0={:08X} "
             "surface={:08X} mask={:08X} blend0={:08X} depth={:08X} vte={:08X} "
-            "window_scissor={:08X}/{:08X} copy_dest={:08X} copy_info={:08X} copy_ctrl={:08X}{}",
+            "window_scissor={:08X}/{:08X} copy_dest={:08X} copy_info={:08X} copy_ctrl={:08X} "
+            "stencil={:08X}/{:08X} colorcontrol={:08X} depth_info={:08X}{}",
             draw_index, regs[XE_GPU_REG_RB_MODECONTROL] & 7, uint32_t(vgt_draw_initiator.prim_type),
             uint32_t(vgt_draw_initiator.num_indices),
             active_vertex_shader_ ? active_vertex_shader_->ucode_data_hash() : 0,
@@ -4882,7 +5284,9 @@ void CommandProcessor::ExecuteDrawRecord(const DrawRecord& record) {
             regs[XE_GPU_REG_RB_DEPTHCONTROL], regs[XE_GPU_REG_PA_CL_VTE_CNTL],
             regs[XE_GPU_REG_PA_SC_WINDOW_SCISSOR_TL], regs[XE_GPU_REG_PA_SC_WINDOW_SCISSOR_BR],
             regs[XE_GPU_REG_RB_COPY_DEST_BASE], regs[XE_GPU_REG_RB_COPY_DEST_INFO],
-            regs[XE_GPU_REG_RB_COPY_CONTROL], textures);
+            regs[XE_GPU_REG_RB_COPY_CONTROL], regs[XE_GPU_REG_RB_STENCILREFMASK],
+            regs[XE_GPU_REG_RB_STENCILREFMASK_BF], regs[XE_GPU_REG_RB_COLORCONTROL],
+            regs[XE_GPU_REG_RB_DEPTH_INFO], textures);
       }
       static const auto null_fetch = [] {
         uint32_t draw = UINT32_MAX, fetch = 0;
@@ -4893,7 +5297,33 @@ void CommandProcessor::ExecuteDrawRecord(const DrawRecord& record) {
         }
         return std::make_pair(draw, fetch);
       }();
-      if (std::any_of(skip_ranges.begin(), skip_ranges.end(), [draw_index](const auto& range) {
+      // gpu_skip_pixel_shaders, parsed again only when it changes.
+      static std::atomic<bool> skip_shaders_changed = [] {
+        rex::cvar::RegisterChangeCallback("gpu_skip_pixel_shaders",
+                                          [](std::string_view, std::string_view) {
+                                            skip_shaders_changed.store(true);
+                                          });
+        return true;
+      }();
+      static std::vector<uint64_t> skip_shaders;
+      {
+        if (skip_shaders_changed.exchange(false)) {
+          const std::string list = REXCVAR_GET(gpu_skip_pixel_shaders);
+          skip_shaders.clear();
+          for (size_t start = 0; start < list.size();) {
+            const size_t end = std::min(list.find(',', start), list.size());
+            const std::string item = list.substr(start, end - start);
+            if (!item.empty()) skip_shaders.push_back(std::strtoull(item.c_str(), nullptr, 16));
+            start = end + 1;
+          }
+        }
+      }
+      const bool skip_shader =
+          !skip_shaders.empty() && active_pixel_shader_ &&
+          std::find(skip_shaders.begin(), skip_shaders.end(),
+                    active_pixel_shader_->ucode_data_hash()) != skip_shaders.end();
+      if (skip_shader ||
+          std::any_of(skip_ranges.begin(), skip_ranges.end(), [draw_index](const auto& range) {
             return draw_index >= range.first && draw_index <= range.second;
           })) {
         draw_succeeded = true;
@@ -4909,8 +5339,60 @@ void CommandProcessor::ExecuteDrawRecord(const DrawRecord& record) {
                         (saved_fetch_word & ~uint32_t(3)) |
                             uint32_t(xenos::FetchConstantType::kVertex));
         }
+        // gpu_pixel_constant_fixups, also through WriteRegister.
+        struct ConstantFixup {
+          uint64_t shader_hash;
+          uint32_t register_index;
+          uint32_t from;
+          uint32_t to;
+        };
+        static const auto constant_fixups = [] {
+          std::vector<ConstantFixup> fixups;
+          const std::string list = REXCVAR_GET(gpu_pixel_constant_fixups);
+          for (size_t start = 0; start < list.size();) {
+            const size_t end = std::min(list.find(',', start), list.size());
+            const std::string entry = list.substr(start, end - start);
+            start = end + 1;
+            unsigned long long hash = 0;
+            uint32_t constant = 0, from = 0, to = 0;
+            char component = 0;
+            const char* components = "xyzw";
+            if (std::sscanf(entry.c_str(), "%llx:%u.%c:%x=%x", &hash, &constant, &component,
+                            &from, &to) != 5 ||
+                constant >= 256 || !component || !std::strchr(components, component)) {
+              REXGPU_ERROR("gpu_pixel_constant_fixups: ignoring \"{}\"", entry);
+              continue;
+            }
+            fixups.push_back({hash,
+                              XE_GPU_REG_SHADER_CONSTANT_256_X + constant * 4 +
+                                  uint32_t(std::strchr(components, component) - components),
+                              from, to});
+          }
+          return fixups;
+        }();
+        const ConstantFixup* constant_fixup = nullptr;
+        if (!constant_fixups.empty() && active_pixel_shader_) {
+          const uint64_t hash = active_pixel_shader_->ucode_data_hash();
+          for (const ConstantFixup& fixup : constant_fixups) {
+            if (fixup.shader_hash == hash &&
+                register_file_->values[fixup.register_index] == fixup.from) {
+              constant_fixup = &fixup;
+              static std::atomic_flag logged = ATOMIC_FLAG_INIT;
+              if (!logged.test_and_set(std::memory_order_relaxed)) {
+                REXGPU_INFO("gpu_pixel_constant_fixups: pixel shader {:016X} sees {:08X} for "
+                            "{:08X}",
+                            hash, fixup.to, fixup.from);
+              }
+              WriteRegister(fixup.register_index, fixup.to);
+              break;
+            }
+          }
+        }
         draw_succeeded = IssueDraw(vgt_draw_initiator.prim_type, vgt_draw_initiator.num_indices,
                                    is_indexed ? &index_buffer_info : nullptr, major_mode_explicit);
+        if (constant_fixup) {
+          WriteRegister(constant_fixup->register_index, constant_fixup->from);
+        }
         if (draw_index == null_fetch.first) {
           WriteRegister(null_fetch_register, saved_fetch_word);
         }
@@ -4969,7 +5451,8 @@ bool CommandProcessor::D3dCensusDraw(memory::RingBuffer* reader, uint32_t count)
     if (d3d_census_decoder::Active()) {
       // Drawn for the census: a draw, not an EDRAM copy, of the first tile (or
       // of no tiling pass), the draws the untiled Android path keeps.
-      d3d_census_decoder::Draw(TilingPassOfSelect() <= 0 && !copy);
+      d3d_census_decoder::Draw(TilingPassOfSelect() <= 0 && !copy,
+                               TilingPassOfSelect() <= 0 && copy);
       if (copy && d3d_skip_visible_ >= 3 && d3d_census_decoder::Visible()) {
         static uint64_t visible_copies = 0;
         const uint64_t copies = ++visible_copies;
@@ -5067,7 +5550,7 @@ bool CommandProcessor::ExecutePacketType3_DRAW_INDX(memory::RingBuffer* reader, 
     return true;
   }
   if (replay_probe.capturing &&
-      register_file_->Get<reg::RB_MODECONTROL>().edram_mode == xenos::EdramMode::kCopy) {
+      decode_regs().Get<reg::RB_MODECONTROL>().edram_mode == xenos::EdramMode::kCopy) {
     ReplayProbeMarkUnskippable();
   }
   // "initiate fetch of index buffer and draw"
@@ -5093,7 +5576,7 @@ bool CommandProcessor::ExecutePacketType3_DRAW_INDX_2(memory::RingBuffer* reader
     return true;
   }
   if (replay_probe.capturing &&
-      register_file_->Get<reg::RB_MODECONTROL>().edram_mode == xenos::EdramMode::kCopy) {
+      decode_regs().Get<reg::RB_MODECONTROL>().edram_mode == xenos::EdramMode::kCopy) {
     ReplayProbeMarkUnskippable();
   }
   // "draw using supplied indices in packet"
@@ -5237,6 +5720,20 @@ void CommandProcessor::LoadGuestShader(xenos::ShaderType shader_type, uint32_t a
                                        uint32_t size_dwords) {
   const uint32_t* ucode = memory_->TranslatePhysical<uint32_t*>(addr);
   d3d_skipped_load_[shader_type == xenos::ShaderType::kPixel].valid = false;
+  if (REXCVAR_GET(gpu_log_shader_sources)) {
+    // Decoder thread only.
+    static std::unordered_set<uint64_t> logged;
+    const uint64_t hash = XXH3_64bits(ucode, size_t(size_dwords) * sizeof(uint32_t));
+    if (logged.insert(hash).second) {
+      constexpr uint32_t kBefore = 1024, kAfter = 256;
+      const uint32_t start = addr >= kBefore ? addr - kBefore : 0;
+      const auto* context = memory_->TranslatePhysical<const uint8_t*>(start);
+      const size_t length = (addr - start) + size_t(size_dwords) * 4 + kAfter;
+      REXGPU_INFO("Shader source: {} {:016X} at {:08X}, {} dwords, from {:08X} {:02X}",
+                  shader_type == xenos::ShaderType::kPixel ? "pixel" : "vertex", hash, addr,
+                  size_dwords, start, fmt::join(context, context + length, ""));
+    }
+  }
   if (d3d_list_verify_depth_ == trace_ib_depth_) {
     D3dListVerifyLoad(uint32_t(shader_type), addr, size_dwords);
   }

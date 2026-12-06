@@ -179,9 +179,10 @@ REXCVAR_DEFINE_INT32(present_safe_area_y, 90, "UI/Presenter",
 REXCVAR_DEFINE_STRING(present_effect, "bilinear", "UI/Presenter",
                       "Guest output effect: bilinear, cas (sharpen, and resample when "
                       "downscaling), fsr (FSR 1 upscale with RCAS sharpening), fsr2 and fsr3 "
-                      "(temporal FSR through the FidelityFX runtime), dlss (DLSS through NGX); "
-                      "FSR 1 when the temporal upscaler is unavailable")
-    .allowed({"bilinear", "cas", "fsr", "fsr2", "fsr3", "dlss"});
+                      "(temporal FSR through the FidelityFX runtime), dlss (DLSS through NGX), "
+                      "gsr (Snapdragon GSR 1 upscale, Vulkan); FSR 1 when the temporal upscaler "
+                      "is unavailable")
+    .allowed({"bilinear", "cas", "fsr", "fsr2", "fsr3", "dlss", "gsr"});
 
 REXCVAR_DEFINE_DOUBLE(present_cas_additional_sharpness,
                       rex::ui::Presenter::GuestOutputPaintConfig::kCasAdditionalSharpnessDefault,
@@ -205,8 +206,9 @@ REXCVAR_DEFINE_STRING(
     "Temporal FSR quality mode: auto, nativeaa, quality, balanced, performance, ultra_performance")
     .allowed({"auto", "nativeaa", "quality", "balanced", "performance", "ultra_performance"});
 #else
-REXCVAR_DEFINE_STRING(present_effect, "bilinear", "UI/Presenter", "Guest output effect: bilinear")
-    .allowed({"bilinear"});
+REXCVAR_DEFINE_STRING(present_effect, "bilinear", "UI/Presenter",
+                      "Guest output effect: bilinear, gsr (Snapdragon GSR 1 upscale, Vulkan)")
+    .allowed({"bilinear", "gsr"});
 #endif
 
 REXCVAR_DEFINE_BOOL(present_dither, false, "UI/Presenter",
@@ -239,6 +241,9 @@ GuestOutputPaintConfig::Effect ParsePresentEffect(const std::string& effect_name
     return GuestOutputPaintConfig::Effect::kDlss;
   }
 #endif
+  if (lowered == "gsr") {
+    return GuestOutputPaintConfig::Effect::kGsr;
+  }
   return GuestOutputPaintConfig::Effect::kBilinear;
 }
 
@@ -1189,10 +1194,15 @@ Presenter::GuestOutputPaintFlow Presenter::GetGuestOutputPaintFlow(
     bool temporal_quality_mode_forced =
         is_temporal_effect &&
         config.GetFsrQualityMode() != GuestOutputPaintConfig::FsrQualityMode::kAuto;
+    // A temporal upscaler also runs at a 1:1 ratio (DLAA, FSR native AA,
+    // #804): it anti-aliases and reconstructs instead of scaling.
+    const bool temporal_native_ratio = is_temporal_effect &&
+                                       ffx_last_size.first == output_width_clamped &&
+                                       ffx_last_size.second == output_height_clamped;
     if ((config.GetEffect() == GuestOutputPaintConfig::Effect::kFsr || is_temporal_effect) &&
         ((ffx_last_size.first < output_width_clamped ||
           ffx_last_size.second < output_height_clamped) ||
-         temporal_quality_mode_forced)) {
+         temporal_quality_mode_forced || temporal_native_ratio)) {
       // AMD FidelityFX Super Resolution - upsample along at least one axis.
       // Using the output size clamped to the maximum render target size here as
       // EASU will always write to intermediate images, and RCAS supports only
@@ -1274,6 +1284,22 @@ Presenter::GuestOutputPaintFlow Presenter::GetGuestOutputPaintFlow(
     }
   }
 #endif  // defined(REX_HAS_FIDELITYFX_SDK)
+
+  // Snapdragon GSR 1: one pass to the output size where it scales up; the
+  // bilinear stretch below takes a downscale, and what clamping leaves.
+  if (config.GetEffect() == GuestOutputPaintConfig::Effect::kGsr && SupportsGsr()) {
+    const std::pair<uint32_t, uint32_t> gsr_input_size =
+        flow.effect_count
+            ? flow.effect_output_sizes[flow.effect_count - 1]
+            : std::make_pair(properties.frontbuffer_width, properties.frontbuffer_height);
+    if (gsr_input_size.first < output_width_clamped ||
+        gsr_input_size.second < output_height_clamped) {
+      assert_true(flow.effect_count < flow.effects.size());
+      flow.effect_output_sizes[flow.effect_count] =
+          std::make_pair(output_width_clamped, output_height_clamped);
+      flow.effects[flow.effect_count++] = GuestOutputPaintEffect::kGsr;
+    }
+  }
 
   std::pair<uint32_t, uint32_t>* last_pre_bilinear_effect_size =
       flow.effect_count ? &flow.effect_output_sizes[flow.effect_count - 1] : nullptr;
@@ -1652,15 +1678,29 @@ Presenter::PaintResult Presenter::PaintAndPresent(bool execute_ui_drawers) {
   std::lock_guard<std::mutex> pacing_lock(presentation_pacing_mutex_);
   const uint64_t refresh_sequence =
       guest_output_refresh_sequence_.load(std::memory_order_acquire);
-  if (REXCVAR_GET(pinyon_shift_fh1_source_presentation) &&
-      refresh_sequence == last_presented_refresh_sequence_) {
-    return PaintResult::kNotPresented;
-  }
   using PresentationClock = std::chrono::steady_clock;
   auto now = PresentationClock::now();
   const int64_t now_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
                              now.time_since_epoch())
                              .count();
+  if (refresh_sequence != last_seen_refresh_sequence_) {
+    last_seen_refresh_sequence_ = refresh_sequence;
+    last_refresh_change_ns_ = now_ns;
+  }
+  // An unchanged guest frame is not presented again: an overlay redraws with
+  // the next guest frame. Only a suspended or stalled title (no new frame for
+  // 100 ms, as under the frame inspector) gets UI repaints over its last
+  // frame, and a closed overlay one final paint without drawers to erase it.
+  // Presenting every UI tick while the title ran doubled the presents on
+  // high-refresh displays and lagged the game with F3 open.
+  constexpr int64_t kStalledTitleNs = 100'000'000;
+  if (REXCVAR_GET(pinyon_shift_fh1_source_presentation) &&
+      refresh_sequence == last_presented_refresh_sequence_) {
+    const bool erase_overlay = !execute_ui_drawers && last_presented_ui_;
+    const bool repaint_stalled =
+        execute_ui_drawers && now_ns - last_refresh_change_ns_ >= kStalledTitleNs;
+    if (!erase_overlay && !repaint_stalled) return PaintResult::kNotPresented;
+  }
   const auto pacing = presentation_deadline_scheduler_.Plan(
       now_ns, uint32_t(REXCVAR_GET(host_present_fps_limit)));
   if (pacing.missed_deadlines) {
@@ -1698,6 +1738,7 @@ Presenter::PaintResult Presenter::PaintAndPresent(bool execute_ui_drawers) {
       PROFILE_DUPLICATE_PRESENT();
     }
     last_presented_refresh_sequence_ = refresh_sequence;
+    last_presented_ui_ = execute_ui_drawers;
   }
   switch (result) {
     case PaintResult::kPresented:

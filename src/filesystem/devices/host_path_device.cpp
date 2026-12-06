@@ -70,6 +70,8 @@ bool HostPathDevice::Initialize() {
 
   auto root_entry = new HostPathEntry(this, nullptr, "", host_path_);
   root_entry->attributes_ = kFileAttributeDirectory;
+  // Folders list their entries when first looked in (HostPathEntry::
+  // ListChildren), not all at mount.
   root_entry_ = std::unique_ptr<Entry>(root_entry);
 
   /*
@@ -174,6 +176,12 @@ Entry* HostPathDevice::ResolvePath(const std::string_view path) {
     }
 
     auto* child = current_entry->GetChild(part);
+    if (!child && current_entry->listed_ && read_only_) {
+      // GetChild listed the folder and compared without case: the name is not
+      // there. Games probe for missing files often (FH2 thousands of times a
+      // load), and on Android's FUSE storage each scan costs milliseconds.
+      return nullptr;
+    }
     if (!child) {
       // The directory was already fully enumerated and the name is not there: it does not exist. No SD access.
       if (read_only_ && current_entry->children_complete()) {
@@ -195,6 +203,10 @@ Entry* HostPathDevice::ResolvePath(const std::string_view path) {
         current_entry->children_.push_back(std::unique_ptr<Entry>(exact_child));
         current_entry = static_cast<HostPathEntry*>(exact_child);
         continue;
+      }
+      if (current_entry->listed_) {
+        // The listing already compared without case.
+        return nullptr;
       }
 
       /*
@@ -254,9 +266,6 @@ size_t HostPathDevice::MergeEntry(HostPathEntry* entry,
     }
     entry->children_.push_back(std::unique_ptr<Entry>(child));
     ++added;
-    if (directory) {
-      PopulateEntry(child);
-    }
   }
   return added;
 }
@@ -284,7 +293,7 @@ void HostPathDevice::PopulateEntry(HostPathEntry* parent_entry) {
    */
   if (!parent_entry->children_.empty()) {
     parent_entry->children_complete_ = true;
+    parent_entry->listed_ = true;
   }
 }
-
 }  // namespace rex::filesystem

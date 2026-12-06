@@ -54,6 +54,7 @@ class ImGuiDrawer : public WindowInputListener, public UIDrawer {
 
   // SetPresenter may be called from the destructor.
   void SetPresenter(Presenter* new_presenter);
+  Presenter* presenter() const { return presenter_; }
   void SetImmediateDrawer(ImmediateDrawer* new_immediate_drawer);
   void SetPresenterAndImmediateDrawer(Presenter* new_presenter,
                                       ImmediateDrawer* new_immediate_drawer) {
@@ -118,6 +119,9 @@ class ImGuiDrawer : public WindowInputListener, public UIDrawer {
   // If it's TouchEvent::kPointerIDNone, the ImGui mouse is controlled by the
   // mouse.
   uint32_t touch_pointer_id_ = TouchEvent::kPointerIDNone;
+  // Physical button state is separate from ImGui's state, which consumes
+  // queued events over subsequent frames (including a quick down/up pair).
+  uint8_t mouse_buttons_ = 0;
   // Whether after the next frame (since the mouse up event needs to be handled
   // with the correct mouse position still), the ImGui mouse position should be
   // reset (for instance, after releasing a touch), so it's not hovering over

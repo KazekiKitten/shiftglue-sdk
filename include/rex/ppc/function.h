@@ -25,6 +25,7 @@
 
 #include <rex/logging.h>
 #include <rex/ppc/context.h>
+#include <rex/cs_scheduler.h>
 #include <rex/system/kernel_state.h>
 #include <rex/system/thread_state.h>
 #include <rex/system/xmemory.h>
@@ -405,7 +406,12 @@ void _translate_args_to_guest(PPCContext& ctx, uint8_t* base, std::tuple<TArgs..
 // banjo-nx (2026-10-19, CPU proposal 25): inlined into its one caller, the hook's REX_FUNC body (it was a second
 // call per export).
 template <auto Func>
+#if defined(__SWITCH__)
 [[gnu::always_inline]] inline void HostToGuestFunction(PPCContext& ctx, uint8_t* base) {
+#else
+__attribute__((noinline)) void HostToGuestFunction(PPCContext& ctx, uint8_t* base) {
+#endif
+  cs_scheduler::Kernel scheduled(reinterpret_cast<uintptr_t>(Func));
   using ret_t = decltype(std::apply(Func, function_args(Func)));
 
   auto args = function_args(Func);
@@ -442,6 +448,7 @@ template <auto Func>
 
 template <typename T, typename TFunction, typename... TArgs>
 T GuestToHostFunction(const TFunction& func, TArgs&&... argv) {
+  cs_scheduler::Callback scheduled_callback;
   auto args = std::make_tuple(std::forward<TArgs>(argv)...);
 
   auto* ts = rex::runtime::ThreadState::Get();

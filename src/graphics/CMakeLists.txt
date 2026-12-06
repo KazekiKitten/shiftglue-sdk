@@ -32,6 +32,7 @@ set(REXGPU_XENOS_SOURCES
     shared_memory.cpp
     pipeline/texture/cache.cpp
     pipeline/texture/replacement.cpp
+    pipeline/texture/replacement_files.cpp
     cube_lut.cpp
     pipeline/shader/interpreter.cpp
 
@@ -63,20 +64,32 @@ set(REXGPU_XENOS_VULKAN_SOURCES
     vulkan/deferred_command_buffer.cpp
     vulkan/fh1_frame_dump.cpp
     vulkan/fh1_native_executor.cpp
+    vulkan/fh1_inspector.cpp
     vulkan/fh1_camera.cpp
+    vulkan/fh1_occlusion.cpp
     vulkan/command_processor.cpp
+    vulkan/vulkan_draw_program.cpp
     vulkan/scene_post.cpp
+    vulkan/ambient_occlusion.cpp
+    vulkan/morphological_aa.cpp
+    vulkan/blue_noise.cpp
+    vulkan/shader_host_inputs.cpp
+    vulkan/midframe_hooks.cpp
+    vulkan/scene_ambient_occlusion.cpp
+    vulkan/scene_host_copy.cpp
+    vulkan/scene_bloom.cpp
     vulkan/pipeline_cache.cpp
     vulkan/primitive_processor.cpp
     vulkan/render_target_cache.cpp
     vulkan/shader.cpp
     vulkan/shader_overrides.cpp
+    vulkan/shader_override_files.cpp
     vulkan/shared_memory.cpp
     vulkan/texture_cache.cpp
 )
 
-# D3D12 backend
-if(REXGLUE_USE_D3D12)
+# DXBC sources (D3D12 loads translated packs; D3D11 translates at runtime)
+if(REXGLUE_USE_D3D12 OR REXGLUE_USE_D3D11)
     # DXBC checksum: the translator and the geometry shader generator, both
     # offline only (runtimes take geometry shaders from the pack).
     set(REXGPU_XENOS_DXBC_THIRDPARTY_SOURCES
@@ -96,7 +109,9 @@ if(REXGLUE_USE_D3D12)
         pipeline/shader/dxbc_translator_fetch.cpp
         pipeline/shader/dxbc_translator_memexport.cpp
     )
+endif()
 
+if(REXGLUE_USE_D3D12)
     # D3D12 GPU backend
     set(REXGPU_XENOS_D3D12_SOURCES
         d3d12/graphics_system.cpp
@@ -122,12 +137,36 @@ if(REXGLUE_USE_VULKAN)
         ${REXGPU_FH1_SHADER_ANALYSIS_SOURCES})
 endif()
 
+if(REXGLUE_USE_D3D12 OR REXGLUE_USE_D3D11)
+    list(APPEND REXGPU_XENOS_SOURCES ${REXGPU_XENOS_DXBC_SOURCES})
+endif()
 if(REXGLUE_USE_D3D12)
-    list(APPEND REXGPU_XENOS_SOURCES
-        ${REXGPU_XENOS_DXBC_SOURCES}
-        ${REXGPU_XENOS_D3D12_SOURCES})
+    list(APPEND REXGPU_XENOS_SOURCES ${REXGPU_XENOS_D3D12_SOURCES})
 endif()
 
+# D3D11 backend: runtime DXBC (SM 5.0) translation, checksummed for the
+# runtime's shader validation.
+set(REXGPU_XENOS_D3D11_SOURCES
+    d3d11/graphics_system.cpp
+    d3d11/command_processor.cpp
+    d3d11/pipeline_cache.cpp
+    d3d11/primitive_processor.cpp
+    d3d11/shared_memory.cpp
+    d3d11/texture_cache.cpp
+    d3d11/dxbc_shader_model_5_0.cpp
+    d3d11/fh1_native_executor.cpp
+)
+if(REXGLUE_USE_D3D11)
+    list(APPEND REXGPU_XENOS_SOURCES ${REXGPU_XENOS_D3D11_SOURCES}
+        ${REXGPU_FH1_SHADER_ANALYSIS_SOURCES} ${REXGPU_FH1_SHADER_PRODUCER_SOURCES}
+        ${REXGPU_XENOS_DXBC_THIRDPARTY_SOURCES})
+    list(REMOVE_DUPLICATES REXGPU_XENOS_SOURCES)
+endif()
+
+option(REXGPU_FH1_ORDERED_CENSUS "Compile the experimental ordered draw census" OFF)
+if(REXGPU_FH1_ORDERED_CENSUS)
+    list(APPEND REXGPU_XENOS_SOURCES fh1_frame_order.cpp)
+endif()
 if(REXGLUE_PLATFORM_SWITCH)
     # Linked into the executable (gpu_plugin_loader.cpp calls rex_gpu_create
     # directly); a NRO cannot load plugins at run time.
@@ -161,6 +200,9 @@ foreach(rexgpu_fh1_target IN ITEMS rexgpu-fh1 rexgpu-fh1-producer)
     # gives its users; the plugin does not link rexui, so it must set it too
     # to see the Presenter the runtime built.
     target_compile_definitions(${rexgpu_fh1_target} PRIVATE REX_HAS_FIDELITYFX_SDK=1)
+    if(REXGPU_FH1_ORDERED_CENSUS)
+        target_compile_definitions(${rexgpu_fh1_target} PRIVATE REXGPU_FH1_ORDERED_CENSUS=1)
+    endif()
     rex_target_pch(${rexgpu_fh1_target}
         <mutex>
         <unordered_map>
@@ -180,6 +222,9 @@ foreach(rexgpu_fh1_target IN ITEMS rexgpu-fh1 rexgpu-fh1-producer)
     endif()
     if(REXGLUE_USE_D3D12)
         target_link_libraries(${rexgpu_fh1_target} PRIVATE d3d12 dxgi dxguid)
+    endif()
+    if(REXGLUE_USE_D3D11)
+        target_link_libraries(${rexgpu_fh1_target} PRIVATE d3d11 dxgi dxguid)
     endif()
 endforeach()
 set_target_properties(rexgpu-fh1 PROPERTIES EXPORT_NAME gpu-fh1)
@@ -214,6 +259,12 @@ endif()
 # Everything PRIVATE: the plugin has no consumers. Never link the OBJECT
 # libraries (rexcore/rexui) here; rexruntime already contains those objects
 # and relinking them would duplicate global state.
+if(REXGLUE_USE_VULKAN OR REXGLUE_USE_D3D11)
+    target_compile_definitions(rexgpu-fh1 PRIVATE REXGPU_SHADER_TRANSLATOR=1)
+endif()
+if(REXGLUE_USE_D3D11)
+    target_compile_definitions(rexgpu-fh1 PRIVATE REXGPU_DXBC_TRANSLATOR=1)
+endif()
 if(REXGLUE_USE_VULKAN)
     # Runtime shader translation (translator.cpp keeps it out of D3D12-only
     # runtimes, which load prebuilt packs).
@@ -227,6 +278,7 @@ if(REXGLUE_USE_VULKAN)
         target_link_libraries(${rexgpu_fh1_target} PRIVATE
             Vulkan::Headers
             glslang::SPIRV
+            SPIRV-Tools-static
             GPUOpen::VulkanMemoryAllocator
             glslang
             MachineIndependent

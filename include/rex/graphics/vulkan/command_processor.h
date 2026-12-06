@@ -149,6 +149,11 @@ class VulkanCommandProcessor : public CommandProcessor {
   void InitializeShaderStorage(const std::filesystem::path& cache_root, uint32_t title_id,
                                bool blocking) override;
 
+  // The texture LOD bias the texture cache's samplers are created with:
+  // texture_mip_lod_bias and the upscaler's share, changed only between
+  // frames (RecreateSamplersIfMipLodBiasChanged).
+  double sampler_mip_lod_bias() const { return sampler_mip_lod_bias_; }
+
   // Fixed for the processor's lifetime; cached, since draws ask for it many
   // times and provider() is virtual.
   ui::vulkan::VulkanDevice* GetVulkanDevice() const {
@@ -292,9 +297,29 @@ class VulkanCommandProcessor : public CommandProcessor {
   // the submission if one was open (FH1 resolve read-backs).
   void Fh1AwaitAllQueueOperations();
   const VulkanTextureCache& texture_cache() const { return *texture_cache_; }
+  // SR-11 (midframe_hooks.cpp): host passes in the middle of a frame. Each
+  // hook runs once a frame, before the first draw with one of the guest
+  // pixel shaders vulkan_midframe_hook_pixel_shaders lists, outside any
+  // render pass, so it may record compute and barriers; the draw then binds
+  // its own state again.
+  struct MidframeHookContext {
+    uint64_t pixel_shader_hash;
+    uint64_t frame;
+    uint32_t draw_in_frame;
+  };
+  using MidframeHook = std::function<void(const MidframeHookContext&)>;
+  void AddMidframeHook(std::string name, MidframeHook hook);
   // fh1_frame_replay: replays a frame dump (recorded on D3D12) on Vulkan and
   // ends the process.
   void RunRequestedFrameReplay() override;
+  void RestoreFrameDumpRegisters(std::span<const uint32_t> registers) override;
+  std::shared_ptr<Fh1FrameInspector> frame_inspector() const override { return inspector_; }
+  bool OpenInspectionDump(const std::filesystem::path& path, Fh1InspectionView view) override;
+  Fh1InspectionView inspection_view() const { return inspection_view_; }
+  void SetInspectionView(Fh1InspectionView view) {
+    inspection_view_ = view;
+    std::fill_n(pipeline_memos_.get(), kStateMemoCount, PipelineMemo());
+  }
   // Must be called before doing anything outside the render pass scope,
   // including adding pipeline barriers that are not a part of the render pass
   // scope. Submission must be open.
@@ -357,6 +382,9 @@ class VulkanCommandProcessor : public CommandProcessor {
   // scale.
   bool CreateScaledComponents(uint32_t draw_resolution_scale_x,
                               uint32_t draw_resolution_scale_y);
+  // The FH1 native executor alone, over the current caches; recreated by
+  // itself when only its sample counts or surface heights change.
+  void CreateNativeExecutor();
   // Points the shared memory and EDRAM descriptor set at the shared memory and
   // at the render target cache's EDRAM buffer.
   void WriteSharedMemoryAndEdramDescriptorSet();
@@ -364,8 +392,10 @@ class VulkanCommandProcessor : public CommandProcessor {
   // resolution scale cvars name another square scale from 1x to 4x, so the
   // scale changes without a restart (NP-4.7).
   void SwitchDrawResolutionScaleIfRequested();
-  // Between frames, destroys the samplers when texture_mip_lod_bias differs
-  // from the bias they were created with, so they are created again with it.
+  // Between frames, destroys the samplers when the texture LOD bias
+  // (texture_mip_lod_bias, plus the temporal upscaler's share with
+  // texture_mip_lod_bias_upscaler) differs from the bias they were created
+  // with, so they are created again with it.
   void RecreateSamplersIfMipLodBiasChanged();
   // Forgets the samplers and texture descriptors draws reuse. The GPU must be
   // done with every submission and none may be open.
@@ -382,6 +412,13 @@ class VulkanCommandProcessor : public CommandProcessor {
   bool ExecutePacketType3_EVENT_WRITE_ZPD(memory::RingBuffer* reader, uint32_t packet,
                                           uint32_t count) override;
   void FlushCpuVisibleResults() override;
+#if defined(REXGLUE_ENABLE_CS_PROBES)
+  void PublishGuestCompletion(std::function<void()> completion) override;
+  bool AwaitGuestGpuCompletion() override {
+    const bool completed = AwaitAllQueueOperationsCompletion();
+    return completed && !device_lost_;
+  }
+#endif
 
   void OnGammaRamp256EntryTableValueWritten() override;
   void OnGammaRampPWLValueWritten() override;
@@ -435,6 +472,23 @@ class VulkanCommandProcessor : public CommandProcessor {
     // With a tape: the submission's number.
     uint64_t submission = 0;
   };
+#if defined(REXGLUE_ENABLE_CS_PROBES)
+  bool StartCompletionWorker();
+  void StopCompletionWorker();
+  void CompletionWorkerMain();
+  struct CompletionJob { uint64_t value; std::function<void()> callback; };
+  VkSemaphore completion_timeline_ = VK_NULL_HANDLE;
+  PFN_vkWaitSemaphores completion_wait_ = nullptr;
+  uint64_t completion_issued_ = 0;
+  std::atomic<uint64_t> completion_retired_{0};
+  std::atomic<uint64_t> completion_pending_{0};
+  system::object_ref<system::XHostThread> completion_worker_;
+  std::mutex completion_mutex_;
+  std::condition_variable completion_wake_;
+  std::deque<CompletionJob> completion_jobs_;
+  bool completion_stop_ = false;
+  bool completion_last_mode_ = false;
+#endif
   // Replays `tape` into `command_buffer` and submits it signaling `fence`;
   // on failure still signals the fence (an empty submission) unless the
   // device is lost, so waits for it end.
@@ -1050,6 +1104,11 @@ class VulkanCommandProcessor : public CommandProcessor {
   std::unique_ptr<Fh1NativeExecutor> fh1_native_executor_;
   // fh1_frame_dump_frame: records one frame for offline replay (at 1x).
   std::unique_ptr<Fh1FrameDump> frame_dump_;
+  std::shared_ptr<Fh1FrameInspector> inspector_ = std::make_shared<Fh1FrameInspector>();
+  Fh1InspectionView inspection_view_ = Fh1InspectionView::kColor;
+  std::atomic<bool> inspection_replay_pending_{false};
+  void RunFrameReplay(const std::filesystem::path& path, bool inspect, Fh1InspectionView view);
+  bool ResetInspectionReplay();
   // Identifies the open dynamic rendering scope of the executor (0: none).
   uint64_t current_fh1_rendering_id_ = 0;
   bool debug_labels_ = false;
@@ -1057,6 +1116,8 @@ class VulkanCommandProcessor : public CommandProcessor {
   bool rendering_label_open_ = false;
   const char* next_rendering_label_ = nullptr;
 
+  // Outlives the pipeline caches a draw resolution scale switch replaces.
+  VulkanRetainedTranslations retained_translations_;
   std::unique_ptr<VulkanPipelineCache> pipeline_cache_;
 
   std::unique_ptr<VulkanTextureCache> texture_cache_;
@@ -1067,8 +1128,14 @@ class VulkanCommandProcessor : public CommandProcessor {
   // A requested scale that cannot be switched to, so the request is reported
   // once.
   uint32_t declined_draw_resolution_scale_ = 0;
-  // texture_mip_lod_bias when the texture cache's samplers were last dropped.
+  // The texture LOD bias when the texture cache's samplers were last dropped.
   double sampler_mip_lod_bias_ = 0.0;
+  // fh1_msaa_single_sample, fh1_msaa_2x and vulkan_texture_max_size when the
+  // scaled components were last created; a change rebuilds them between
+  // frames (SwitchDrawResolutionScaleIfRequested).
+  bool built_msaa_single_sample_ = true;
+  bool built_msaa_2x_ = false;
+  uint32_t built_texture_max_size_ = 0;
 
   VkDescriptorPool shared_memory_and_edram_descriptor_pool_ = VK_NULL_HANDLE;
   // R32_UINT over the whole shared memory (vulkan_shared_memory_texel_buffer).
@@ -1185,6 +1252,129 @@ class VulkanCommandProcessor : public CommandProcessor {
   uint32_t object_slot_wanted_height_ = 0;
   bool object_slot_image_initialized_ = false;
   bool object_slot_set_binding_ = false;
+  // Issue #5 SR-23: the reactive marks ((depth << 8) | 1, the nearest
+  // marked fragment's), written by the pixel shaders in
+  // present_upscaler_reactive_shaders through kReactiveImageBinding, the
+  // object slot image's size, made, read and cleared with it.
+  VkImage reactive_image_ = VK_NULL_HANDLE;
+  VkDeviceMemory reactive_image_memory_ = VK_NULL_HANDLE;
+  VkImageView reactive_image_view_ = VK_NULL_HANDLE;
+  uint32_t reactive_draws_ = 0;
+  // Whether listed draws write the marks: as object motion, once the image
+  // is the guest output's size and initialised by a camera pass (set at the
+  // swap; translations and programs follow it).
+  bool reactive_marks_enabled_ = false;
+  // SR-10 (shader_host_inputs.cpp): blue noise and the draw resolution scale
+  // at set 0 bindings 5 and 6 for replacement pixel shaders, only with
+  // vulkan_shader_override_host_inputs (read once, at start).
+  static bool ShaderHostInputsWanted();
+  bool CreateShaderHostInputs();
+  void WriteShaderHostInputConstants();
+  // Records the noise upload at the first submission.
+  void UploadShaderHostInputNoise();
+  void DestroyShaderHostInputs();
+  bool host_inputs_set_binding_ = false;
+  // SR-11 triggers (midframe_hooks.cpp).
+  void MaybeRunMidframeHooks(const VulkanShader* pixel_shader);
+  std::vector<std::pair<std::string, MidframeHook>> midframe_hooks_;
+  std::string midframe_hook_list_;
+  std::vector<uint64_t> midframe_hook_hashes_;
+  std::vector<uint64_t> midframe_hook_fired_;
+  uint64_t midframe_hook_frame_ = UINT64_MAX;
+  uint32_t midframe_hook_draws_ = 0;
+  uint32_t midframe_hook_logged_ = 0;
+  bool host_input_noise_upload_pending_ = false;
+  VkImage host_input_noise_image_ = VK_NULL_HANDLE;
+  VkDeviceMemory host_input_noise_memory_ = VK_NULL_HANDLE;
+  VkImageView host_input_noise_view_ = VK_NULL_HANDLE;
+  VkSampler host_input_noise_sampler_ = VK_NULL_HANDLE;
+  VkBuffer host_input_constants_buffer_ = VK_NULL_HANDLE;
+  VkDeviceMemory host_input_constants_memory_ = VK_NULL_HANDLE;
+  uint32_t host_input_constants_memory_type_ = 0;
+  VkDeviceSize host_input_constants_memory_size_ = 0;
+  void* host_input_constants_mapping_ = nullptr;
+  // SR-11's first user (scene_ambient_occlusion.cpp): the swap's ambient
+  // occlusion computed at a mid-frame hook and upsampled into host input
+  // binding 7, for a replacement composite to apply before tone mapping.
+  bool CreateSceneAoInput();
+  void RecordSceneAoClear();
+  void RunSceneAmbientOcclusion(const MidframeHookContext& context);
+  void DestroySceneAoInput();
+  VkImage scene_ao_image_ = VK_NULL_HANDLE;
+  VkDeviceMemory scene_ao_memory_ = VK_NULL_HANDLE;
+  VkImageView scene_ao_view_ = VK_NULL_HANDLE;
+  VkSampler scene_ao_sampler_ = VK_NULL_HANDLE;
+  VkImageLayout scene_ao_layout_ = VK_IMAGE_LAYOUT_UNDEFINED;
+  uint32_t scene_ao_width_ = 0;
+  uint32_t scene_ao_height_ = 0;
+  // 1 everywhere (cleared), or holding a frame's occlusion.
+  bool scene_ao_clear_ = false;
+  // The frame whose occlusion the image holds; the swap skips its own AO
+  // for that frame.
+  uint64_t scene_ao_frame_ = UINT64_MAX;
+  // The guest output size of the last swap, the size the AO is computed at.
+  uint32_t scene_ao_output_width_ = 0;
+  uint32_t scene_ao_output_height_ = 0;
+  bool scene_ao_failed_ = false;
+  VkDescriptorSetLayout scene_ao_set_layout_ = VK_NULL_HANDLE;
+  VkPipelineLayout scene_ao_pipeline_layout_ = VK_NULL_HANDLE;
+  VkPipeline scene_ao_pipeline_ = VK_NULL_HANDLE;
+  VkDescriptorPool scene_ao_descriptor_pool_ = VK_NULL_HANDLE;
+  std::array<VkDescriptorSet, kMaxFramesInFlight> scene_ao_descriptor_sets_{};
+  // SR-12 (scene_host_copy.cpp): a 16-bit copy of the composite's scene at
+  // its resolve, host input binding 8.
+  bool CreateSceneCopyInput();
+  void RecordSceneCopyClear();
+  void RunSceneCopyHook(const MidframeHookContext& context);
+  bool IsSceneCopyPassHook(const MidframeHookContext& context) const;
+  void DestroySceneCopyInput();
+  VkImage scene_band_image_ = VK_NULL_HANDLE;
+  VkDeviceMemory scene_band_memory_ = VK_NULL_HANDLE;
+  VkImageView scene_band_view_ = VK_NULL_HANDLE;
+  VkImageLayout scene_band_layout_ = VK_IMAGE_LAYOUT_UNDEFINED;
+  float scene_band_scale_ = 1.0f;
+  // What the full-size pass multiplies its texel by, from its hook.
+  float scene_pass_scale_ = 1.0f;
+  // SR-21's first step (scene_bloom.cpp): our bloom from the bands' copy,
+  // host input binding 10.
+  static constexpr uint32_t kSceneBloomLevels = 6;
+  // 0-5 the reductions, 6-10 the additions, 11 the 1x1 exposure meter, 12
+  // the scene's exposed luminance at full size for present_hdr.
+  static constexpr uint32_t kSceneBloomImages = kSceneBloomLevels * 2 + 1;
+  static constexpr uint32_t kSceneMeterImage = kSceneBloomLevels * 2 - 1;
+  static constexpr uint32_t kSceneHdrImage = kSceneBloomLevels * 2;
+  struct SceneBloomImage {
+    VkImage image = VK_NULL_HANDLE;
+    VkDeviceMemory memory = VK_NULL_HANDLE;
+    VkImageView view = VK_NULL_HANDLE;
+    VkImageLayout layout = VK_IMAGE_LAYOUT_UNDEFINED;
+    uint32_t width = 0;
+    uint32_t height = 0;
+  };
+  bool CreateSceneBloomInput();
+  void RecordSceneBloomClear();
+  bool EnsureSceneBloomPipeline();
+  void RunSceneBloom(const MidframeHookContext& context);
+  void DestroySceneBloomInput();
+  std::array<SceneBloomImage, kSceneBloomImages> scene_bloom_images_{};
+  bool scene_bloom_failed_ = false;
+  uint64_t scene_meter_last_ticks_ = 0;
+  // The HDR luminance image was written at this frame's composite hook.
+  bool scene_hdr_pending_ = false;
+  VkDescriptorSetLayout scene_bloom_set_layout_ = VK_NULL_HANDLE;
+  VkPipelineLayout scene_bloom_pipeline_layout_ = VK_NULL_HANDLE;
+  VkPipeline scene_bloom_pipeline_ = VK_NULL_HANDLE;
+  VkDescriptorPool scene_bloom_descriptor_pool_ = VK_NULL_HANDLE;
+  std::array<VkDescriptorSet, kSceneBloomImages> scene_bloom_sets_{};
+  VkImage scene_copy_image_ = VK_NULL_HANDLE;
+  VkDeviceMemory scene_copy_memory_ = VK_NULL_HANDLE;
+  VkImageView scene_copy_view_ = VK_NULL_HANDLE;
+  VkImageLayout scene_copy_layout_ = VK_IMAGE_LAYOUT_UNDEFINED;
+  uint32_t scene_copy_width_ = 0;
+  uint32_t scene_copy_height_ = 0;
+  // The address the composite's fetch 0 read at the last hook; 0 for none.
+  uint32_t scene_copy_base_ = 0;
+  float scene_copy_scale_ = 1.0f;
   uint32_t object_slot_draws_ = 0;
   uint32_t object_slot_fallback_draws_ = 0;
   // Draws of the current frame recorded with a pipeline still being built
@@ -1214,6 +1404,61 @@ class VulkanCommandProcessor : public CommandProcessor {
   VkImage scene_lut_image_ = VK_NULL_HANDLE;
   VkDeviceMemory scene_lut_memory_ = VK_NULL_HANDLE;
   VkImageView scene_lut_view_ = VK_NULL_HANDLE;
+  // Screen-space ambient occlusion at swap (ambient_occlusion.cpp): a
+  // half-resolution pass over the camera depth, blurred and applied by the
+  // scene-only post.
+  bool EnsureSwapAmbientOcclusion(uint32_t full_width, uint32_t full_height);
+  void DispatchSwapAmbientOcclusion(VkImageView camera_depth,
+                                    const Fh1NativeExecutor::Camera& camera, uint32_t full_width,
+                                    uint32_t full_height, uint32_t frame_index);
+  // Into the destroy queues.
+  void DestroySwapAmbientOcclusion();
+  void DestroySwapAmbientOcclusionImages();
+  bool swap_ao_failed_ = false;
+  // Morphological antialiasing of the guest output (morphological_aa.cpp,
+  // swap_morphological_aa): edges, blend weights and the blend, in place.
+  bool EnsureSwapMorphologicalAa(uint32_t width, uint32_t height);
+  // frame and scene: the swap source and the pre-HUD snapshot, or
+  // VK_NULL_HANDLE for scene (then the HUD is not told apart).
+  void DispatchSwapMorphologicalAa(VkImage target, VkImageView target_view, VkImageView frame,
+                                   VkImageView scene, uint32_t width, uint32_t height,
+                                   uint32_t frame_index);
+  void DestroySwapMorphologicalAa();
+  void DestroySwapMorphologicalAaImages();
+  bool swap_mlaa_failed_ = false;
+  VkDescriptorSetLayout swap_mlaa_set_layout_ = VK_NULL_HANDLE;
+  VkPipelineLayout swap_mlaa_pipeline_layout_ = VK_NULL_HANDLE;
+  std::array<VkPipeline, 3> swap_mlaa_pipelines_{};
+  VkDescriptorPool swap_mlaa_descriptor_pool_ = VK_NULL_HANDLE;
+  std::array<VkDescriptorSet, kMaxFramesInFlight> swap_mlaa_descriptor_sets_{};
+  std::array<VkImage, 3> swap_mlaa_images_{};
+  std::array<VkDeviceMemory, 3> swap_mlaa_memory_{};
+  std::array<VkImageView, 3> swap_mlaa_views_{};
+  uint32_t swap_mlaa_width_ = 0;
+  uint32_t swap_mlaa_height_ = 0;
+  VkDescriptorSetLayout swap_ao_set_layout_ = VK_NULL_HANDLE;
+  VkPipelineLayout swap_ao_pipeline_layout_ = VK_NULL_HANDLE;
+  VkPipeline swap_ao_pipeline_ = VK_NULL_HANDLE;
+  VkPipeline swap_ao_temporal_pipeline_ = VK_NULL_HANDLE;
+  VkDescriptorPool swap_ao_descriptor_pool_ = VK_NULL_HANDLE;
+  std::array<VkDescriptorSet, kMaxFramesInFlight> swap_ao_descriptor_sets_{};
+  // This frame's estimate, before the history.
+  VkImage swap_ao_raw_image_ = VK_NULL_HANDLE;
+  VkDeviceMemory swap_ao_raw_memory_ = VK_NULL_HANDLE;
+  VkImageView swap_ao_raw_view_ = VK_NULL_HANDLE;
+  VkImageLayout swap_ao_raw_layout_ = VK_IMAGE_LAYOUT_UNDEFINED;
+  // Two images alternate: the one written this frame (swap_ao_current_ after
+  // the dispatch) and the previous frame's, read as history.
+  std::array<VkImage, 2> swap_ao_images_{};
+  std::array<VkDeviceMemory, 2> swap_ao_memory_{};
+  std::array<VkImageView, 2> swap_ao_views_{};
+  std::array<VkImageLayout, 2> swap_ao_layouts_{VK_IMAGE_LAYOUT_UNDEFINED,
+                                                VK_IMAGE_LAYOUT_UNDEFINED};
+  uint32_t swap_ao_current_ = 0;
+  bool swap_ao_history_valid_ = false;
+  uint64_t swap_ao_last_frame_ = 0;
+  uint32_t swap_ao_width_ = 0;
+  uint32_t swap_ao_height_ = 0;
   VkPipelineLayout resolve_downscale_pipeline_layout_ = VK_NULL_HANDLE;
   VkPipeline resolve_downscale_pipeline_ = VK_NULL_HANDLE;
   VkBuffer resolve_downscale_buffer_ = VK_NULL_HANDLE;
@@ -1442,6 +1687,9 @@ class VulkanCommandProcessor : public CommandProcessor {
     uint32_t normalized_depth_control = 0;
     uint32_t normalized_color_mask = 0;
     uint32_t render_pass_key = 0;
+    // spirv_specialize_texture_signs: the bound textures' signs the pipeline
+    // was specialized for (zero otherwise).
+    uint32_t texture_signs[8] = {};
     VkPipeline pipeline = VK_NULL_HANDLE;
     const VulkanPipelineCache::PipelineLayoutProvider* layout = nullptr;
     void* handle = nullptr;
@@ -1467,6 +1715,7 @@ class VulkanCommandProcessor : public CommandProcessor {
   // Shader modifications and translations by memo state.
   struct TranslationMemo {
     uint64_t state_epoch = 0;
+    bool reactive = false;
     const void* vertex_shader = nullptr;
     const void* pixel_shader = nullptr;
     uint32_t host_vertex_shader_type = 0;
@@ -1495,6 +1744,195 @@ class VulkanCommandProcessor : public CommandProcessor {
     draw_util::ViewportInfo info;
   };
   std::unique_ptr<ViewportMemo[]> viewport_memos_{new ViewportMemo[kStateMemoCount]};
+
+  // NA-2.4 owned draw programs (vulkan_draw_program.cpp, gpu_d3d_program):
+  // for each run of a pilot list (by buffer and the state it starts in), the
+  // derived state of each of its draws in order. A draw whose state hash,
+  // shaders and draw words match its recorded ones takes the recorded
+  // shaders, primitive processing, translations, pipeline and viewport
+  // instead of deriving them; texture, sampler, target, constant and
+  // binding work stays, since it acts on state outside the draw.
+  //
+  // NA-2.3: an indexed program draw reads its indices from an index
+  // version, a copy of the guest range in a device-local arena made once
+  // per generation of the range: the shared memory's watch on the range
+  // (CPU writes and GPU writes such as resolves) ends a generation. Until
+  // then the draw neither processes nor requests the guest range. A written
+  // version is retired, and its space reused once the last submission that
+  // read it has completed: no fence over the arena.
+  struct IndexVersion {
+    uint32_t guest_base = 0;
+    uint32_t bytes = 0;
+    VkDeviceSize offset = 0;
+    uint64_t last_submission = 0;
+    uint64_t verify_hash = 0;  // shadow mode: the guest bytes when copied
+    bool alive = false;
+    // Set by the watch callback (guest or GPU thread, global lock held).
+    std::atomic<bool> written{false};
+  };
+  struct ProgramDraw {
+    bool valid = false;
+    // Inputs: the draw is the recorded one while these hold.
+    uint64_t memo_state = 0;
+    const void* active_vertex_shader = nullptr;
+    const void* active_pixel_shader = nullptr;
+    uint32_t prim_type = 0;
+    uint32_t index_count = 0;
+    uint32_t initiator = 0;
+    uint32_t dma_base = 0;
+    uint32_t dma_size = 0;
+    uint32_t resolution_scale = 0;
+    double hud_squeeze = 0.0;
+    double hud_scale = 0.0;
+    bool major_mode_explicit = false;
+    bool object_slot = false;
+    bool hud_draw = false;
+    // Outputs.
+    VulkanShader* vertex_shader = nullptr;
+    VulkanShader* pixel_shader = nullptr;
+    bool primitive_polygonal = false;
+    bool is_rasterization_done = false;
+    bool coverage_from_shader = false;
+    reg::RB_DEPTHCONTROL depth_control;
+    uint32_t color_mask = 0;
+    PrimitiveProcessor::ProcessingResult primitive;
+    SpirvShaderTranslator::Modification vertex_modification;
+    SpirvShaderTranslator::Modification pixel_modification;
+    VulkanShader::VulkanTranslation* vertex_translation = nullptr;
+    VulkanShader::VulkanTranslation* pixel_translation = nullptr;
+    uint32_t render_pass_key = 0;
+    void* pipeline_handle = nullptr;
+    draw_util::ViewportInfo viewport;
+    uint32_t index_version = UINT32_MAX;
+  };
+  // Draws a program keeps at most (a longer list draws the rest as usual).
+  static constexpr uint32_t kMaxProgramDraws = 4096;
+  struct DrawProgram {
+    std::vector<ProgramDraw> draws;
+    uint32_t last_swap = 0;
+    uint64_t runs = 0;
+    // The settings its draws were recorded under, checked once a run: a
+    // change drops the draws. The derivation reads them, but they only
+    // change between frames.
+    uint32_t resolution_scale = 0;
+    double hud_squeeze = 0.0;
+    double hud_scale = 0.0;
+    bool object_motion = false;
+    bool reactive_marks = false;
+    bool glow_depth_test = false;
+  };
+  // Key: the buffer (address << 32 | dwords) mixed with the state hash and
+  // shaders at its start, so each pass that runs the list has its own.
+  std::unordered_map<uint64_t, DrawProgram> draw_programs_;
+  DrawProgram* draw_program_ = nullptr;
+  // gpu_d3d_program 4: what a timed run points at (nothing is recorded).
+  DrawProgram draw_program_timed_;
+  // The run's program key, looked up at its first draw (DrawProgramResolve).
+  bool draw_program_pending_ = false;
+  // The run's program has scene object slots to check by draw.
+  bool draw_program_object_motion_ = false;
+  uint64_t draw_program_pending_key_ = 0;
+  struct ProgramCacheEntry {
+    uint64_t key = 0;
+    DrawProgram* program = nullptr;
+  };
+  static constexpr size_t kProgramCacheSize = 256;
+  std::array<ProgramCacheEntry, kProgramCacheSize> draw_program_cache_{};
+  uint32_t draw_program_draw_ = 0;  // the next draw's index in the program
+  uint32_t draw_program_mode_ = 0;
+  uint32_t draw_program_swaps_ = 0;
+  // Versions are never removed (a retired one keeps its slot), so a
+  // program draw's version index stays valid and the watch callback's
+  // pointer too.
+  std::deque<IndexVersion> index_versions_;
+  std::unordered_map<uint64_t, uint32_t> index_version_by_range_;
+  struct RetiredIndexVersion {
+    VkDeviceSize offset, size;
+    // The last submission that reads it, and the current one when retired.
+    uint64_t last_submission, retired_submission;
+    std::chrono::steady_clock::time_point retired;
+  };
+  std::deque<RetiredIndexVersion> retired_index_versions_;
+  // The arena: device-local, first fit over the free ranges (offset, size).
+  static constexpr VkDeviceSize kIndexArenaSize = VkDeviceSize(16) << 20;
+  VkBuffer index_arena_buffer_ = VK_NULL_HANDLE;
+  VkDeviceMemory index_arena_memory_ = VK_NULL_HANDLE;
+  bool index_arena_failed_ = false;
+  bool index_arena_capacity_logged_ = false;
+  std::map<VkDeviceSize, VkDeviceSize> index_arena_free_;
+  struct DrawProgramStats {
+    uint64_t runs = 0, programs_made = 0, evicted = 0;
+    uint64_t draws = 0, hits = 0, recorded = 0, unrecordable = 0;
+    uint64_t miss[6] = {};  // by DrawProgramMiss
+    uint64_t index_hits = 0, index_stale = 0;
+    // The old derivation run for a draw inside a program (performance mode:
+    // misses only), by step.
+    uint64_t derived_analysis = 0, derived_primitives = 0, derived_translation = 0,
+             derived_pipeline = 0, derived_viewport = 0;
+    uint64_t shadow_compared = 0, shadow_mismatches = 0, shadow_index_mismatches = 0;
+    uint64_t versions_made = 0, version_bytes = 0, versions_retired = 0, versions_freed = 0,
+             arena_full = 0;
+    uint64_t retire_submissions = 0;
+    double retire_ms = 0.0, retire_ms_max = 0.0;
+    // With gpu_draw_cost_model, by mode (an in-run A/B toggles it).
+    // By mode: the timed draws, and the program lookups at list entry.
+    uint64_t issue_ns[5] = {}, issue_draws[5] = {}, begin_ns[5] = {};
+    uint32_t logs = 0;
+  } draw_program_stats_;
+  enum DrawProgramMiss : uint32_t {
+    kMissNew,         // no draw recorded at this index
+    kMissState,       // state hash or shaders differ
+    kMissDraw,        // draw words differ
+    kMissSettings,    // resolution scale, HUD or object slot differ
+    kMissIndex,       // the index version was retired
+    kMissTargets,     // the render pass differs
+  };
+  // What a drawn draw derived, for DrawProgramRecord.
+  struct ProgramDrawOutputs {
+    uint64_t memo_state;
+    xenos::PrimitiveType prim_type;
+    uint32_t index_count;
+    bool major_mode_explicit;
+    bool indexed;
+    VulkanShader* vertex_shader;
+    VulkanShader* pixel_shader;
+    bool primitive_polygonal;
+    bool is_rasterization_done;
+    reg::RB_DEPTHCONTROL depth_control;
+    uint32_t color_mask;
+    const PrimitiveProcessor::ProcessingResult* primitive;
+    SpirvShaderTranslator::Modification vertex_modification;
+    SpirvShaderTranslator::Modification pixel_modification;
+    VulkanShader::VulkanTranslation* vertex_translation;
+    VulkanShader::VulkanTranslation* pixel_translation;
+    uint32_t render_pass_key;
+    void* pipeline_handle;
+    const draw_util::ViewportInfo* viewport;
+    uint32_t resolution_scale;
+    double hud_squeeze;
+    double hud_scale;
+    bool object_slot;
+    bool indices_owned;
+    uint32_t index_version;
+  };
+  // Records the draw into its program slot, or in shadow mode (compare)
+  // compares it with the recorded one first and counts what differs.
+  void DrawProgramRecord(ProgramDraw& draw, bool recordable, bool compare,
+                         const ProgramDrawOutputs& outputs);
+  bool SupportsDrawPrograms() const override { return true; }
+  void DrawProgramBegin(uint64_t key) override;
+  void DrawProgramResolve();
+  void DrawProgramEnd() override;
+  void DrawProgramFrame();
+  bool EnsureIndexArena();
+  // The live version of [guest_base, + bytes), made (watch, request, copy)
+  // if there is none; UINT32_MAX if it cannot be made.
+  uint32_t AcquireIndexVersion(uint32_t guest_base, uint32_t bytes);
+  void RetireIndexVersion(uint32_t version);
+  void FreeRetiredIndexVersions();
+  static void IndexVersionWritten(const std::unique_lock<std::recursive_mutex>& global_lock,
+                                  void* context, void* data, uint64_t argument,
+                                  bool invalidated_by_gpu);
   // Pixel texture sets are pushed rather than allocated and written when the
   // device has VK_KHR_push_descriptor and the set has at most
   // kMaxPushedTextureBindings bindings (the minimum maxPushDescriptors).
@@ -1514,6 +1952,9 @@ class VulkanCommandProcessor : public CommandProcessor {
   VkRenderPass current_render_pass_;
   const VulkanRenderTargetCache::Framebuffer* current_framebuffer_;
   bool in_render_pass_ = false;
+#if defined(REXGPU_FH1_ORDERED_CENSUS)
+  uint64_t ordered_census_pass_ = 0;
+#endif
 
   // Currently bound graphics pipeline, either from the pipeline cache (with
   // potentially deferred creation - current_external_graphics_pipeline_ is
