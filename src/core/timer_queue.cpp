@@ -81,16 +81,20 @@ class TimerQueue {
           }
           wait_items.swap(pending_);
         }
-        wait_items.sort(comp);
-        wait_queue.merge(wait_items, comp);
+        if (!wait_items.empty()) {
+          wait_items.sort(comp);
+          wait_queue.merge(wait_items, comp);
+        }
       }
 
       {
-        // Check wait queue, invoke callbacks and reschedule
+        // Check wait queue, invoke callbacks and reschedule without allocating/freeing
+        // forward_list nodes for recurring timers (splice_after relinks the existing node).
         std::forward_list<std::shared_ptr<WaitItem>> wait_items;
         while (!wait_queue.empty() && wait_queue.front()->due_ <= clock::now()) {
-          auto wait_item = std::move(wait_queue.front());
-          wait_queue.pop_front();
+          std::forward_list<std::shared_ptr<WaitItem>> current;
+          current.splice_after(current.before_begin(), wait_queue, wait_queue.before_begin());
+          auto& wait_item = current.front();
 
           // Ensure that it isn't disarmed
           auto state = WaitItem::State::kIdle;
@@ -107,7 +111,7 @@ class TimerQueue {
               wait_item->due_ += wait_item->interval_;
               wait_item->state_.store(WaitItem::State::kIdle, std::memory_order_release);
               wait_item->state_.notify_all();
-              wait_items.push_front(std::move(wait_item));
+              wait_items.splice_after(wait_items.before_begin(), current, current.before_begin());
             } else {
               wait_item->state_.store(WaitItem::State::kDisarmed, std::memory_order_release);
               wait_item->state_.notify_all();
@@ -117,8 +121,10 @@ class TimerQueue {
             assert_true(WaitItem::State::kDisarmed == state);
           }
         }
-        wait_items.sort(comp);
-        wait_queue.merge(wait_items, comp);
+        if (!wait_items.empty()) {
+          wait_items.sort(comp);
+          wait_queue.merge(wait_items, comp);
+        }
       }
     }
   }

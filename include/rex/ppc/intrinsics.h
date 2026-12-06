@@ -158,6 +158,14 @@ inline float simde_mm_vmsum_narrow_result(double accumulator) noexcept {
 // vmsum3 form then discards y + w and adds y alone. Spare lanes can raise host
 // FP exception flags the scalar code did not, which is harmless: the flags are
 // masked and the guest FPSCR does not read them.
+#if defined(__GNUC__) || defined(__clang__)
+#define REX_VMSUM_ALWAYS_INLINE [[gnu::always_inline]] inline
+#elif defined(_MSC_VER)
+#define REX_VMSUM_ALWAYS_INLINE __forceinline
+#else
+#define REX_VMSUM_ALWAYS_INLINE inline
+#endif
+
 namespace detail {
 
 #if defined(__aarch64__) || defined(_M_ARM64)
@@ -167,7 +175,7 @@ struct VmsumProducts {
   float64x2_t high;
 };
 
-inline VmsumProducts vmsum_products(simde__m128 a, simde__m128 b) noexcept {
+REX_VMSUM_ALWAYS_INLINE VmsumProducts vmsum_products(simde__m128 a, simde__m128 b) noexcept {
   const float32x4_t va = simde__m128_to_neon_f32(a);
   const float32x4_t vb = simde__m128_to_neon_f32(b);
   return {vmulq_f64(vcvt_f64_f32(vget_low_f32(va)), vcvt_f64_f32(vget_low_f32(vb))),
@@ -175,25 +183,25 @@ inline VmsumProducts vmsum_products(simde__m128 a, simde__m128 b) noexcept {
 }
 
 // The accumulator is lane 0 of the result.
-inline float64x2_t vmsum3_accumulate_vector(simde__m128 a, simde__m128 b) noexcept {
+REX_VMSUM_ALWAYS_INLINE float64x2_t vmsum3_accumulate_vector(simde__m128 a, simde__m128 b) noexcept {
   const VmsumProducts p = vmsum_products(a, b);
   const float64x2_t pairs = vaddq_f64(p.high, p.low);    // (y + w, x + z)
   return vaddq_f64(vextq_f64(pairs, pairs, 1), p.high);  // lane 0: (x + z) + y
 }
 
-inline float64x2_t vmsum4_accumulate_vector(simde__m128 a, simde__m128 b) noexcept {
+REX_VMSUM_ALWAYS_INLINE float64x2_t vmsum4_accumulate_vector(simde__m128 a, simde__m128 b) noexcept {
   const VmsumProducts p = vmsum_products(a, b);
   const float64x2_t pairs = vaddq_f64(p.high, p.low);   // (y + w, x + z)
   return vaddq_f64(vextq_f64(pairs, pairs, 1), pairs);  // lane 0: (x + z) + (y + w)
 }
 
-inline double vmsum_accumulator(float64x2_t accumulator) noexcept {
+REX_VMSUM_ALWAYS_INLINE double vmsum_accumulator(float64x2_t accumulator) noexcept {
   return vgetq_lane_f64(accumulator, 0);
 }
 
 // simde_mm_vmsum_narrow_result on lane 0, broadcast to all four lanes.
 // The constants are chosen to be MOVI immediates, so most need no load.
-inline simde__m128 vmsum_narrow_broadcast(float64x2_t accumulator) noexcept {
+REX_VMSUM_ALWAYS_INLINE simde__m128 vmsum_narrow_broadcast(float64x2_t accumulator) noexcept {
   const float32x2_t narrowed = vcvt_f32_f64(accumulator);
   const uint32x2_t result = vreinterpret_u32_f32(narrowed);
   // +/-infinity is the only value whose bits shifted left once are FF000000.
@@ -215,7 +223,7 @@ struct VmsumProducts {
   simde__m128d high;
 };
 
-inline VmsumProducts vmsum_products(simde__m128 a, simde__m128 b) noexcept {
+REX_VMSUM_ALWAYS_INLINE VmsumProducts vmsum_products(simde__m128 a, simde__m128 b) noexcept {
 #if defined(__AVX__)
   const simde__m256d product =
       simde_mm256_mul_pd(simde_mm256_cvtps_pd(a), simde_mm256_cvtps_pd(b));
@@ -228,24 +236,24 @@ inline VmsumProducts vmsum_products(simde__m128 a, simde__m128 b) noexcept {
 }
 
 // The accumulator is lane 0 of the result.
-inline simde__m128d vmsum3_accumulate_vector(simde__m128 a, simde__m128 b) noexcept {
+REX_VMSUM_ALWAYS_INLINE simde__m128d vmsum3_accumulate_vector(simde__m128 a, simde__m128 b) noexcept {
   const VmsumProducts p = vmsum_products(a, b);
   const simde__m128d pairs = simde_mm_add_pd(p.high, p.low);           // (y + w, x + z)
   return simde_mm_add_sd(simde_mm_unpackhi_pd(pairs, pairs), p.high);  // (x + z) + y
 }
 
-inline simde__m128d vmsum4_accumulate_vector(simde__m128 a, simde__m128 b) noexcept {
+REX_VMSUM_ALWAYS_INLINE simde__m128d vmsum4_accumulate_vector(simde__m128 a, simde__m128 b) noexcept {
   const VmsumProducts p = vmsum_products(a, b);
   const simde__m128d pairs = simde_mm_add_pd(p.high, p.low);          // (y + w, x + z)
   return simde_mm_add_sd(simde_mm_unpackhi_pd(pairs, pairs), pairs);  // (x + z) + (y + w)
 }
 
-inline double vmsum_accumulator(simde__m128d accumulator) noexcept {
+REX_VMSUM_ALWAYS_INLINE double vmsum_accumulator(simde__m128d accumulator) noexcept {
   return simde_mm_cvtsd_f64(accumulator);
 }
 
 // simde_mm_vmsum_narrow_result on lane 0, broadcast to all four lanes.
-inline simde__m128 vmsum_narrow_broadcast(simde__m128d accumulator) noexcept {
+REX_VMSUM_ALWAYS_INLINE simde__m128 vmsum_narrow_broadcast(simde__m128d accumulator) noexcept {
   const simde__m128i result =
       simde_mm_castps_si128(simde_mm_cvtsd_ss(simde_mm_castpd_ps(accumulator), accumulator));
   const simde__m128i magnitude = simde_mm_set1_epi32(0x7FFFFFFF);
@@ -268,23 +276,25 @@ inline simde__m128 vmsum_narrow_broadcast(simde__m128d accumulator) noexcept {
 }
 #endif
 
-inline double vmsum3_accumulate(simde__m128 a, simde__m128 b) noexcept {
+REX_VMSUM_ALWAYS_INLINE double vmsum3_accumulate(simde__m128 a, simde__m128 b) noexcept {
   return vmsum_accumulator(vmsum3_accumulate_vector(a, b));
 }
 
-inline double vmsum4_accumulate(simde__m128 a, simde__m128 b) noexcept {
+REX_VMSUM_ALWAYS_INLINE double vmsum4_accumulate(simde__m128 a, simde__m128 b) noexcept {
   return vmsum_accumulator(vmsum4_accumulate_vector(a, b));
 }
 
 }  // namespace detail
 
-inline simde__m128 simde_mm_vmsum3fp128(simde__m128 a, simde__m128 b) noexcept {
+REX_VMSUM_ALWAYS_INLINE simde__m128 simde_mm_vmsum3fp128(simde__m128 a, simde__m128 b) noexcept {
   return detail::vmsum_narrow_broadcast(detail::vmsum3_accumulate_vector(a, b));
 }
 
-inline simde__m128 simde_mm_vmsum4fp128(simde__m128 a, simde__m128 b) noexcept {
+REX_VMSUM_ALWAYS_INLINE simde__m128 simde_mm_vmsum4fp128(simde__m128 a, simde__m128 b) noexcept {
   return detail::vmsum_narrow_broadcast(detail::vmsum4_accumulate_vector(a, b));
 }
+
+#undef REX_VMSUM_ALWAYS_INLINE
 
 // rexglue ports (sasrt-nx, 2026-10-12): on AArch64 the helpers below are the one NEON instruction that does what the
 // VMX instruction does, instead of the x86 emulation compiled through simde (vperm: two pshufb, each an AND and a TBL

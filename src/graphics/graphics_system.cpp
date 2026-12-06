@@ -283,12 +283,27 @@ X_STATUS GraphicsSystem::SetupGuestGpu(runtime::FunctionDispatcher* function_dis
           if (REXCVAR_GET(high_resolution_timer_waits)) {
             rex::thread::SleepUntil(std::chrono::steady_clock::now() + remaining_time,
                                     kVblankTimerSpinTime);
-          } else if (remaining_time > kVblankSpinTime) {
-            std::this_thread::sleep_for(remaining_time - kVblankSpinTime);
-          }
-          while (vsync_worker_running_ && !chrono::Clock::guest_time_paused() &&
-                 chrono::Clock::QueryGuestTickCount() < deadline_ticks) {
-            std::this_thread::yield();
+          } else {
+#if defined(__SWITCH__)
+            // Horizon's svcSleepThread has sub-100 us wake accuracy; spinning
+            // std::this_thread::yield() for 500 us at latency-critical priority
+            // generates tens of thousands of kernel traps/s and starves game cores.
+            if (remaining_time > kVblankTimerSpinTime) {
+              std::this_thread::sleep_for(remaining_time - kVblankTimerSpinTime);
+            }
+            while (vsync_worker_running_ && !chrono::Clock::guest_time_paused() &&
+                   chrono::Clock::QueryGuestTickCount() < deadline_ticks) {
+              std::this_thread::sleep_for(std::chrono::microseconds(50));
+            }
+#else
+            if (remaining_time > kVblankSpinTime) {
+              std::this_thread::sleep_for(remaining_time - kVblankSpinTime);
+            }
+            while (vsync_worker_running_ && !chrono::Clock::guest_time_paused() &&
+                   chrono::Clock::QueryGuestTickCount() < deadline_ticks) {
+              std::this_thread::yield();
+            }
+#endif
           }
         }
         return 0;

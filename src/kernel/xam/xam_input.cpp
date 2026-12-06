@@ -204,7 +204,7 @@ REX_EXPORT(__imp__XamEnableInactivityProcessing,
            rex::kernel::xam::XamEnableInactivityProcessing_entry)
 REX_EXPORT(__imp__XamInputGetCapabilities, rex::kernel::xam::XamInputGetCapabilities_entry)
 REX_EXPORT(__imp__XamInputGetCapabilitiesEx, rex::kernel::xam::XamInputGetCapabilitiesEx_entry)
-REX_EXPORT(__imp__XamInputGetState, rex::kernel::xam::XamInputGetState_entry)
+REX_EXPORT_OVERRIDABLE(__imp__XamInputGetState, rex::kernel::xam::XamInputGetState_entry)
 REX_EXPORT(__imp__XamInputSetState, rex::kernel::xam::XamInputSetState_entry)
 REX_EXPORT(__imp__XamInputGetKeystroke, rex::kernel::xam::XamInputGetKeystroke_entry)
 REX_EXPORT(__imp__XamInputGetKeystrokeEx, rex::kernel::xam::XamInputGetKeystrokeEx_entry)

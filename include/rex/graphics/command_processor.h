@@ -318,6 +318,11 @@ class CommandProcessor {
   virtual void FlushCpuVisibleResults() {}
   virtual void ExecuteIndirectBuffer(uint32_t ptr, uint32_t length);
   bool ExecutePacket(memory::RingBuffer* reader);
+  // ExecutePacket's body, inlined into the indirect buffer loop (one call less per packet); the census and the packet
+  // recorder, off while playing, are in ExecutePacketExtras.
+  inline bool ExecutePacketInline(memory::RingBuffer* reader);
+  void ExecutePacketExtras(memory::RingBuffer* reader, uint32_t packet, uint32_t packet_offset);
+  bool InLaterTile() const;
   bool ExecutePacketType0(memory::RingBuffer* reader, uint32_t packet);
   bool ExecutePacketType1(memory::RingBuffer* reader, uint32_t packet);
   bool ExecutePacketType2(memory::RingBuffer* reader, uint32_t packet);
@@ -385,14 +390,113 @@ class CommandProcessor {
   // shader loads, swaps) in the same order. Packets whose effects the CPU
   // sees wait for the recorder first. Backends opt in.
   virtual bool SupportsRecordThread() const { return false; }
+  // With gpu_record_thread: the backend names a shader load's Shader on the decoding thread, from the microcode as
+  // it is when the packet is decoded (no hash of every load, and exact when the title patches it afterwards). It may
+  // touch only state no recorder-side function uses. nullptr: not identified. The recorder then gets the Shader:
+  // OnIdentifiedShaderLoaded runs there, in order with the draws, before it becomes the active shader.
+  virtual bool SupportsDecoderShaderIdentity() const { return false; }
+  virtual Shader* IdentifyShaderOnDecoder(xenos::ShaderType shader_type, uint32_t guest_address,
+                                          const uint32_t* host_address, uint32_t dword_count) {
+    (void)shader_type; (void)guest_address; (void)host_address; (void)dword_count;
+    return nullptr;
+  }
+  virtual void OnIdentifiedShaderLoaded(xenos::ShaderType shader_type, Shader* shader) {
+    (void)shader_type; (void)shader;
+  }
+  // Recorder-ordered occlusion queries (PM4_EVENT_WRITE_ZPD): when true, ReplayEventWriteZpd
+  // enqueues a plain-data kRecordEventWriteZpd record (with record_split_) or invokes
+  // ExecuteEventWriteZpd directly so the backend brackets draws with host GPU counters on the
+  // recorder thread without stalling the decoder.
+  virtual bool SupportsRecorderOcclusionQueries() const { return false; }
+  virtual bool IsLaterTileZpd() const { return false; }
+  virtual void ExecuteEventWriteZpd(uint32_t sample_count_addr, bool later_tile) {
+    (void)sample_count_addr;
+    (void)later_tile;
+  }
+  // Decoder-side capture hooks (veinte44/veinte45): called on the decoder thread only while SetDecoderCaptureHook(true).
+  virtual void OnDecoderRegisterWrite(uint32_t start_index, uint32_t num_registers) {
+    (void)start_index; (void)num_registers;
+  }
+  virtual void OnDecoderDrawRecorded() {}
+  virtual void OnDecoderInterrupt(uint32_t cpu_mask) { (void)cpu_mask; }
+  virtual void OnDecoderEventWriteZpd(uint32_t sample_count_addr) { (void)sample_count_addr; }
+  void SetDecoderCaptureHook(bool enabled) { decoder_capture_hook_ = enabled; }
+  void ReplayInterrupt(uint32_t cpu_mask);
+  void ReplayEventWriteZpd(uint32_t sample_count_addr);
+  struct SkippedShaderLoad {
+    bool valid = false;
+    xenos::ShaderType type = xenos::ShaderType::kVertex;
+    uint32_t address = 0;
+    const uint32_t* ucode = nullptr;
+    uint32_t dword_count = 0;
+  };
+  const SkippedShaderLoad& skipped_shader_load(bool is_ps) const { return d3d_skipped_load_[is_ps]; }
+  uint64_t skipped_shader_load_seq(bool is_ps) const { return d3d_skipped_load_seq_[is_ps]; }
+  void SetSkippedShaderLoad(bool is_ps, const SkippedShaderLoad& load) {
+    d3d_skipped_load_[is_ps] = load;
+    ++d3d_skipped_load_seq_[is_ps];
+    d3d_skipped_loads_pending_ = d3d_skipped_load_[0].valid || d3d_skipped_load_[1].valid;
+  }
+  void ClearSkippedShaderLoad(bool is_ps) {
+    d3d_skipped_load_[is_ps].valid = false;
+    d3d_skipped_loads_pending_ = d3d_skipped_load_[0].valid || d3d_skipped_load_[1].valid;
+  }
+  void RecordIdentifiedShaderPointer(xenos::ShaderType shader_type, Shader* shader);
+  // The tiling pass of the draw being issued (IssueDraw, IssueCopy): the decoder's at the draw's packet.
+  int32_t DrawTilingPass() const { return draw_tiling_pass_; }
   bool record_split() const { return record_split_; }
+  uint32_t trace_ib_depth() const { return trace_ib_depth_; }
+  // Inline fast-path for SkipMode(): avoids an out-of-line call on every packet (~90k/frame) when not skipping.
+  int32_t SkipModeFast() const {
+    if (__builtin_expect(!d3d_skip_visible_, 1)) {
+      if (!later_tile_skip_ || TilingPassOfSelect() <= 0) return 0;
+      const uint32_t* values = (record_split_ ? decode_register_file_.get() : register_file_)->values;
+      return ((values[XE_GPU_REG_PA_SC_WINDOW_OFFSET] >> 16) & 0x7FFF) ? later_tile_skip_ : 0;
+    }
+    return SkipMode();
+  }
+  // What the decoder ran since the backend last read and cleared it (FH1-nx's 10 s report): packets by type,
+  // type-3 packets by opcode, indirect buffers and their dwords, and the waits for the recorder (RecordSync).
+  struct DecodeCounts {
+    uint64_t packets[4] = {};
+    uint64_t type3[128] = {};
+    uint64_t ibs = 0, ib_dwords = 0;
+    uint64_t record_syncs = 0;
+  };
+  DecodeCounts decode_counts_;
+  // FH1-nx (2026-11-18): the decoder's time by packet class, measured only while decode_timing_ is on (a second every
+  // so often: two counter reads a packet cost ~7 % of the decoder). Written by the decoder thread, read by the one that
+  // switched it on, once it is off again. Classes: 0 type-0 register runs, 1 draws, 2 constants, 3 shader loads,
+  // 4 bin mask / select, 5 other type-3 (events, waits, reg writes), 6 type-1/2. Indirect buffer packets are not
+  // timed themselves (their packets are).
+  static constexpr uint32_t kDecodeTimingClasses = 8;
+  std::atomic<bool> decode_timing_{false};
+  uint64_t decode_timing_ticks_[kDecodeTimingClasses] = {};
+  uint64_t decode_timing_calls_[kDecodeTimingClasses] = {};
+  static uint64_t DecodeTimingTick() {
+#if defined(__aarch64__)
+    uint64_t v;
+    // cntpct_el0, as libnx's armGetSystemTick: Horizon traps EL0 reads of cntvct_el0 (the 2026-11-18 console crash).
+    asm volatile("mrs %0, cntpct_el0" : "=r"(v));
+    return v;
+#else
+    return uint64_t(std::chrono::steady_clock::now().time_since_epoch().count());
+#endif
+  }
   // The register file the decoder reads: the shadow while split.
   RegisterFile& decode_regs() { return record_split_ ? *decode_register_file_ : *register_file_; }
+  const RegisterFile& decode_regs() const { return record_split_ ? *decode_register_file_ : *register_file_; }
   // Register writes from packets: applied directly, or recorded while split.
   void PacketWriteRegister(uint32_t index, uint32_t value);
   // `base` is guest (big-endian) data; recorded by copy while split.
   void PacketWriteRegistersFromMem(uint32_t start_index, const uint32_t* base,
                                    uint32_t num_registers);
+  // `base` is already in host (little-endian) byte order; avoids double byte-swap on cached replays.
+  void PacketWriteRegistersHost(uint32_t start_index, const uint32_t* base,
+                                uint32_t num_registers);
+  // Fast path when record_split_ && elide_unchanged_registers_ && !hooks && !record_cost_enabled_.
+  void PacketWriteRegistersFromMemFast(uint32_t start_index, const uint32_t* base,
+                                       uint32_t num_registers);
   // Runs `fn` on the recorder in order (directly when not split).
   void RecordCall(std::function<void()> fn);
   // Hands the recorded work so far to the recorder.
@@ -442,6 +546,9 @@ class CommandProcessor {
   // recorder is then idle until the next publish, so this thread may touch
   // backend state until it records again.
   void RecordSync();
+  // gpu_decode_time_max_lag: before a decode-time write-back or interrupt, waits while the recorder is more than that
+  // many published batches behind, so the game is never told "reached here" while the recorder is far behind it.
+  void RecordLagGuard();
 
   // "Actual" is for the command processor thread, to be read by the
   // implementations.
@@ -499,6 +606,11 @@ class CommandProcessor {
 
   std::unique_ptr<rex::thread::Event> write_ptr_index_event_;
   std::atomic<uint32_t> write_ptr_index_;
+  std::atomic<bool> write_ptr_waiting_{false};
+  // Torchlight : réinitialisation de l'anneau demandée par le thread du jeu (InitializeRingBuffer), appliquée par le
+  // thread du GPU (seul à écrire read_ptr_index_). Sans cela, une réinitialisation pendant ExecutePrimaryBuffer était
+  // écrasée par l'ancienne position de lecture : interblocage au démarrage, au hasard (fence jamais exécutée).
+  std::atomic<bool> ring_reset_pending_{false};
 
   // Some titles submit writes beyond the emulated register file range in PM4
   // packets. Preserve these values so dependent packet logic can still observe
@@ -553,35 +665,74 @@ class CommandProcessor {
   const char* legacy_readback_memexport_cvar_name_ = nullptr;
 #endif  // REX_HAS_VULKAN
 
+ protected:
+  static constexpr uint32_t kRecordRun = 0;
+  static constexpr uint32_t kRecordOne = 1;
+  // Optional fast path for backends to process consecutive kRecordRun / kRecordOne register ops
+  // inline without per-op virtual dispatch. Returns number of words consumed, or 0 to fall back.
+  virtual size_t ExecuteRecordRegisterRun(const uint32_t* words, size_t count) {
+    (void)words;
+    (void)count;
+    return 0;
+  }
+
  private:
-  // Leaves new elements uninitialized on resize: a register run is resized
-  // into the batch and then overwritten whole, so zeroing it first is wasted
-  // work on the decoder thread.
-  template <typename T>
-  struct DefaultInitAllocator : std::allocator<T> {
-    template <typename U>
-    struct rebind {
-      using other = DefaultInitAllocator<U>;
-    };
-    using std::allocator<T>::allocator;
-    template <typename U>
-    void construct(U* p) noexcept {
-      ::new (static_cast<void*>(p)) U;
+  // Pre-reserved flat append buffer for record batches: avoids std::vector's resize growth checks
+  // and repeated reallocations on the decoder thread while keeping initial footprint compact (64 KB).
+  struct RecordWords {
+    static constexpr size_t kInitialCapacity = 16384;
+    uint32_t* buf = nullptr;
+    size_t len = 0;
+    size_t cap = 0;
+
+    RecordWords() = default;
+    ~RecordWords() { delete[] buf; }
+    RecordWords(const RecordWords&) = delete;
+    RecordWords& operator=(const RecordWords&) = delete;
+
+    void Reserve(size_t n) {
+      if (n <= cap) return;
+      Grow(n);
     }
-    template <typename U, typename... Args>
-    void construct(U* p, Args&&... args) {
-      ::new (static_cast<void*>(p)) U(std::forward<Args>(args)...);
+    [[gnu::always_inline]] uint32_t* Alloc(size_t n) {
+      if (len + n > cap) [[unlikely]] {
+        Grow(len + n);
+      }
+      uint32_t* p = buf + len;
+      len += n;
+      return p;
+    }
+    [[gnu::always_inline]] void push_back(uint32_t v) { *Alloc(1) = v; }
+    void clear() noexcept { len = 0; }
+    bool empty() const noexcept { return len == 0; }
+    size_t size() const noexcept { return len; }
+    uint32_t* data() noexcept { return buf; }
+    const uint32_t* data() const noexcept { return buf; }
+    uint32_t& operator[](size_t i) noexcept { return buf[i]; }
+    const uint32_t& operator[](size_t i) const noexcept { return buf[i]; }
+
+   private:
+    [[gnu::noinline]] void Grow(size_t needed) {
+      size_t next = cap ? cap * 2 : kInitialCapacity;
+      while (next < needed) {
+        next *= 2;
+      }
+      auto* fresh = new uint32_t[next];
+      if (len) {
+        std::memcpy(fresh, buf, len * sizeof(uint32_t));
+      }
+      delete[] buf;
+      buf = fresh;
+      cap = next;
     }
   };
-  using RecordWords = std::vector<uint32_t, DefaultInitAllocator<uint32_t>>;
   struct RecordBatch {
+    RecordBatch() { words.Reserve(RecordWords::kInitialCapacity); }
     // Records: kRecordRun start count dwords (host order)..., kRecordOne index value,
     // kRecordCall function-index.
     RecordWords words;
     std::vector<std::function<void()>> fns;
   };
-  static constexpr uint32_t kRecordRun = 0;
-  static constexpr uint32_t kRecordOne = 1;
   static constexpr uint32_t kRecordCall = 2;
   struct DrawRecord {
     uint32_t packet;
@@ -595,6 +746,9 @@ class CommandProcessor {
     uint32_t dma_size;
     IndexBufferInfo index_buffer_info;
     const char* opcode_name;
+    // The tiling pass of the bin select when the packet was decoded (TilingPassOfSelect): with gpu_record_thread
+    // the recorder cannot read bin_select_, which the decoder has moved on.
+    int32_t tiling_pass;
   };
   static constexpr uint32_t kRecordDraw = 3;
   // PD-1.2: an IM_LOAD as data (type, guest address, dword count, microcode
@@ -602,6 +756,20 @@ class CommandProcessor {
   static constexpr uint32_t kRecordLoadShader = 4;
   static constexpr size_t kLoadShaderRecordWords = 7;
   void ExecuteLoadShaderRecord(const uint32_t* words);
+  // Plain-data records for EVENT_WRITE_SHD and XE_SWAP so fences and swaps never heap-allocate a std::function.
+  static constexpr uint32_t kRecordEventWriteShd = 5;
+  static constexpr size_t kEventWriteShdRecordWords = 4;  // address, data_value, number lo, number hi
+  static constexpr uint32_t kRecordXeSwap = 6;
+  static constexpr size_t kXeSwapRecordWords = 3;         // frontbuffer_ptr, width, height
+  static constexpr uint32_t kRecordEventWriteZpd = 7;
+  static constexpr size_t kEventWriteZpdRecordWords = 2;  // sample_count_addr, later_tile (0/1)
+  void ExecuteEventWriteShdRecord(const uint32_t* words);
+  void ExecuteXeSwapRecord(uint32_t frontbuffer_ptr, uint32_t frontbuffer_width, uint32_t frontbuffer_height);
+  // A load the backend identified on the decoder (IdentifyShaderOnDecoder): its record's dword count is this mark and
+  // its pointer is the Shader. false: not identified, the load takes the hashed path.
+  static constexpr uint32_t kIdentifiedLoad = 0xFFFFFFFFu;
+  bool RecordIdentifiedShaderLoad(xenos::ShaderType shader_type, uint32_t addr, const uint32_t* ucode,
+                                  uint32_t size_dwords);
   // The decoder's last recorded hashed load by shader type (vertex, pixel):
   // a load repeating it would set the same active shader, so it is not
   // recorded. Reset by an immediate load of the type.
@@ -622,20 +790,36 @@ class CommandProcessor {
   int32_t later_tile_skip_ = 0;
   // The skip mode for the packet being decoded: DL-1.1's in a census-visible buffer, else a later tile's, else 0.
   int32_t SkipMode() const;
-  struct SkippedShaderLoad {
-    bool valid = false;
-    xenos::ShaderType type = xenos::ShaderType::kVertex;
-    uint32_t address = 0;
-    const uint32_t* ucode = nullptr;
-    uint32_t dword_count = 0;
-  } d3d_skipped_load_[2];
+  SkippedShaderLoad d3d_skipped_load_[2];
+  uint64_t d3d_skipped_load_seq_[2] = {};
   bool d3d_skipped_loads_pending_ = false;
+  bool decoder_capture_hook_ = false;
   // The census half of a draw packet; true if the packet was skipped.
   bool D3dCensusDraw(memory::RingBuffer* reader, uint32_t count);
   // Skips an ALU constant packet of a visible buffer; true if skipped.
   bool D3dCensusSkipConstants(memory::RingBuffer* reader, uint32_t opcode, uint32_t count, int32_t mode);
   // Registers [first, first + count) may be skipped in a visible buffer.
-  bool D3dCensusSkippableRange(uint32_t first, uint32_t count, int32_t mode) const;
+  [[gnu::always_inline]] bool D3dCensusSkippableRange(uint32_t first, uint32_t count,
+                                                      int32_t mode) const {
+    if (!count || mode < 2) return false;
+    const uint32_t last = first + count - 1;
+    if (last < first) return false;
+    // ALU constants: from mode 2.
+    if (first >= 0x4000 && last < 0x4800) return true;
+    if (mode < 3) return false;
+    if (last >= 0x10000) return false;
+    // Fast paths: above highest kept range (0x4806) or strictly between 0x2330 and 0x4800.
+    if (first >= 0x4806) return true;
+    if (first >= 0x2330 && last < 0x4800) return true;
+    // Mode 3 kept ranges: fences, events, render targets, windows, copies, resolves, fetch 0.
+    if (first < 0x2010) return false;
+    if (first < 0x2090 && last >= 0x2080) return false;
+    if (first < 0x21FA && last >= 0x21F9) return false;
+    if (first < 0x2210 && last >= 0x2200) return false;
+    if (first < 0x2330 && last >= 0x2310) return false;
+    if (first < 0x4806 && last >= 0x4800) return false;
+    return true;
+  }
   void FlushSkippedShaderLoads();
   // An IM_LOAD's work (also a D3D-level draw's pointer load).
   void LoadGuestShader(xenos::ShaderType shader_type, uint32_t addr, uint32_t size_dwords);
@@ -690,7 +874,14 @@ class CommandProcessor {
   // validates compiled lists (gpu_d3d_list_watch) and watched lists replay
   // their register writes from a host plan (gpu_d3d_list_host_regs).
   bool d3d_list_watch_ = false;
+  bool d3d_list_crc_watch_ = false;
   bool d3d_list_host_regs_ = false;
+  bool d3d_list_pack_ = false;
+  bool d3d_list_fused_draw_ = false;
+  bool trace_ib_writers_ = false;
+  bool d3d_list_already_tried_ = false;
+  // Fast inline PM4_WAIT_REG_MEM for unpredicated 5-word packets; returns false when polling/waiting is needed.
+  bool ExecuteWaitRegMemInline(const uint32_t* payload);
   // Write watch on guest physical pages (d3d_shader_cache.cpp), shared by the
   // list compiler and the shader cache; made by the first user.
   std::unique_ptr<D3dPageWatch> d3d_page_watch_;
@@ -715,6 +906,7 @@ class CommandProcessor {
   void D3dListVerifyLoad(uint32_t type, uint32_t address, uint32_t dwords);
   void D3dListVerifyEnd();
   void D3dListSwap();
+  void D3dListResetPacked();
   // Runs packets of [base, base + count words) from word `offset` on.
   void ExecutePacketsFrom(const uint32_t* base, uint32_t count, uint32_t offset);
   // PD-1.6: scratch registers whose writes do not write back (their
@@ -733,12 +925,52 @@ class CommandProcessor {
   void ExecuteRecordBatch(RecordBatch& batch);
   void ExecuteRecordBatchTimed(RecordBatch& batch);
   bool record_split_ = false;
-  // gpu_record_elide_unchanged_registers, read when the split starts.
+  int32_t draw_tiling_pass_ = -1;
+  // gpu_prefetch_ib_bytes / 2, read at each indirect buffer: ExecutePacket's L2 prefetch distance (0: off).
+  uint32_t prefetch_l2_ahead_ = 0;
+  bool bin_mask_fast_ = false;  // gpu_type3_bin_mask_fast, read at each indirect buffer
+  // gpu_record_elide_unchanged_registers and related hot flags, read when the split starts.
   bool elide_unchanged_registers_ = false;
-  // Appends a register run (big-endian source words) to the record batch.
-  void RecordRegisterRun(uint32_t start_index, const uint32_t* base, uint32_t num_registers);
+  bool compare_runs_wide_ = true;
+  bool merge_constant_runs_ = true;
+  bool coalesce_scratch_ = true;
+  // Appends a register run to the record batch. The values are already in host
+  // byte order in decode_register_file_ at start_index (the decoder swapped
+  // them when comparing with the shadow), so no second swap is needed here.
+  void RecordRegisterRun(uint32_t start_index, uint32_t num_registers);
   std::unique_ptr<RegisterFile> decode_register_file_;
   std::unordered_map<uint32_t, uint32_t> decode_extended_register_values_;
+  // gpu_wait_sees_pending_fences: EVENT_WRITE_SHD words decoded but not yet stored by the recorder (address -> the
+  // raw word it will store, and the write's number), so a WAIT_REG_MEM later in the stream sees them without
+  // waiting for the recorder to drain.
+  struct PendingFence {
+    uint32_t address;
+    uint32_t value;
+    uint64_t number;
+  };
+  std::mutex pending_fences_mutex_;
+  std::vector<PendingFence> pending_fences_;
+  std::atomic<uint32_t> pending_fences_count_{0};
+  uint64_t pending_fence_number_ = 0;
+  // gpu_decode_time_callbacks, read when the record thread starts; and what the decoder did with it (for a report).
+  bool decode_time_callbacks_ = false;
+  uint32_t decode_time_max_lag_ = 0;
+ public:
+  uint64_t decode_time_writebacks_ = 0, decode_time_interrupts_ = 0;
+  // The recorder's lag (published batches not yet recorded) seen at the write-backs, its largest since the report
+  // took it, and how many times the guard made the decoder wait (monotonic).
+  uint32_t decode_lag_max_ = 0;
+  uint64_t decode_lag_waits_ = 0;
+  // Wall time (ns, monotonic, read by the 10 s report) each thread spent waiting, to say which stage of the chain
+  // (title -> decoder -> recorder) starves the next: the decoder with the ring empty (the title has not written yet), the
+  // decoder held by the lag guard (the recorder is more than gpu_decode_time_max_lag batches behind), the recorder with
+  // nothing queued (the decoder has not published).
+  std::atomic<uint64_t> decoder_idle_ns_{0}, decoder_lag_wait_ns_{0}, recorder_idle_ns_{0};
+  uint32_t decode_time_max_lag() const { return decode_time_max_lag_; }
+  // DL-1.2 / DL-2.1, monotonic (the window's own stats reset every 600 swaps): draws the decoder issued from a
+  // description, PM4 packets it skipped for them, and slice draws. Read by the 10 s report (fh1_dk_graphics.cpp).
+  uint64_t d3d_draw_drawn_ = 0, d3d_draw_skipped_ = 0, d3d_draw_slice_drawn_ = 0;
+ private:
   std::unique_ptr<RecordBatch> record_batch_;
   // The last float constant run recorded, while it is still the batch's last
   // record: a following run a short gap after it extends it instead.
@@ -751,7 +983,7 @@ class CommandProcessor {
   std::deque<std::unique_ptr<RecordBatch>> record_queue_;
   std::vector<std::unique_ptr<RecordBatch>> record_free_;
   uint64_t record_published_ = 0;
-  uint64_t record_completed_ = 0;
+  std::atomic<uint64_t> record_completed_{0};
   // PD-1.5, under record_mutex_: whether the recorder sleeps on record_ready_
   // and how many RecordSync callers wait on record_done_, so each side
   // notifies only when someone waits.

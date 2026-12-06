@@ -39,6 +39,7 @@ static_assert(REX_PLATFORM_LINUX || REX_PLATFORM_MAC, "This file is POSIX-only")
 // Horizon has no sys/syscall.h. The shim provides affinity, priority, cpu_set_t
 // and the thread id. See core/threading_switch.h.
 #include "threading_switch.h"
+#include "address_event_core.h"  // sasrt-nx (2026-11-10; port 65, thread_event_address_wait)
 // The pool of thread stacks (switch_reaper below) allocates the blocks the way
 // libnx would (memalign) and sizes them the way libnx carves them (struct _reent).
 #include <malloc.h>
@@ -92,6 +93,15 @@ REXCVAR_DEFINE_BOOL(thread_wait_blocking, true, "Threading",
                     "Event-driven waits: WaitMultiple parks on a wake point instead of polling every 1 ms, "
                     "and alertable waits are woken by the queued APC hint instead of a 1 ms poll slice. "
                     "false = the original 1 ms polling (A/B; also the fallback if a hang is suspected)");
+// sasrt-nx (2026-11-10; port 65): events wait on an address on the Switch (docs/ultimate-fixes.md, row 65).
+REXCVAR_DEFINE_BOOL(thread_event_address_wait, true, "Threading",
+                    "Switch: a thread blocked on an event sleeps on an address (svcWaitForAddress) instead of the "
+                    "event mutex's condition variable, so waking it no longer hands it the mutex before it runs (a "
+                    "Set of the same event then waited behind a woken thread with no core yet: 5.5 % of the game "
+                    "thread in SASRT's handheld race). An auto-reset Set that finds a thread blocked releases it "
+                    "directly, a manual-reset Set every blocked thread (the 360's semantics). false = the condition "
+                    "variable, as before")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 REXCVAR_DEFINE_BOOL(thread_signal_skip_idle, true, "Threading",
                     "Setting an event or releasing a semaphore that no thread is blocked on does not call the "
                     "condition variable's notify (on Horizon always a syscall, svcSignalProcessWideKey, even with "
@@ -105,6 +115,25 @@ REXCVAR_DEFINE_INT32(thread_alertable_slice_ms, 8, "Threading",
 REXCVAR_DEFINE_INT32(thread_multiwait_safety_ms, 20, "Threading",
                      "With thread_wait_blocking: a parked WaitMultiple re-polls its handles at least this "
                      "often even if nobody poked it (safety net against a state change that did not notify)");
+REXCVAR_DEFINE_BOOL(thread_semaphore_wake_one, true, "Threading",
+                    "Port 192: wake min(release_count, waiters) threads on Semaphore::Release instead of notify_all");
+REXCVAR_DEFINE_BOOL(thread_mutant_release_lockfree, true, "Threading",
+                    "Port 146: release uncontended Mutant without locking its mutex when cond_waiters_ == 0")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+#if defined(__SWITCH__)
+REXCVAR_DEFINE_BOOL(switch_yield_backoff, true, "Threading",
+                    "Port 56: after >switch_yield_backoff_after yields within 20 us, sleep switch_yield_backoff_us "
+                    "instead of spinning in svcSleepThread(0)");
+REXCVAR_DEFINE_INT32(switch_yield_backoff_after, 16, "Threading",
+                     "Consecutive quick yields (<20 us apart) before switch_yield_backoff sleeps (1-1000)")
+    .range(1, 1000);
+REXCVAR_DEFINE_INT32(switch_yield_backoff_us, 100, "Threading",
+                     "Microsecond sleep per polling yield once switch_yield_backoff engages (1-2000)")
+    .range(1, 2000);
+REXCVAR_DEFINE_STRING(switch_yield_backoff_exempt, "", "Threading",
+                      "Comma-separated thread name prefixes exempt from switch_yield_backoff sleep")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+#endif
 
 namespace rex::thread {
 
@@ -239,7 +268,52 @@ uint32_t current_thread_system_id() {
 #endif
 }
 
+#if defined(__SWITCH__)
+namespace {
+thread_local bool t_yield_backoff_exempt = false;
+
+bool IsYieldBackoffExemptName(std::string_view name) {
+  static const std::vector<std::string> prefixes = [] {
+    std::vector<std::string> out;
+    const std::string text = REXCVAR_GET(switch_yield_backoff_exempt);
+    size_t at = 0;
+    while (at < text.size()) {
+      const size_t end = std::min(text.find(',', at), text.size());
+      std::string_view sv(text.data() + at, end - at);
+      while (!sv.empty() && (sv.front() == ' ' || sv.front() == '\t')) sv.remove_prefix(1);
+      while (!sv.empty() && (sv.back() == ' ' || sv.back() == '\t')) sv.remove_suffix(1);
+      if (!sv.empty()) out.emplace_back(sv);
+      at = end + 1;
+    }
+    return out;
+  }();
+  for (const std::string& p : prefixes) {
+    if (name.starts_with(p)) return true;
+  }
+  return false;
+}
+}  // namespace
+#endif
+
 void MaybeYield() {
+#if defined(__SWITCH__)
+  if (REXCVAR_GET(switch_yield_backoff) && !t_yield_backoff_exempt) {
+    thread_local std::chrono::steady_clock::time_point previous{};
+    thread_local uint32_t in_a_row = 0;
+    const auto now = std::chrono::steady_clock::now();
+    in_a_row = (now - previous < std::chrono::microseconds(20)) ? (in_a_row + 1) : 0;
+    const uint32_t after = uint32_t(std::clamp(REXCVAR_GET(switch_yield_backoff_after), 1, 1000));
+    if (in_a_row > after) {
+      const long rest_us = std::clamp(REXCVAR_GET(switch_yield_backoff_us), 1, 2000);
+      timespec ts{0, rest_us * 1000L};
+      nanosleep(&ts, nullptr);
+      previous = std::chrono::steady_clock::now();
+      __sync_synchronize();
+      return;
+    }
+    previous = now;
+  }
+#endif
   sched_yield();
   __sync_synchronize();
 }
@@ -261,6 +335,13 @@ void SleepUntil(std::chrono::steady_clock::time_point deadline, std::chrono::mic
   while (Clock::now() < deadline) {
 #if defined(__x86_64__) || defined(__i386__)
     __builtin_ia32_pause();
+#elif defined(__SWITCH__)
+    const auto rem = deadline - Clock::now();
+    if (rem > std::chrono::microseconds(60)) {
+      std::this_thread::sleep_for(std::chrono::microseconds(50));
+    } else {
+      asm volatile("yield" ::: "memory");
+    }
 #else
     sched_yield();
 #endif
@@ -395,15 +476,15 @@ class PosixConditionBase {
   }
   // Wakes a thread blocked in Wait() on this condition without signalling it (alertable wait interrupted by
   // a queued callback). The waiter's predicate sees its interrupt flag.
-  void InterruptWaiters() {
+  virtual void InterruptWaiters() {  // virtual: port 65 (PosixCondition<Event> on the Switch)
     std::lock_guard<std::mutex> lock(mutex_);
     cond_.notify_all();
   }
 
   // `interrupt` (optional): an alertable wait passes the flag "a user callback is queued for me"; the wait
   // then returns kTimeout early (the caller dispatches the callback and decides what to do next).
-  WaitResult Wait(std::chrono::milliseconds timeout,
-                  const std::atomic<bool>* interrupt = nullptr) {
+  virtual WaitResult Wait(std::chrono::milliseconds timeout,  // virtual: port 65
+                          const std::atomic<bool>* interrupt = nullptr) {
     bool executed;
     auto predicate = [this, interrupt] {
       return this->signaled() || (interrupt && interrupt->load(std::memory_order_acquire));
@@ -446,7 +527,14 @@ class PosixConditionBase {
       // thread_signal_skip_idle: counted while blocked (under mutex_, which the wait releases only once this thread
       // is queued on the condition), so a signaller that changes the state under the same mutex sees every thread
       // its notify could wake. A thread that arrives later finds the state already changed and does not block.
-      ++cond_waiters_;
+      // Port 146 (thread_mutant_release_lockfree): seq_cst increment before predicate re-check so lock-free Mutant
+      // release either is seen by the waiter or sees cond_waiters_ > 0.
+      static const bool mutant_lockfree = REXCVAR_GET(thread_mutant_release_lockfree);
+      if (mutant_lockfree) {
+        __atomic_fetch_add(&cond_waiters_, 1u, __ATOMIC_SEQ_CST);
+      } else {
+        ++cond_waiters_;
+      }
       if (timeout == std::chrono::milliseconds::max()) {
         cond_.wait(lock, predicate);
         executed = true;  // Did not time out;
@@ -458,7 +546,11 @@ class PosixConditionBase {
         executed = cond_.wait_for(lock, timeout, predicate);
 #endif
       }
-      --cond_waiters_;
+      if (mutant_lockfree) {
+        __atomic_fetch_sub(&cond_waiters_, 1u, __ATOMIC_SEQ_CST);
+      } else {
+        --cond_waiters_;
+      }
     }
     if (executed) {
       if (interrupt && !signaled()) {
@@ -689,6 +781,24 @@ class PosixCondition<Event> : public PosixConditionBase {
   virtual ~PosixCondition() = default;
 
   bool Signal() override {
+#if defined(__SWITCH__)
+    // sasrt-nx (2026-11-10; port 65, thread_event_address_wait): the blocked threads sleep on address_'s word; an
+    // auto-reset Set that finds one blocked releases it (a grant), a manual-reset Set every one blocked now.
+    if (AddressWaitOn()) {
+      int32_t wake;
+      {
+        auto lock = std::unique_lock<std::mutex>(mutex_);
+        wake = address_.SetLocked(manual_reset_, signal_);
+      }
+      if (wake) {
+        address_.Wake(wake);
+      } else {
+        REX_SYS_COUNT(rex::syscount::kSignalIdle, 1);
+      }
+      NotifyMulti();
+      return true;
+    }
+#endif
     uint32_t waiters;
     {
       auto lock = std::unique_lock<std::mutex>(mutex_);
@@ -707,7 +817,82 @@ class PosixCondition<Event> : public PosixConditionBase {
     signal_ = false;
   }
 
+#if defined(__SWITCH__)
+  // sasrt-nx (2026-11-10; port 65, thread_event_address_wait): the blocked part on address_ (address_event_core.h).
+  WaitResult Wait(std::chrono::milliseconds timeout, const std::atomic<bool>* interrupt = nullptr) override {
+    if (!AddressWaitOn()) {
+      return PosixConditionBase::Wait(timeout, interrupt);
+    }
+    const bool infinite = timeout == std::chrono::milliseconds::max();
+    const auto deadline = infinite ? std::chrono::steady_clock::time_point::max()
+                                   : std::chrono::steady_clock::now() + timeout;
+    std::unique_lock<std::mutex> lock(mutex_, std::defer_lock);
+    if (infinite) {
+      lock.lock();
+    } else {
+      while (!lock.try_lock()) {
+        const auto now = std::chrono::steady_clock::now();
+        if (now >= deadline) {
+          return WaitResult::kTimeout;
+        }
+        const auto remaining = std::chrono::ceil<std::chrono::microseconds>(deadline - now);
+        std::this_thread::sleep_for(std::min(remaining, std::chrono::microseconds(100)));
+      }
+    }
+    if (signal_) {
+      post_execution();
+      return WaitResult::kSuccess;
+    }
+    if (interrupt && interrupt->load(std::memory_order_acquire)) {
+      return WaitResult::kTimeout;  // interrupted by a queued user callback
+    }
+    if (!infinite && std::chrono::steady_clock::now() >= deadline) {
+      return WaitResult::kTimeout;
+    }
+    constexpr int64_t kSafetyNs = 100'000'000;  // a blocked thread re-checks every 100 ms unwoken (a net)
+    switch (address_.Block(lock, signal_, interrupt, infinite, deadline, kSafetyNs)) {
+      case detail::AddressWaitResult::kSignaled:
+        post_execution();
+        return WaitResult::kSuccess;
+      case detail::AddressWaitResult::kGranted:
+        return WaitResult::kSuccess;
+      default:
+        return WaitResult::kTimeout;
+    }
+  }
+
+  void InterruptWaiters() override {
+    if (!AddressWaitOn()) {
+      PosixConditionBase::InterruptWaiters();
+      return;
+    }
+    int32_t wake;
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      wake = address_.InterruptLocked();
+    }
+    if (wake) {
+      address_.Wake(wake);
+    }
+  }
+#endif
+
  private:
+#if defined(__SWITCH__)
+  static bool AddressWaitOn() {
+    static const bool on = REXCVAR_GET(thread_event_address_wait);
+    return on;
+  }
+  struct HorizonArbiter {  // threading_switch.cpp (this file leaves libnx's names out)
+    static bool WaitIfEqual(std::atomic<uint32_t>* word, uint32_t value, int64_t ns) {
+      return RexSwitchWaitIfEqual(reinterpret_cast<volatile uint32_t*>(word), value, ns);
+    }
+    static void Wake(std::atomic<uint32_t>* word, int32_t count) {
+      RexSwitchWakeAddress(reinterpret_cast<volatile uint32_t*>(word), count);
+    }
+  };
+  detail::AddressEventCore<HorizonArbiter> address_;
+#endif
   inline bool signaled() const override { return signal_; }
   inline void post_execution() override {
     if (!manual_reset_) {
@@ -735,9 +920,26 @@ class PosixCondition<Semaphore> : public PosixConditionBase {
       *out_previous_count = count_;
     }
     count_ += release_count;
-    const uint32_t waiters = cond_waiters_;
+    const uint32_t waiters = __atomic_load_n(&cond_waiters_, __ATOMIC_RELAXED);
     lock.unlock();
-    WakeWaiters(waiters);
+    static const bool wake_one = REXCVAR_GET(thread_semaphore_wake_one);
+    if (wake_one) {
+      if (waiters != 0) {
+        const uint32_t to_wake = std::min(release_count, waiters);
+        for (uint32_t i = 0; i < to_wake; ++i) {
+          cond_.notify_one();
+        }
+      } else {
+        static const bool skip_idle = REXCVAR_GET(thread_signal_skip_idle);
+        if (!skip_idle) {
+          cond_.notify_one();
+        } else {
+          REX_SYS_COUNT(rex::syscount::kSignalIdle, 1);
+        }
+      }
+    } else {
+      WakeWaiters(waiters);
+    }
     NotifyMulti();
     return true;
   }
@@ -747,7 +949,15 @@ class PosixCondition<Semaphore> : public PosixConditionBase {
   inline void post_execution() override {
     count_--;
     // Called by the waiter under mutex_ (it has left the count already): other waiters re-check the count.
-    WakeWaiters(cond_waiters_);
+    const uint32_t waiters = __atomic_load_n(&cond_waiters_, __ATOMIC_RELAXED);
+    static const bool wake_one = REXCVAR_GET(thread_semaphore_wake_one);
+    if (wake_one) {
+      if (count_ > 0 && waiters > 0) {
+        cond_.notify_one();
+      }
+    } else {
+      WakeWaiters(waiters);
+    }
   }
   uint32_t count_;
   const uint32_t maximum_count_;
@@ -759,14 +969,39 @@ class PosixCondition<Mutant> : public PosixConditionBase {
   explicit PosixCondition(bool initial_owner) : count_(0) {
     if (initial_owner) {
       count_ = 1;
-      owner_ = std::this_thread::get_id();
+      owner_.store(std::this_thread::get_id(), std::memory_order_relaxed);
     }
   }
 
   bool Signal() override { return Release(); }
 
   bool Release() {
-    if (owner_ == std::this_thread::get_id() && count_ > 0) {
+    // Port 146 (thread_mutant_release_lockfree): release without mutex_ when no waiter is blocked.
+    // count_ is decremented and cond_waiters_ is read with seq_cst; Wait() increments cond_waiters_
+    // with seq_cst under mutex_ before its final predicate check in cond_.wait(lock, predicate).
+    // Either the waiter sees count_ == 0 and acquires, or Release() sees cond_waiters_ != 0,
+    // synchronizes through mutex_ so the waiter is queued, and notifies.
+    static const bool lockfree = REXCVAR_GET(thread_mutant_release_lockfree);
+    if (lockfree) {
+      if (__atomic_load_n(&count_, __ATOMIC_ACQUIRE) > 0 &&
+          owner_.load(std::memory_order_relaxed) == std::this_thread::get_id()) {
+        if (__atomic_fetch_sub(&count_, 1u, __ATOMIC_SEQ_CST) == 1) {
+          static const bool skip_idle = REXCVAR_GET(thread_signal_skip_idle);
+          if (__atomic_load_n(&cond_waiters_, __ATOMIC_SEQ_CST) != 0 || !skip_idle) {
+            {
+              std::lock_guard<std::mutex> lock(mutex_);
+            }
+            cond_.notify_all();
+          } else {
+            REX_SYS_COUNT(rex::syscount::kSignalIdle, 1);
+          }
+          NotifyMulti();
+        }
+        return true;
+      }
+      return false;
+    }
+    if (owner_.load(std::memory_order_relaxed) == std::this_thread::get_id() && count_ > 0) {
       bool released = false;
       {
         auto lock = std::unique_lock<std::mutex>(mutex_);
@@ -787,14 +1022,24 @@ class PosixCondition<Mutant> : public PosixConditionBase {
 
  private:
   inline bool signaled() const override {
-    return count_ == 0 || owner_ == std::this_thread::get_id();
+    static const bool lockfree = REXCVAR_GET(thread_mutant_release_lockfree);
+    if (lockfree) {
+      return __atomic_load_n(&count_, __ATOMIC_SEQ_CST) == 0 ||
+             owner_.load(std::memory_order_relaxed) == std::this_thread::get_id();
+    }
+    return count_ == 0 || owner_.load(std::memory_order_relaxed) == std::this_thread::get_id();
   }
   inline void post_execution() override {
-    count_++;
-    owner_ = std::this_thread::get_id();
+    owner_.store(std::this_thread::get_id(), std::memory_order_relaxed);
+    static const bool lockfree = REXCVAR_GET(thread_mutant_release_lockfree);
+    if (lockfree) {
+      __atomic_fetch_add(&count_, 1u, __ATOMIC_SEQ_CST);
+    } else {
+      count_++;
+    }
   }
   uint32_t count_;
-  std::thread::id owner_;
+  std::atomic<std::thread::id> owner_{};
 };
 
 template <>
@@ -1335,6 +1580,11 @@ class PosixCondition<Thread> : public PosixConditionBase {
       }
 #else
       pthread_setname_np(thread_, std::string(name).c_str());
+#endif
+#if defined(__SWITCH__)
+      if (pthread_equal(thread_, pthread_self())) {
+        t_yield_backoff_exempt = IsYieldBackoffExemptName(name);
+      }
 #endif
 #if REX_PLATFORM_ANDROID
       SetAndroidPreApi26Name(name);
@@ -2304,6 +2554,9 @@ void set_current_thread_name(const std::string_view name) {
   pthread_setname_np(std::string(name).c_str());
 #else
   pthread_setname_np(pthread_self(), std::string(name).c_str());
+#endif
+#if defined(__SWITCH__)
+  t_yield_backoff_exempt = IsYieldBackoffExemptName(name);
 #endif
 #if REX_PLATFORM_ANDROID
   if (!android_pthread_getname_np_ && current_thread_) {

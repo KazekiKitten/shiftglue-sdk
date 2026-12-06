@@ -9,6 +9,7 @@
 #include <rex/ui/windowed_app_context_switch.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cstdlib>
 
 #include <rex/logging.h>
@@ -25,6 +26,10 @@ namespace {
 // Every source of work signals an event, so this only bounds how long a
 // missed signal could go unnoticed.
 constexpr u64 kWaitTimeoutNs = 100'000'000;
+
+// FH1-nx (2026-11-14): short presses of the Capture button, counted for the app (fh1_volcado_disparo). They are only
+// delivered after RexSwitchWantCaptureButton(true), which also stops the system taking its own screenshot for them.
+std::atomic<uint32_t> g_capture_presses{0};
 
 void AppletHookCallback(AppletHookType hook, void* param) {
   static_cast<SwitchWindowedAppContext*>(param)->OnAppletHook(int(hook));
@@ -44,6 +49,15 @@ const char* FocusStateName(AppletFocusState state) {
 }
 
 }  // namespace
+
+extern "C" uint32_t RexSwitchCaptureButtonPresses() { return g_capture_presses.load(std::memory_order_acquire); }
+extern "C" bool RexSwitchWantCaptureButton(bool want) {
+  const Result rc = appletSetRequiresCaptureButtonShortPressedMessage(want);
+  if (R_FAILED(rc)) {
+    REXLOG_WARN("Switch: appletSetRequiresCaptureButtonShortPressedMessage failed: 0x{:08X}", rc);
+  }
+  return R_SUCCEEDED(rc);
+}
 
 struct SwitchWindowedAppContext::Impl {
   UEvent wakeup{};
@@ -139,6 +153,9 @@ void SwitchWindowedAppContext::OnAppletHook(int hook_type) {
       break;
     case AppletHookType_OnExitRequest:
       REXLOG_INFO("Switch: exit requested");
+      break;
+    case AppletHookType_OnCaptureButtonShortPressed:
+      g_capture_presses.fetch_add(1, std::memory_order_release);
       break;
     default:
       break;

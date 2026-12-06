@@ -42,6 +42,7 @@ struct CommandProcessor::D3dListCompiler {
     uint32_t count;
     uint32_t payload;  // word offset (or the shader address)
     uint32_t packet;   // the header
+    uint32_t aux = UINT32_MAX;  // plan-only index into plan_draws or plan_inline_shaders
   };
   struct Check {
     uint32_t offset;
@@ -71,10 +72,128 @@ struct CommandProcessor::D3dListCompiler {
     // the writes that repeat a value the list itself wrote earlier dropped.
     std::vector<Op> plan;
     std::vector<uint32_t> plan_values;
+    std::vector<DrawRecord> plan_draws;
+    std::vector<Shader*> plan_inline_shaders;
     uint32_t plan_written = 0;  // registers the plan writes
     uint32_t plan_elided = 0;   // register writes it drops
     bool plan_valid = false;
+    bool plan_aux_built = false;
+    // CRC32C content-hash validation (gpu_d3d_list_watch = 2): memory-safe
+    // full-buffer validation with zero page faults, compatible with gpu_record_thread.
+    uint64_t content_hash = 0;
+    bool has_content_hash = false;
+    bool hash_clean = false;
+
+    // Pre-packed zero-copy RecordBatch stream for validated Tile-0 / untiled lists.
+    // Non-float-constant state registers and unpredicated draws are packed into kWords chunks;
+    // float constants (0x4000..0x47FF) emit kFloatConst chunks that still call
+    // PacketWriteRegistersHost so elide_unchanged_registers_ is preserved for GPU Recorder.
+    struct PackedChunk {
+      enum Kind : uint8_t {
+        kWords = 0,
+        kShaderInline = 1,
+        kShaderGuest = 2,
+        kFallbackOp = 3,
+        kFloatConst = 4,
+        kBinMask = 5,
+        kPredDraw = 6,
+        kPredRegs = 7,
+        kRegsMem = 8,
+        kRegsOne = 9,
+        kWaitRegMem = 10,
+      };
+      Kind kind = kWords;
+      uint8_t shader_type = 0;
+      uint32_t word_offset = 0;
+      uint32_t word_count = 0;
+      uint32_t draw_count = 0;
+      uint32_t tiling_offset_begin = 0;
+      uint32_t tiling_offset_end = 0;
+      uint32_t end_reg_begin = 0;
+      uint32_t end_reg_end = 0;
+      uint32_t guest_addr = 0;
+      uint32_t dword_count = 0;
+      uint32_t plan_op_index = 0;
+      Shader* shader_ptr = nullptr;
+    };
+    struct EndReg {
+      uint32_t index;
+      uint32_t value;
+    };
+    std::vector<uint32_t> packed_words;
+    std::vector<PackedChunk> packed_chunks;
+    std::vector<uint32_t> packed_draw_word_offsets;  // word offset of DrawRecord start in packed_words
+    std::vector<EndReg> packed_end_regs;
+    int32_t packed_tiling_pass = 0;
+    uint32_t packed_draws = 0;
+    bool packed_attempted = false;
+    bool packed_valid = false;
+    bool packed_writes_window_offset = false;
+    // Precomputed at CompileList time: compact list of only the non-skippable steps under
+    // skip_mode >= 3 (kept register writes, bin mask updates, rare non-skippable
+    // LOAD_ALU_CONSTANT, and PM4_WAIT_REG_MEM/PM4_EVENT_WRITE packets) plus final VS/PS loads.
+    // Enables O(1) later-tile replay validated via `checks` + `skip3_guards` (zero full-buffer
+    // CRC32C hash, zero skippable op loop), reading live guest values from `words`.
+    struct Skip3Step {
+      enum Kind : uint8_t {
+        kRegLive = 0,
+        kBinMask = 1,
+        kRegsMem = 2,
+        kPacket = 3,
+        kEventWrite = 4,
+        kWaitRegMem = 5,
+      };
+      Kind kind = kRegLive;
+      uint8_t predicated = 0;
+      uint8_t opcode = 0;
+      uint32_t reg_or_first = 0;   // reg (kRegLive), bin opcode (kBinMask), first reg (kRegsMem)
+      uint32_t word_or_addr = 0;   // word offset (kRegLive/kBinMask/kPacket/kEventWrite/kWaitRegMem) or physical addr
+      uint32_t count_or_pkt = 0;   // count (kRegsMem) or raw packet header (kPacket/kWaitRegMem/predicated)
+    };
+    struct Skip3Guard {
+      enum Kind : uint8_t {
+        kWinYNonZero = 0,
+        kRbNotCopy = 1,
+        kMemWinYNonZero = 2,
+        kMemRbNotCopy = 3,
+        kBinMaskLo = 4,
+        kBinMaskHi = 5,
+        kBinMaskFull = 6,
+      };
+      Kind kind = kWinYNonZero;
+      uint8_t predicated = 0;
+      uint32_t offset_or_addr = 0;
+    };
+    std::vector<Skip3Step> skip3_steps;
+    std::vector<Skip3Guard> skip3_guards;
+    bool skip3_pure_skippable = false;
+    uint32_t skip3_last_vs_op = UINT32_MAX;
+    uint32_t skip3_last_ps_op = UINT32_MAX;
   };
+
+  struct FastSlot {
+    uint64_t key = 0;
+    List* list = nullptr;
+  };
+  static constexpr uint32_t kFastSlots = 4096;
+  FastSlot fast_cache[kFastSlots] = {};
+  void ClearFastCache() {
+    for (auto& s : fast_cache) {
+      s.key = 0;
+      s.list = nullptr;
+    }
+  }
+  List& FindOrCreateList(uint64_t key) {
+    const uint32_t idx = uint32_t((key ^ (key >> 32)) * 0x9E3779B9u) & (kFastSlots - 1);
+    FastSlot& slot = fast_cache[idx];
+    if (slot.list && slot.key == key) {
+      return *slot.list;
+    }
+    List& entry = lists[key];
+    slot.key = key;
+    slot.list = &entry;
+    return entry;
+  }
 
   enum Fallback : uint32_t {
     kFirstRun,
@@ -122,6 +241,19 @@ struct CommandProcessor::D3dListCompiler {
     uint64_t plan_builds = 0;
     uint64_t plan_registers = 0;  // written by the plan
     uint64_t plan_elided = 0;     // dropped by the plan
+    uint64_t plan_fast_draws = 0;
+    uint64_t plan_cached_inline_shaders = 0;
+    // Pre-packed zero-copy RecordBatch replay.
+    uint64_t packed_runs = 0;
+    uint64_t packed_builds = 0;
+    uint64_t packed_words_copied = 0;
+    uint64_t packed_draws = 0;
+    uint64_t packed_fallback_ops = 0;
+    uint64_t packed_aborts[6] = {};  // 0:win/draw_reg, 1:shader_aux, 2:draw_aux, 3:bin_sel, 4:pkt, 5:other
+    uint64_t skip3_fast_runs = 0;
+    uint64_t skip3_guard_fallbacks = 0;
+    uint64_t skip3_guard_hits[4] = {};  // 0:win_y_zero, 1:rb_copy, 2:mem_win_y_zero, 3:mem_rb_copy
+    uint64_t skip3_aborts[6] = {};   // 0:reg_unsafe, 1:rb_copy, 2:steps_max, 3:bin_sel, 4:pkt, 5:other
     // DL-2.2: replayed draws by tiling pass (untiled, first tile, later
     // tiles), those culled by their bin predicate, and those the backend
     // dropped for the untile pass (fh1_untile_predicated_tiling).
@@ -139,6 +271,8 @@ struct CommandProcessor::D3dListCompiler {
     uint64_t load_mismatches = 0;
   } stats;
   uint32_t logs = 0;
+  uint32_t pack_abort_logs = 0;
+  uint32_t skip3_abort_logs = 0;
   // Generic packets met (replay) or that ended the model (verify), by
   // 0x200 (type 1), 0x100 | opcode (predicated type 3) or opcode.
   uint64_t generic[0x201] = {};

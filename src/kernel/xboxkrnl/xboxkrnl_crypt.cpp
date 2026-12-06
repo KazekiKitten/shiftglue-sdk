@@ -711,7 +711,7 @@ REX_EXPORT_STUB(__imp__XeKeysSetKey);
 REX_EXPORT_STUB(__imp__XeKeysGenerateRandomKey);
 REX_EXPORT_STUB(__imp__XeKeysGetKey);
 REX_EXPORT_STUB(__imp__XeKeysGetDigest);
-REX_EXPORT_STUB(__imp__XeKeysGetConsoleID);
+REX_EXPORT_STUB_OVERRIDABLE(__imp__XeKeysGetConsoleID);
 REX_EXPORT_STUB(__imp__XeKeysGetConsoleType);
 REX_EXPORT_STUB(__imp__XeKeysQwNeRsaPrvCrypt);
 REX_EXPORT_STUB(__imp__XeKeysAesCbc);
@@ -790,7 +790,8 @@ REX_EXPORT(__imp__XeCryptSha256Init, rex::kernel::xboxkrnl::XeCryptSha256Init_en
 REX_EXPORT(__imp__XeCryptSha256Update, rex::kernel::xboxkrnl::XeCryptSha256Update_entry)
 REX_EXPORT(__imp__XeCryptSha256Final, rex::kernel::xboxkrnl::XeCryptSha256Final_entry)
 REX_EXPORT(__imp__XeCryptBnQw_SwapDwQwLeBe, rex::kernel::xboxkrnl::XeCryptBnQw_SwapDwQwLeBe_entry)
-REX_EXPORT(__imp__XeCryptBnQwNeRsaPubCrypt, rex::kernel::xboxkrnl::XeCryptBnQwNeRsaPubCrypt_entry)
+REX_EXPORT_OVERRIDABLE(__imp__XeCryptBnQwNeRsaPubCrypt,
+                       rex::kernel::xboxkrnl::XeCryptBnQwNeRsaPubCrypt_entry)
 REX_EXPORT(__imp__XeCryptBnDwLePkcs1Verify, rex::kernel::xboxkrnl::XeCryptBnDwLePkcs1Verify_entry)
 REX_EXPORT(__imp__XeCryptRandom, rex::kernel::xboxkrnl::XeCryptRandom_entry)
 REX_EXPORT(__imp__XeCryptDesParity, rex::kernel::xboxkrnl::XeCryptDesParity_entry)
@@ -805,10 +806,10 @@ REX_EXPORT(__imp__XeKeysHmacSha, rex::kernel::xboxkrnl::XeKeysHmacSha_entry)
 REX_EXPORT(__imp__XeKeysAesCbcUsingKey, rex::kernel::xboxkrnl::XeKeysAesCbcUsingKey_entry)
 REX_EXPORT(__imp__XeKeysObscureKey, rex::kernel::xboxkrnl::XeKeysObscureKey_entry)
 REX_EXPORT(__imp__XeKeysHmacShaUsingKey, rex::kernel::xboxkrnl::XeKeysHmacShaUsingKey_entry)
-REX_EXPORT(__imp__XeKeysConsolePrivateKeySign,
-           rex::kernel::xboxkrnl::XeKeysConsolePrivateKeySign_entry)
-REX_EXPORT(__imp__XeKeysConsoleSignatureVerification,
-           rex::kernel::xboxkrnl::XeKeysConsoleSignatureVerification_entry)
+REX_EXPORT_OVERRIDABLE(__imp__XeKeysConsolePrivateKeySign,
+                       rex::kernel::xboxkrnl::XeKeysConsolePrivateKeySign_entry)
+REX_EXPORT_OVERRIDABLE(__imp__XeKeysConsoleSignatureVerification,
+                       rex::kernel::xboxkrnl::XeKeysConsoleSignatureVerification_entry)
 
 REX_EXPORT_STUB(__imp__DevAuthGetStatistics);
 REX_EXPORT_STUB(__imp__DevAuthShouldAlwaysEnforce);

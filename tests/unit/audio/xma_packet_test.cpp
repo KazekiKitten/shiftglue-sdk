@@ -668,3 +668,130 @@ TEST_CASE("XMA full-packet skip crosses to an alternate packet beyond zero", "[a
   physical_heap->Release(current_address, nullptr);
   virtual_heap->Release(context_address, nullptr);
 }
+
+TEST_CASE("XMA continuation-only alternate buffer retires both buffers cleanly", "[audio][xma]") {
+  auto& memory = rex::testing::GetTestMemory();
+  auto* virtual_heap = const_cast<rex::memory::BaseHeap*>(memory.LookupHeap(0x10000000));
+  auto* physical_heap = const_cast<rex::memory::BaseHeap*>(memory.LookupHeap(0xA0000000));
+  REQUIRE(virtual_heap != nullptr);
+  REQUIRE(physical_heap != nullptr);
+
+  constexpr uint32_t kReadWrite =
+      rex::memory::kMemoryProtectRead | rex::memory::kMemoryProtectWrite;
+  constexpr uint32_t kReserveCommit =
+      rex::memory::kMemoryAllocationReserve | rex::memory::kMemoryAllocationCommit;
+  uint32_t context_address = 0;
+  uint32_t current_address = 0;
+  uint32_t alternate_address = 0;
+  uint32_t output_address = 0;
+  REQUIRE(virtual_heap->Alloc(4096, 4096, kReserveCommit, kReadWrite, false, &context_address));
+  REQUIRE(physical_heap->Alloc(4096, 4096, kReserveCommit, kReadWrite, false, &current_address));
+  REQUIRE(physical_heap->Alloc(4096, 4096, kReserveCommit, kReadWrite, false, &alternate_address));
+  REQUIRE(physical_heap->Alloc(4096, 4096, kReserveCommit, kReadWrite, false, &output_address));
+
+  uint8_t* current = memory.TranslatePhysical(current_address);
+  uint8_t* alternate = memory.TranslatePhysical(alternate_address);
+  std::memset(current, 0, XmaContext::kBytesPerPacket);
+  std::memset(alternate, 0, XmaContext::kBytesPerPacket);
+  // Current packet 0: full-packet skip (0xFF), forcing scan to logical packet 1 (alternate packet 0).
+  current[3] = 0xFF;
+  // Alternate packet 0: continuation-only packet (first_frame_offset = 0x7FFF > kMaxFrameSizeinBits).
+  alternate[0] = 0x03;
+  alternate[1] = 0xFF;
+  alternate[2] = 0xF8;
+
+  auto* context_ptr = memory.TranslateVirtual(context_address);
+  std::memset(context_ptr, 0, sizeof(XMA_CONTEXT_DATA));
+  XMA_CONTEXT_DATA data(context_ptr);
+  data.input_buffer_0_valid = 1;
+  data.input_buffer_1_valid = 1;
+  data.input_buffer_0_ptr = current_address;
+  data.input_buffer_1_ptr = alternate_address;
+  data.input_buffer_0_packet_count = 1;
+  data.input_buffer_1_packet_count = 1;
+  data.input_buffer_read_offset = XmaContext::kBitsPerPacketHeader;
+  data.output_buffer_valid = 1;
+  data.output_buffer_ptr = output_address;
+  data.output_buffer_block_count = 4;
+  data.output_buffer_write_offset = 1;
+  data.subframe_decode_count = 1;
+  data.Store(context_ptr);
+
+  XmaContext context;
+  REQUIRE(context.Setup(1, &memory, context_address) == 0);
+  context.set_is_allocated(true);
+  context.Enable();
+  CHECK(context.Work());
+
+  XMA_CONTEXT_DATA retired(context_ptr);
+  CHECK_FALSE(retired.IsAnyInputBufferValid());
+  CHECK(retired.current_buffer == 0);
+  CHECK(retired.input_buffer_read_offset == XmaContext::kBitsPerPacketHeader);
+  CHECK(retired.error_status == 0);
+
+  context.Release();
+  physical_heap->Release(output_address, nullptr);
+  physical_heap->Release(alternate_address, nullptr);
+  physical_heap->Release(current_address, nullptr);
+  virtual_heap->Release(context_address, nullptr);
+}
+
+TEST_CASE("XMA zero-packet alternate buffer retires both buffers cleanly", "[audio][xma]") {
+  auto& memory = rex::testing::GetTestMemory();
+  auto* virtual_heap = const_cast<rex::memory::BaseHeap*>(memory.LookupHeap(0x10000000));
+  auto* physical_heap = const_cast<rex::memory::BaseHeap*>(memory.LookupHeap(0xA0000000));
+  REQUIRE(virtual_heap != nullptr);
+  REQUIRE(physical_heap != nullptr);
+
+  constexpr uint32_t kReadWrite =
+      rex::memory::kMemoryProtectRead | rex::memory::kMemoryProtectWrite;
+  constexpr uint32_t kReserveCommit =
+      rex::memory::kMemoryAllocationReserve | rex::memory::kMemoryAllocationCommit;
+  uint32_t context_address = 0;
+  uint32_t current_address = 0;
+  uint32_t alternate_address = 0;
+  uint32_t output_address = 0;
+  REQUIRE(virtual_heap->Alloc(4096, 4096, kReserveCommit, kReadWrite, false, &context_address));
+  REQUIRE(physical_heap->Alloc(4096, 4096, kReserveCommit, kReadWrite, false, &current_address));
+  REQUIRE(physical_heap->Alloc(4096, 4096, kReserveCommit, kReadWrite, false, &alternate_address));
+  REQUIRE(physical_heap->Alloc(4096, 4096, kReserveCommit, kReadWrite, false, &output_address));
+
+  uint8_t* current = memory.TranslatePhysical(current_address);
+  std::memset(current, 0, XmaContext::kBytesPerPacket);
+  current[3] = 0xFF;
+
+  auto* context_ptr = memory.TranslateVirtual(context_address);
+  std::memset(context_ptr, 0, sizeof(XMA_CONTEXT_DATA));
+  XMA_CONTEXT_DATA data(context_ptr);
+  data.input_buffer_0_valid = 1;
+  data.input_buffer_1_valid = 1;
+  data.input_buffer_0_ptr = current_address;
+  data.input_buffer_1_ptr = alternate_address;
+  data.input_buffer_0_packet_count = 1;
+  data.input_buffer_1_packet_count = 0;
+  data.input_buffer_read_offset = XmaContext::kBitsPerPacketHeader;
+  data.output_buffer_valid = 1;
+  data.output_buffer_ptr = output_address;
+  data.output_buffer_block_count = 4;
+  data.output_buffer_write_offset = 1;
+  data.subframe_decode_count = 1;
+  data.Store(context_ptr);
+
+  XmaContext context;
+  REQUIRE(context.Setup(1, &memory, context_address) == 0);
+  context.set_is_allocated(true);
+  context.Enable();
+  CHECK(context.Work());
+
+  XMA_CONTEXT_DATA retired(context_ptr);
+  CHECK_FALSE(retired.IsAnyInputBufferValid());
+  CHECK(retired.current_buffer == 0);
+  CHECK(retired.input_buffer_read_offset == XmaContext::kBitsPerPacketHeader);
+  CHECK(retired.error_status == 0);
+
+  context.Release();
+  physical_heap->Release(output_address, nullptr);
+  physical_heap->Release(alternate_address, nullptr);
+  physical_heap->Release(current_address, nullptr);
+  virtual_heap->Release(context_address, nullptr);
+}

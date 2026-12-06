@@ -72,6 +72,15 @@ REXCVAR_DEFINE_INT32(switch_audio_avoid_core, -1, "Switch",
                      "Keep the Audio Worker and XMA Decoder threads off this core (the GPU commands thread's; -1: off)")
     .range(-1, 3)
     .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
+// FH1-nx (2026-11-16): the cores 0-2 hold the main thread, the render thread, the command decoder, the physics workers,
+// the XMA decoder and these two (13 % and 11 % of a core each) at about 93 % in heavy scenes, while core 3 (the mixer
+// and the audio output) is 60 % idle. FMOD's second thread goes beside the mixer, just under it; the world streamer
+// (LZX) goes at the lowest priority, so it only takes what the audio leaves. Four-core mode only.
+REXCVAR_DEFINE_STRING(switch_system_core_entries, "", "Switch",
+                      "Four-core mode: guest threads (by entry point, hex, each with its Horizon priority after a colon, "
+                      "0x2B-0x3B, e.g. \"82BAF5C8:2E,82E4B478:3B\") that go to the system core besides the mixer "
+                      "(switch_system_core_guest_entry). Empty: only the mixer")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 #endif
 
 REXCVAR_DEFINE_BOOL(ignore_thread_affinities, true, "Kernel",
@@ -333,6 +342,8 @@ XThread::~XThread() {
 }
 
 thread_local XThread* current_xthread_tls_ = nullptr;
+thread_local char t_diag_name[48] = "?";  // switch_log_waits (xobject.cpp)
+extern "C" const char* RexThreadDiagName() { return t_diag_name; }
 
 namespace {
 
@@ -561,20 +572,100 @@ namespace {
 // ships with. Host threads are told apart by the name their owner gives them
 // before Create().
 // switch_guest_priority_entries holds this entry point (parsed once).
-bool GuestEntryRaised(uint32_t entry) {
-  static const std::vector<uint32_t> entries = [] {
-    std::vector<uint32_t> list;
+// An entry may carry its own priority after a colon, hex ("8255AE10:2B"): FH1-nx, 2026-11-14, so the game's main
+// thread can run above the GPU command threads (0x2C), which wait 40 % of the time while it is the frame's
+// critical path. Returns the priority for this entry, or -1 when it is not listed.
+struct GuestEntryRule {
+  uint32_t address = 0;
+  int priority = -2;       // -2: shared switch_guest_priority
+  bool widen_all = false;
+  uint32_t core_mask = 0;  // 0: unchanged; non-zero: app-core mask (0x1..0x7) via :mask<hex>
+  int preferred_core = -1; // -1: auto lowest bit of core_mask; 0..2 via :pref<core>
+};
+
+const GuestEntryRule* FindGuestEntryRule(uint32_t entry) {
+  static const std::vector<GuestEntryRule> entries = [] {
+    std::vector<GuestEntryRule> list;
     const std::string text = REXCVAR_GET(switch_guest_priority_entries);
+    auto trim = [](std::string_view sv) -> std::string_view {
+      while (!sv.empty() && (sv.front() == ' ' || sv.front() == '\t')) sv.remove_prefix(1);
+      while (!sv.empty() && (sv.back() == ' ' || sv.back() == '\t')) sv.remove_suffix(1);
+      return sv;
+    };
     size_t at = 0;
     while (at < text.size()) {
       const size_t end = std::min(text.find(',', at), text.size());
-      const std::string item = text.substr(at, end - at);
-      if (!item.empty()) list.push_back(uint32_t(std::strtoul(item.c_str(), nullptr, 16)));
+      const std::string_view item_sv = trim(std::string_view(text).substr(at, end - at));
+      if (!item_sv.empty()) {
+        const std::string item(item_sv);
+        GuestEntryRule rule;
+        rule.address = uint32_t(std::strtoul(item.c_str(), nullptr, 16));
+        size_t pos = item.find(':');
+        while (pos != std::string::npos) {
+          const size_t next = item.find(':', pos + 1);
+          const std::string_view tok = trim(
+              std::string_view(item).substr(pos + 1, next == std::string::npos ? std::string::npos : next - pos - 1));
+          if (tok == "all" || tok == "widen") {
+            rule.widen_all = true;
+          } else if (tok.starts_with("mask") && tok.size() > 4) {
+            const std::string ms(tok.substr(4));
+            const unsigned long m = std::strtoul(ms.c_str(), nullptr, 16);
+            if (m & 0x7u) rule.core_mask = uint32_t(m & 0x7u);
+          } else if (tok.starts_with("pref") && tok.size() > 4) {
+            const std::string ps(tok.substr(4));
+            const long p = std::strtol(ps.c_str(), nullptr, 10);
+            if (p >= 0 && p <= 2) rule.preferred_core = int(p);
+          } else if (!tok.empty()) {
+            const std::string ps(tok);
+            const long own = std::strtol(ps.c_str(), nullptr, 16);
+            if (own >= 0x2A && own <= 0x3B) rule.priority = int(own);  // never above the audio output (0x2A)
+          }
+          pos = next;
+        }
+        list.push_back(rule);
+      }
       at = end + 1;
     }
     return list;
   }();
-  return entry && std::find(entries.begin(), entries.end(), entry) != entries.end();
+  if (!entry) return nullptr;
+  for (const auto& rule : entries) {
+    if (rule.address == entry) return &rule;
+  }
+  return nullptr;
+}
+
+// switch_system_core_entries: the Horizon priority this entry runs at on the system core, or -1 when it is not listed.
+int SystemCoreEntryPriority(uint32_t entry) {
+  static const std::vector<std::pair<uint32_t, int>> entries = [] {
+    std::vector<std::pair<uint32_t, int>> list;
+    const std::string text = REXCVAR_GET(switch_system_core_entries);
+    size_t at = 0;
+    while (at < text.size()) {
+      const size_t end = std::min(text.find(',', at), text.size());
+      const std::string item = text.substr(at, end - at);
+      if (!item.empty()) {
+        const size_t colon = item.find(':');
+        int priority = 0x3B;  // no priority given: the lowest, so it never takes the audio's time
+        if (colon != std::string::npos) {
+          const long own = std::strtol(item.c_str() + colon + 1, nullptr, 16);
+          if (own >= 0x2D && own <= 0x3B) {
+            priority = int(own);
+          } else if (own >= 0x2B && own < 0x2D) {
+            priority = 0x2D;
+          }
+        }
+        list.emplace_back(uint32_t(std::strtoul(item.c_str(), nullptr, 16)), priority);
+      }
+      at = end + 1;
+    }
+    return list;
+  }();
+  if (!entry) return -1;
+  for (const auto& [address, priority] : entries) {
+    if (address == entry) return priority;
+  }
+  return -1;
 }
 
 // switch_audio_avoid_core: an audio thread (by name) leaves that core; anything else is unchanged.
@@ -716,9 +807,21 @@ X_STATUS XThread::Create() {
 #if REX_PLATFORM_SWITCH
     RexSwitchSetCurrentThreadPriority(SwitchPriorityFor(guest_thread_, thread_name_));
     // Four-core mode (threading_switch.h): the audio threads and the mixer. No-ops with three cores.
+    // FH1-nx (2026-11-16): a guest thread on the system core keeps the priority it got there. The mixer's
+    // (switch_system_core_mixer_priority, 0x2D) used to be overwritten by switch_guest_priority_entries' 0x3A right
+    // below, which put it under every other thread of core 3.
+    bool on_system_core = false;
     if (guest_thread_) {
-      if (creation_params_.start_address == RexSwitchSystemCoreGuestEntry() && creation_params_.start_address != 0) {
-        (void)RexSwitchMoveCurrentThreadToSystemCore(RexSwitchSystemCoreMixerPriority());
+      const uint32_t entry = creation_params_.start_address;
+      if (entry != 0 && entry == RexSwitchSystemCoreGuestEntry()) {
+        const int priority = RexSwitchSystemCoreMixerPriority();
+        on_system_core = RexSwitchMoveCurrentThreadToSystemCore(priority) && priority >= 0;
+      } else if (const int priority = SystemCoreEntryPriority(entry); priority >= 0) {
+        on_system_core = RexSwitchMoveCurrentThreadToSystemCore(priority);
+        if (on_system_core) {
+          REXSYS_INFO("guest thread {:08X}: system core, Horizon priority 0x{:X} (switch_system_core_entries)", entry,
+                      priority);
+        }
       }
     } else if (std::string_view(thread_name_).starts_with("Audio Worker") ||
                (std::string_view(thread_name_).starts_with("XMA Decoder") && RexSwitchSystemCoreXma())) {
@@ -728,20 +831,63 @@ X_STATUS XThread::Create() {
     } else {
       AvoidCoreForAudio(thread_name_);
     }
-    if (guest_thread_ && GuestEntryRaised(creation_params_.start_address)) {
-      RexSwitchSetCurrentThreadPriority(REXCVAR_GET(switch_guest_priority));
+    bool widened_explicit = false;
+    bool custom_mask_applied = false;
+    const GuestEntryRule* guest_rule =
+        (guest_thread_ && !on_system_core) ? FindGuestEntryRule(creation_params_.start_address) : nullptr;
+    if (guest_rule) {
+      const int raised =
+          guest_rule->priority == -2 ? REXCVAR_GET(switch_guest_priority) : guest_rule->priority;
+      RexSwitchSetCurrentThreadPriority(raised);
+      if (guest_rule->widen_all) {
+        widened_explicit = RexSwitchWidenCurrentThreadToAllCores();
+        if (widened_explicit) {
+          REXSYS_INFO("guest thread {:08X}: Horizon priority 0x{:X}, cores 0x{:X} (switch_guest_priority_entries :all)",
+                      uint32_t(creation_params_.start_address), raised, RexSwitchProcessCoreMask());
+        } else if (RexSwitchSystemCore() < 0) {
+          REXSYS_INFO("guest thread {:08X}: Horizon priority 0x{:X} (:all skipped; 3-core mode)",
+                      uint32_t(creation_params_.start_address), raised);
+        } else {
+          const int mixer = RexSwitchSystemCoreMixerPriority();
+          const int limit = mixer >= 0 ? (mixer > 0x2D ? mixer : 0x2D) : 0x2D;
+          REXSYS_WARN("guest thread {:08X}: Horizon priority 0x{:X} (:all refused; priority must be > 0x{:X} to protect audio/mixer/OS)",
+                      uint32_t(creation_params_.start_address), raised, limit);
+        }
+      } else if (guest_rule->core_mask != 0) {
+        int pref = guest_rule->preferred_core;
+        if (pref < 0 || !(guest_rule->core_mask & (1u << pref))) {
+          pref = __builtin_ctz(guest_rule->core_mask);
+        }
+        custom_mask_applied = RexSwitchSetCurrentThreadMask(pref, guest_rule->core_mask);
+        REXSYS_INFO("guest thread {:08X}: Horizon priority 0x{:X}, preferred core {}, mask 0x{:X} ({})",
+                    uint32_t(creation_params_.start_address), raised, pref, guest_rule->core_mask,
+                    custom_mask_applied ? "applied" : "refused");
+      } else if (guest_rule->preferred_core >= 0) {
+        RexSwitchSetCurrentThreadCore(guest_rule->preferred_core);
+        REXSYS_INFO("guest thread {:08X}: Horizon priority 0x{:X}, preferred core {} (switch_guest_priority_entries)",
+                    uint32_t(creation_params_.start_address), raised, guest_rule->preferred_core);
+      } else {
+        REXSYS_INFO("guest thread {:08X}: Horizon priority 0x{:X} (switch_guest_priority_entries)",
+                    uint32_t(creation_params_.start_address), raised);
+      }
     }
+    // FH1-nx (2026-11-19, switch_system_core 3): a low-priority thread may use the system core too.
+    // A thread named in switch_guest_priority_entries was raised on purpose (the game's own work thread): it stays on
+    // cores 0-2 unless explicitly marked :all (which enforces priority > mixer/audio).
+    if (guest_thread_ && !on_system_core && !guest_rule)
+      RexSwitchWidenCurrentThreadIfLowPriority();
     // sa2-nx (2026-10-20): known to the pthread layer by its kernel handle, so another thread can set its cores
     // (RexSetGuestThreadCoreLayout: the registry was empty, and setting another thread's mask failed quietly).
     RexSwitchRegisterCurrentThread();
     // sa2-nx (2026-10-20): a guest thread made after the layout was set takes the other guest threads' cores.
-    if (guest_thread_ && !main_thread_) {
+    if (guest_thread_ && !main_thread_ && !on_system_core && !widened_explicit && !custom_mask_applied) {
       t_layout_applied = g_guest_layout_gen.load(std::memory_order_acquire);
       const uint32_t mask = g_guest_core_mask.load(std::memory_order_acquire);
       if (mask)
         RexSwitchSetCurrentThreadMask(g_guest_core_preferred.load(std::memory_order_relaxed), mask);
     }
     t_guest_kind = guest_thread_ ? (main_thread_ ? 1 : 2) : 0;  // sa2-nx: ApplyGuestCoreLayoutAtWait
+    if (on_system_core || widened_explicit || custom_mask_applied) t_guest_kind = 0;  // protect custom masks and core 3 from layout broadcast
 #endif
     runtime::ThreadState::Bind(thread_state_.get());
 
@@ -749,6 +895,7 @@ X_STATUS XThread::Create() {
     rex::thread::set_current_thread_id(handle());
 
     // Set name immediately, if we have one.
+    std::snprintf(t_diag_name, sizeof(t_diag_name), "%s", thread_name_.c_str());  // switch_log_waits
     thread_->set_name(thread_name_);
 
     PROFILE_THREAD_ENTER(thread_name_.c_str());
@@ -1309,7 +1456,12 @@ void XThread::SetActiveCpu(uint8_t cpu_index) {
     // second written and flushed to the SD (29,771 in six minutes).
     static std::atomic<bool> warned{false};
     if (!warned.exchange(true)) {
+#if defined(__SWITCH__)
+      REXSYS_INFO("Host has {} logical processor cores; skipping guest CPU affinity pinning",
+                  rex::thread::logical_processor_count());
+#else
       REXSYS_WARN("Too few processor cores - scheduling will be wonky");
+#endif
     }
   }
 }
@@ -1438,7 +1590,7 @@ X_STATUS XThread::Delay(uint32_t processor_mode, uint32_t alertable, uint64_t in
   } else {
     if (timeout_ms == 0) {
       if (priority_ <= rex::thread::ThreadPriority::kBelowNormal) {
-        rex::thread::Sleep(std::chrono::microseconds(100));
+        rex::thread::Sleep(std::chrono::microseconds(250));
       } else {
         rex::thread::MaybeYield();
       }

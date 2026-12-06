@@ -44,6 +44,11 @@ u32 XamVoiceHeadsetPresent_entry(mapped_void voice_ptr) {
   return 0;
 }
 
+u32 XamVoiceSetMicArrayIdleUsers_entry(u32 mask) {
+  REXKRNL_DEBUG("XamVoiceSetMicArrayIdleUsers({:#x}) - no-op", static_cast<uint32_t>(mask));
+  return 0;
+}
+
 }  // namespace xam
 }  // namespace kernel
 }  // namespace rex
@@ -52,6 +57,7 @@ REX_EXPORT(__imp__XamVoiceIsActiveProcess, rex::kernel::xam::XamVoiceIsActivePro
 REX_EXPORT(__imp__XamVoiceCreate, rex::kernel::xam::XamVoiceCreate_entry)
 REX_EXPORT(__imp__XamVoiceClose, rex::kernel::xam::XamVoiceClose_entry)
 REX_EXPORT(__imp__XamVoiceHeadsetPresent, rex::kernel::xam::XamVoiceHeadsetPresent_entry)
+REX_EXPORT(__imp__XamVoiceSetMicArrayIdleUsers, rex::kernel::xam::XamVoiceSetMicArrayIdleUsers_entry)
 
 REX_EXPORT_STUB(__imp__XamMuteSound);
 REX_EXPORT_STUB(__imp__XamVoiceDisableMicArray);
@@ -66,5 +72,4 @@ REX_EXPORT_STUB(__imp__XamVoiceMuteMicArray);
 REX_EXPORT_STUB(__imp__XamVoiceRecordUserPrivileges);
 REX_EXPORT_STUB(__imp__XamVoiceSetAudioCaptureRoutine);
 REX_EXPORT_STUB(__imp__XamVoiceSetMicArrayBeamAngle);
-REX_EXPORT_STUB(__imp__XamVoiceSetMicArrayIdleUsers);
 REX_EXPORT_STUB(__imp__XamVoiceSubmitPacket);

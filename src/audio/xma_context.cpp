@@ -54,6 +54,10 @@ REXCVAR_DEFINE_BOOL(xma_direct_decode, true, "Audio",
                     "send-packet/receive-frame queue, which copies and queues each packet "
                     "(NN-4.1)")
     .lifecycle(rex::cvar::Lifecycle::kHotReload);
+REXCVAR_DEFINE_BOOL(xma_reuse_decoder_on_reset, true, "Audio",
+                    "Flush the open FFmpeg xmaframes decoder instead of freeing and reopening "
+                    "it when an XMA context resets")
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
 
 // Credits for most of this code goes to:
 // https://github.com/koolkdev/libertyv/blob/master/libav_wrapper/xma2dec.c
@@ -183,11 +187,11 @@ XmaContext::XmaContext() : work_completion_event_(rex::thread::Event::CreateAuto
 }
 
 XmaContext::~XmaContext() {
-  if (av_context_) {
-    avcodec_free_context(&av_context_);
-  }
   if (av_frame_) {
     av_frame_free(&av_frame_);
+  }
+  if (av_context_) {
+    avcodec_free_context(&av_context_);
   }
 }
 
@@ -238,7 +242,12 @@ bool XmaContext::Work() {
   }
 
   std::lock_guard<std::mutex> lock(lock_);
-  set_is_enabled(false);
+  // The flag taken with one exchange (blur-nx batch 4, ported from renut_nx_ultimate_base 2026-11-18): a kick made without
+  // the lock (audio_xma_kick_without_lock) before this synchronises with it, so the game's writes to the context are seen
+  // below; a kick after it stays set for the next pass, which decodes again as it would have after waiting for this one.
+  if (!is_enabled_.exchange(false, std::memory_order_seq_cst)) {
+    return false;
+  }
 
   auto context_ptr = memory()->TranslateVirtual(guest_ptr());
   XMA_CONTEXT_DATA data(context_ptr);
@@ -323,7 +332,20 @@ bool XmaContext::Work() {
   return true;
 }
 
+// audio_xma_kick_without_lock (port 120 of renut_nx_ultimate_base, blur-nx: +5.9 % FPS in a CPU-bound game): Work holds the
+// context's lock for a whole decode, so a kick (XMAEnableContext, from the game's audio server) for a context being decoded
+// waited for the decode, and the decoder's unlock then had a waiter (a kernel call each time). Disable, Clear and Release
+// keep the lock. Off by default (the base ships it off too: measured with one NRO both ways).
+REXCVAR_DEFINE_BOOL(audio_xma_kick_without_lock, false, "Audio",
+                    "XMA: a kick (XMAEnableContext) sets the context's flag without its lock, so the game's audio thread "
+                    "does not wait for a decode in progress (blur-nx batch 4). Read at the first kick");
+
 void XmaContext::Enable() {
+  static const bool without_lock = REXCVAR_GET(audio_xma_kick_without_lock);
+  if (without_lock) {
+    set_is_enabled(true);
+    return;
+  }
   std::lock_guard<std::mutex> lock(lock_);
   set_is_enabled(true);
 }
@@ -364,13 +386,16 @@ void XmaContext::ClearLocked(XMA_CONTEXT_DATA* data) {
 void XmaContext::ResetDecoderState() {
   // A freed or re-initialized context is a new logical stream, so the previous
   // wave's MDCT overlap-add tail must not survive into frame 0 of the next one.
-  // avcodec_flush_buffers() cannot drop it: ff_xmaframes_decoder declares no
-  // flush callback, so the call never reaches the code clearing channel[].out.
-  // Invalidating the cached format makes PrepareDecoder reopen the codec on the
-  // next decode, which does discard the history.
+  // Flush the open xmaframes decoder in-place (xmaframes_flush clears channel[].out
+  // and resets all decode state) to avoid freeing/reallocating 460 KB and rebuilding
+  // VLC tables on every voice reuse when the sample rate and channels match.
   if (av_context_) {
-    av_context_->sample_rate = 0;
-    av_context_->channels = 0;
+    if (REXCVAR_GET(xma_reuse_decoder_on_reset) && avcodec_is_open(av_context_)) {
+      avcodec_flush_buffers(av_context_);
+    } else {
+      av_context_->sample_rate = 0;
+      av_context_->channels = 0;
+    }
   }
   raw_frame_.fill(0);
   decoded_frame_.fill(0);
@@ -558,7 +583,8 @@ const uint8_t* XmaContext::GetPacket(XMA_CONTEXT_DATA* data, const XmaPacketHand
 void XmaContext::WarnPacketResolution(const XmaPacketHandle& packet_handle,
                                       uint32_t logical_packet_index) {
   if (packet_handle.status == XmaPacketStatus::kValid ||
-      packet_handle.status == XmaPacketStatus::kBufferInvalid) {
+      packet_handle.status == XmaPacketStatus::kBufferInvalid ||
+      packet_handle.status == XmaPacketStatus::kBuffersExhausted) {
     return;
   }
   const uint32_t warning_bit = 1u << static_cast<uint32_t>(packet_handle.status);
@@ -566,9 +592,17 @@ void XmaContext::WarnPacketResolution(const XmaPacketHandle& packet_handle,
     return;
   }
   packet_warning_mask_ |= warning_bit;
-  REXAPU_WARN("XmaContext {}: cannot resolve logical packet {} (buffer {}, packet {}, status {})",
-              id(), logical_packet_index, packet_handle.buffer_index, packet_handle.packet_index,
-              static_cast<uint32_t>(packet_handle.status));
+  static std::atomic<uint32_t> s_total_packet_warnings{0};
+  const uint32_t seen = s_total_packet_warnings.fetch_add(1, std::memory_order_relaxed);
+  if (seen < 8) {
+    REXAPU_WARN("XmaContext {}: cannot resolve logical packet {} (buffer {}, packet {}, status {})",
+                id(), logical_packet_index, packet_handle.buffer_index, packet_handle.packet_index,
+                static_cast<uint32_t>(packet_handle.status));
+  } else {
+    REXAPU_TRACE("XmaContext {}: cannot resolve logical packet {} (buffer {}, packet {}, status {})",
+                 id(), logical_packet_index, packet_handle.buffer_index, packet_handle.packet_index,
+                 static_cast<uint32_t>(packet_handle.status));
+  }
 }
 
 AssembledXmaPayload XmaContext::AssemblePacketPayloads(
@@ -684,7 +718,13 @@ uint32_t XmaContext::GetNextPacketReadOffset(XMA_CONTEXT_DATA* data, uint32_t ne
   XmaPacketHandle resolved =
       ResolvePacket(*data, data->current_buffer, next_packet_index, current_input_packet_count);
   if (!resolved.valid()) {
-    WarnPacketResolution(resolved, next_packet_index);
+    if (resolved.status == XmaPacketStatus::kPacketOutOfRange &&
+        next_packet_index >= current_input_packet_count && resolved.packet_index == 0 &&
+        data->GetInputBufferPacketCount(static_cast<uint8_t>(resolved.buffer_index)) == 0) {
+      resolved.status = XmaPacketStatus::kBuffersExhausted;
+    } else {
+      WarnPacketResolution(resolved, next_packet_index);
+    }
     *packet_handle = resolved;
     return kBitsPerPacketHeader;
   }
@@ -710,7 +750,12 @@ uint32_t XmaContext::GetNextPacketReadOffset(XMA_CONTEXT_DATA* data, uint32_t ne
     resolved = ResolvePacket(*data, data->current_buffer, current_input_packet_count,
                              current_input_packet_count);
     if (!resolved.valid()) {
-      WarnPacketResolution(resolved, current_input_packet_count);
+      if (resolved.status == XmaPacketStatus::kPacketOutOfRange &&
+          data->GetInputBufferPacketCount(static_cast<uint8_t>(resolved.buffer_index)) == 0) {
+        resolved.status = XmaPacketStatus::kBuffersExhausted;
+      } else {
+        WarnPacketResolution(resolved, current_input_packet_count);
+      }
       *packet_handle = resolved;
       return kBitsPerPacketHeader;
     }
@@ -725,8 +770,9 @@ uint32_t XmaContext::GetNextPacketReadOffset(XMA_CONTEXT_DATA* data, uint32_t ne
   }
 
   if (!packet_found) {
-    resolved.status = XmaPacketStatus::kPacketOutOfRange;
-    WarnPacketResolution(resolved, next_packet_index);
+    // Remaining packets across both buffers were continuation/tail packets with no new frame start:
+    // both input buffers are exhausted and should be retired cleanly without error_status = 4.
+    resolved.status = XmaPacketStatus::kBuffersExhausted;
   }
 
   *packet_handle = resolved;
@@ -922,6 +968,9 @@ int XmaContext::PrepareDecoder(int sample_rate, bool is_two_channel) {
                        av_context_ ? av_context_->sample_rate : 0, sample_rate,
                        av_context_ ? av_context_->channels : 0, channels);
     PERF_counter_inc(kXmaDecoderOpens);
+    if (av_frame_) {
+      av_frame_unref(av_frame_);
+    }
     avcodec_free_context(&av_context_);
     av_context_ = avcodec_alloc_context3(av_codec_);
 
@@ -951,9 +1000,8 @@ void XmaContext::PreparePacket(uint32_t frame_size, uint32_t frame_padding) {
 bool XmaContext::DecodePacket(AVCodecContext* av_context, const AVPacket* av_packet,
                               AVFrame* av_frame) {
   if (REXCVAR_GET(xma_direct_decode)) {
-    // The xmaframes decoder turns one packet into at most one frame, so the
-    // queue between the two calls below holds nothing across them.
-    av_frame_unref(av_frame);
+    // The xmaframes decoder turns one packet into at most one frame and reuses
+    // a writable matching AVFrame buffer in-place, avoiding per-frame heap alloc/free.
     int got_frame = 0;
     const int ret =
         av_codec_->decode(av_context, av_frame, &got_frame, const_cast<AVPacket*>(av_packet));
@@ -1004,7 +1052,7 @@ void XmaContext::Decode(XMA_CONTEXT_DATA* data) {
     }
   }
 
-  input_buffer_.fill(0);
+  // (input_buffer_ is zeroed by AssemblePacketPayloads before every use; a second 8 KB fill here was 3 % of the thread.)
 
   // Loop-end frame: decode it here (output limited to loop_subframe_end),
   // jump to loop_start afterwards in the next-offset step.
@@ -1076,6 +1124,11 @@ void XmaContext::Decode(XMA_CONTEXT_DATA* data) {
     } else if (!next_packet.valid()) {
       if (next_packet.status == XmaPacketStatus::kBufferInvalid) {
         SwapInputBuffer(data);
+      } else if (next_packet.status == XmaPacketStatus::kBuffersExhausted) {
+        SwapInputBuffer(data);
+        if (data->IsCurrentInputBufferValid()) {
+          SwapInputBuffer(data);
+        }
       } else {
         data->error_status = 4;
       }
@@ -1139,12 +1192,15 @@ void XmaContext::Decode(XMA_CONTEXT_DATA* data) {
   BitStream stream(input_buffer_.data(), frame_payload.valid_bits);
   stream.SetOffset(relative_offset - kBitsPerPacketHeader);
 
-  xma_frame_.fill(0);
+  // The frame's bytes, its padding bit and FFmpeg's 64 bytes of input padding: the rest of the 4 KB is never read
+  // (av_packet_->size ends the frame). FH1-nx, 2026-11-19: a whole-buffer fill was 3 % of the XMA Decoder thread.
+  // This relies on BitStream::Copy writing at most one byte past ceil(bits / 8) (its partial last byte); the +1 below is
+  // that byte; a frame near the buffer's size is zeroed whole by the min() below.
+  std::memset(xma_frame_.data(), 0,
+              std::min<size_t>(xma_frame_.size(), 1 + ((size_t(packet_info.current_frame_size_) + 7) >> 3) + 1 + 80));
 
   const uint32_t padding_start =
       static_cast<uint8_t>(stream.Copy(xma_frame_.data() + 1, packet_info.current_frame_size_));
-
-  decoded_frame_.fill(0);
 
   if (PrepareDecoder(data->sample_rate, bool(data->is_stereo)) == 1) {
     // Reopening the codec restarts its output; the carried tail belongs to the
@@ -1217,6 +1273,11 @@ void XmaContext::Decode(XMA_CONTEXT_DATA* data) {
   } else if (!next_packet.valid()) {
     if (next_packet.status == XmaPacketStatus::kBufferInvalid) {
       SwapInputBuffer(data);
+    } else if (next_packet.status == XmaPacketStatus::kBuffersExhausted) {
+      SwapInputBuffer(data);
+      if (data->IsCurrentInputBufferValid()) {
+        SwapInputBuffer(data);
+      }
     } else {
       data->error_status = 4;
     }

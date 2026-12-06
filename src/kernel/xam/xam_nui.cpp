@@ -64,12 +64,18 @@ u32 XamShowNuiTroubleshooterUI_entry(u32 unk1, u32 unk2, u32 unk3) {
   return 0;
 }
 
+u32 XamNuiCameraTiltSetCallback_entry(u32 callback, u32 context) {
+  REXKRNL_DEBUG("XamNuiCameraTiltSetCallback - no-op");
+  return 0;
+}
+
 }  // namespace xam
 }  // namespace kernel
 }  // namespace rex
 
 REX_EXPORT(__imp__XamNuiGetDeviceStatus, rex::kernel::xam::XamNuiGetDeviceStatus_entry)
 REX_EXPORT(__imp__XamShowNuiTroubleshooterUI, rex::kernel::xam::XamShowNuiTroubleshooterUI_entry)
+REX_EXPORT(__imp__XamNuiCameraTiltSetCallback, rex::kernel::xam::XamNuiCameraTiltSetCallback_entry)
 
 REX_EXPORT_STUB(__imp__XamEnableNatalPlayback);
 REX_EXPORT_STUB(__imp__XamEnableNuiAutomation);
@@ -87,7 +93,6 @@ REX_EXPORT_STUB(__imp__XamNuiCameraRememberFloor);
 REX_EXPORT_STUB(__imp__XamNuiCameraSetFlags);
 REX_EXPORT_STUB(__imp__XamNuiCameraTiltGetStatus);
 REX_EXPORT_STUB(__imp__XamNuiCameraTiltReportStatus);
-REX_EXPORT_STUB(__imp__XamNuiCameraTiltSetCallback);
 REX_EXPORT_STUB(__imp__XamNuiEnableChatMic);
 REX_EXPORT_STUB(__imp__XamNuiGetCameraIntrinsics);
 REX_EXPORT_STUB(__imp__XamNuiGetDepthCalibration);

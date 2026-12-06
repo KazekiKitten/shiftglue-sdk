@@ -145,6 +145,12 @@ Entry* VirtualFileSystem::ResolvePath(const std::string_view path) {
       REXFS_DEBUG("VFS: '{}' has no device prefix; not found", path);
       return nullptr;
     }
+    // update:\ is the optional Xbox 360 title-update mount point (absent when no TU is installed).
+    if (rex::string::utf8_starts_with_case(path, "update:")) {
+      REXFS_DEBUG("VFS: '{}' -> [no device] (no title update mounted)", path);
+      PERF_counter_inc(kHostPathLookupMisses);
+      return nullptr;
+    }
     REXFS_WARN("VFS: '{}' -> [no device]", path);
     // Supress logging the error for ShaderDumpxe:\CompareBackEnds as this is
     // not an actual problem nor something we care about.
@@ -277,7 +283,12 @@ X_STATUS VirtualFileSystem::OpenFile(Entry* root_entry, const std::string_view p
       const auto* host_path_entry = dynamic_cast<const HostPathEntry*>(parent_entry);
       if (host_path_entry) {
         const auto file_path = host_path_entry->host_path() / rex::to_path(entry->name());
-        if (!std::filesystem::exists(file_path)) {
+        std::error_code ec;
+        const bool exists = std::filesystem::exists(file_path, ec);
+        // Only invalidate when host confirms absence (ENOENT/ENOTDIR -> !ec && !exists).
+        // On Switch Horizon OS, stat() on a currently write-open file returns EIO (TargetLocked);
+        // calling the throwing exists() overload crashed with std::terminate().
+        if (!ec && !exists) {
           entry->Delete();
           entry = nullptr;
         }
@@ -330,11 +341,12 @@ X_STATUS VirtualFileSystem::OpenFile(Entry* root_entry, const std::string_view p
         assert_always();
         return X_STATUS_ACCESS_DENIED;
       case FileDisposition::kSuperscede:
-        // Replace (by delete + recreate).
-        if (!entry->Delete()) {
+        // Replace (by delete + recreate, or truncate if locked on host).
+        if (entry->Delete()) {
+          entry = nullptr;
+        } else if (!entry->Truncate()) {
           return X_STATUS_ACCESS_DENIED;
         }
-        entry = nullptr;
         *out_action = FileAction::kSuperseded;
         break;
       case FileDisposition::kOpen:

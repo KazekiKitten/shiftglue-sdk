@@ -73,6 +73,17 @@ REXCVAR_DEFINE_BOOL(gpu_record_thread, false, "GPU",
                     "thread while a second applies register writes and records draws "
                     "(backends that support it; Vulkan)")
     .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
+REXCVAR_DEFINE_BOOL(gpu_type3_bin_mask_fast, true, "GPU",
+                    "SET_BIN_MASK_LO/HI, SET_CONSTANT/2, LOAD_ALU_CONSTANT and IM_LOAD run before the type-3 "
+                    "prologue, which concerns none of them unpredicated (the same result; false: the old path)")
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
+REXCVAR_DEFINE_INT32(gpu_prefetch_ib_bytes, 2048, "GPU",
+                     "How much of each indirect buffer is asked for into the L2 cache before its first packet, and "
+                     "how far ahead the decoder keeps asking (half that) while it runs: FH1's command stream is about "
+                     "4 MB a frame, cold, and the decoder waited on each packet's first load. 0: only the first "
+                     "192 bytes and the line ahead (as before)")
+    .range(0, 16384)
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
 REXCVAR_DEFINE_BOOL(gpu_record_elide_unchanged_registers, true, "GPU",
                     "With gpu_record_thread, the decoder drops register writes that leave a "
                     "plain state register or shader constant unchanged, so the recorder neither "
@@ -164,6 +175,30 @@ REXCVAR_DEFINE_BOOL(gpu_trace_ib_writers_rearm, false, "GPU",
                     "at the decoder's next indirect buffer instead of at that buffer's next "
                     "execution, so later writes between two runs are seen too (one fault each)")
     .lifecycle(rex::cvar::Lifecycle::kHotReload);
+// FH1-nx (2026-11-14), after Pinyon Shift's DR-1.2 (measured there, kept out of tree). D3D's GPU-to-CPU callback
+// (InsertCallback) is: scratch registers written back to memory (the CPU mask, the callback, its context), a
+// WAIT_REG_MEM for those write-backs, INTERRUPT, a wait for the handler to clear the mask. With gpu_record_thread the
+// write-backs and the interrupt were the recorder's, in order, so at every callback the decoder slept until the
+// recorder had recorded everything before it: FH1 runs one per tile of its predicated tiling (the callback queues the
+// next tile's replay), 12 a frame, and the game's render thread, the decoder and the recorder took turns.
+REXCVAR_DEFINE_BOOL(gpu_decode_time_callbacks, false, "GPU",
+                    "With gpu_record_thread: scratch register write-backs are stored and INTERRUPT callbacks are "
+                    "dispatched by the decoder when it reaches them, as the console's command processor does, instead "
+                    "of by the recorder after the draws before them (the decoder then does not wait for the recorder "
+                    "at each D3D callback). Fences (EVENT_WRITE_SHD) stay the recorder's")
+    .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
+REXCVAR_DEFINE_INT32(gpu_decode_time_max_lag, 96, "GPU",
+                     "With gpu_decode_time_callbacks: a write-back or interrupt callback at decode time waits while the "
+                     "recorder is more than this many published batches behind (a batch is up to 65,536 words or 64 "
+                     "calls), so the game is not told the GPU reached a point while the recorder "
+                     "still has draws before it that read guest memory the game may then reuse. 0: no limit")
+    .range(0, 4096)
+    .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
+REXCVAR_DEFINE_BOOL(gpu_wait_sees_pending_fences, true, "GPU",
+                    "With gpu_record_thread: a WAIT_REG_MEM on a word an earlier EVENT_WRITE_SHD of the stream "
+                    "writes sees that value at once, instead of waiting for the recorder to store it (the "
+                    "recorder still stores it in order); off: the decoder waits for the recorder")
+    .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
 REXCVAR_DEFINE_BOOL(gpu_trace_wait_reg_mem_writers, false, "GPU",
                     "Diagnostics: while WAIT_REG_MEM waits on a guest memory word, watch its "
                     "page and log the guest threads (and their link register) that write it")
@@ -189,6 +224,9 @@ REXCVAR_DEFINE_INT32(wait_reg_mem_sleep_us, -1, "GPU",
     .lifecycle(rex::cvar::Lifecycle::kHotReload);
 
 namespace {
+// Decoder-only counter: memory writes that made the decoder wait for the recorder to drain (RecordSync).
+thread_local uint64_t g_decoder_record_syncs = 0;
+
 struct WaitRegMemPolicy {
   int32_t yield_us;
   int32_t sleep_us;
@@ -440,6 +478,9 @@ void CommandProcessor::WorkerThreadMain() {
 
   int64_t decoder_cpu_ns = 0;
   while (worker_running_) {
+    if (ring_reset_pending_.exchange(false, std::memory_order_seq_cst)) {
+      read_ptr_index_ = 0;  // torchlight: ring reset (InitializeRingBuffer), applied by this thread alone
+    }
     while (pending_any_) {
       PendingCall call;
       {
@@ -483,9 +524,18 @@ void CommandProcessor::WorkerThreadMain() {
 #endif
       do {
 #if REX_PLATFORM_SWITCH
-        // UpdateWritePointer and CallInThread signal the event. Leave the CPU free
-        // for the guest from the first attempt, without 501 polls beforehand.
+        // UpdateWritePointer and CallInThread signal the event. Announce waiting (seq_cst) before
+        // re-checking write_ptr_index_ / pending_any_ so UpdateWritePointer only pays Event::Set()
+        // when the decoder is actually about to sleep (zero lost wakeups via Dekker seq_cst pair).
+        write_ptr_waiting_.store(true, std::memory_order_seq_cst);
+        write_ptr_index = write_ptr_index_.load(std::memory_order_seq_cst);
+        if (!worker_running_ || pending_any_.load(std::memory_order_seq_cst) ||
+            (write_ptr_index != 0xBAADF00D && read_ptr_index_ != write_ptr_index)) {
+          write_ptr_waiting_.store(false, std::memory_order_relaxed);
+          break;
+        }
         rex::thread::Wait(write_ptr_index_event_.get(), true, std::chrono::milliseconds(5));
+        write_ptr_waiting_.store(false, std::memory_order_relaxed);
 #else
         // If we spin around too much, revert to a "low-power" state.
         if (loop_count > uint32_t(REXCVAR_GET(gpu_idle_spin_count))) {
@@ -504,6 +554,10 @@ void CommandProcessor::WorkerThreadMain() {
                        std::chrono::duration_cast<std::chrono::nanoseconds>(
                            std::chrono::steady_clock::now() - idle_start)
                            .count());
+      decoder_idle_ns_.fetch_add(uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                              std::chrono::steady_clock::now() - idle_start)
+                                              .count()),
+                                 std::memory_order_relaxed);
       if (!record_split_) {
         ReturnFromWait();
       }
@@ -511,10 +565,17 @@ void CommandProcessor::WorkerThreadMain() {
         continue;
       }
     }
+    if (ring_reset_pending_.exchange(false, std::memory_order_seq_cst)) {
+      read_ptr_index_ = 0;  // reset during the wait: read the write pointer again
+      continue;
+    }
     assert_true(read_ptr_index_ != write_ptr_index);
 
     // Execute. Note that we handle wraparound transparently.
     read_ptr_index_ = ExecutePrimaryBuffer(read_ptr_index_, write_ptr_index);
+    if (ring_reset_pending_.exchange(false, std::memory_order_seq_cst)) {
+      read_ptr_index_ = 0;  // reset during the execution: the position reached no longer holds
+    }
 
     // TODO(benvanik): use reader->Read_update_freq_ and only issue after moving
     //     that many indices.
@@ -537,9 +598,20 @@ void CommandProcessor::StartRecordThread() {
               sizeof(decode_register_file_->values));
   decode_extended_register_values_ = extended_register_values_;
   record_batch_ = std::make_unique<RecordBatch>();
+  {
+    std::lock_guard<std::mutex> lock(pending_fences_mutex_);
+    pending_fences_.reserve(64);
+  }
+  {
+    std::lock_guard<std::mutex> lock(record_mutex_);
+    record_free_.reserve(32);
+    while (record_free_.size() < 16) {
+      record_free_.push_back(std::make_unique<RecordBatch>());
+    }
+  }
   record_stop_ = false;
   record_published_ = 0;
-  record_completed_ = 0;
+  record_completed_.store(0, std::memory_order_relaxed);
   record_thread_ = system::object_ref<system::XHostThread>(
       new system::XHostThread(kernel_state_, 128 * 1024, 0, [this]() {
         RecordThreadMain();
@@ -549,8 +621,14 @@ void CommandProcessor::StartRecordThread() {
   record_thread_->Create();
   record_thread_->MarkLatencyCritical();
   elide_unchanged_registers_ = REXCVAR_GET(gpu_record_elide_unchanged_registers);
+  compare_runs_wide_ = REXCVAR_GET(gpu_decode_compare_runs_wide);
+  merge_constant_runs_ = REXCVAR_GET(gpu_record_merge_constant_runs);
+  coalesce_scratch_ = REXCVAR_GET(gpu_record_coalesce_scratch);
+  decode_time_callbacks_ = REXCVAR_GET(gpu_decode_time_callbacks);
+  decode_time_max_lag_ = uint32_t(REXCVAR_GET(gpu_decode_time_max_lag));
   record_split_ = true;
-  REXGPU_INFO("GPU commands: decoding and recording on separate threads");
+  REXGPU_INFO("GPU commands: decoding and recording on separate threads{}",
+              decode_time_callbacks_ ? "; scratch write-backs and interrupt callbacks at decode time" : "");
 }
 
 void CommandProcessor::StopRecordThread() {
@@ -572,15 +650,33 @@ void CommandProcessor::RecordThreadMain() {
   // The thread's CPU time is a system call (GetThreadTimes cost 2 % of the
   // recorder when read around every batch), and it does not advance while the
   // thread waits, so read it before waiting and at most once a millisecond.
+  // On Switch AArch64, read cntpct_el0 directly instead of steady_clock::now()
+  // (~300-400 syscalls/frame in RecordThreadMain).
+#if defined(__aarch64__) && REX_PLATFORM_SWITCH
+  const uint64_t tick_freq = rex::chrono::Clock::QueryHostTickFrequency();
+  const uint64_t one_ms_ticks = tick_freq / 1000;
+  auto ticks_to_ns = [tick_freq](uint64_t dt) -> uint64_t {
+    return uint64_t((__uint128_t(dt) * UINT64_C(1000000000)) / tick_freq);
+  };
+  auto now_tick = []() -> uint64_t { return DecodeTimingTick(); };
+#else
+  const uint64_t one_ms_ticks = UINT64_C(1000000);
+  auto ticks_to_ns = [](uint64_t dt) -> uint64_t { return dt; };
+  auto now_tick = []() -> uint64_t {
+    return uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                        std::chrono::steady_clock::now().time_since_epoch())
+                        .count());
+  };
+#endif
   int64_t cpu_read_ns = perf::CurrentThreadCpuTimeNs();
-  auto cpu_read_time = std::chrono::steady_clock::now();
-  auto read_cpu = [&](std::chrono::steady_clock::time_point now) {
+  uint64_t cpu_read_tick = now_tick();
+  auto read_cpu = [&](uint64_t now) {
     const int64_t cpu_ns = perf::CurrentThreadCpuTimeNs();
     if (cpu_ns >= cpu_read_ns) {
       PERF_counter_add(kGpuRecorderCpuNs, cpu_ns - cpu_read_ns);
     }
     cpu_read_ns = cpu_ns;
-    cpu_read_time = now;
+    cpu_read_tick = now;
   };
   // A finished batch goes back to the free list and the next one is taken
   // under one lock (PD-1.5).
@@ -591,7 +687,7 @@ void CommandProcessor::RecordThreadMain() {
       std::unique_lock<std::mutex> lock(record_mutex_);
       if (batch) {
         record_free_.push_back(std::move(batch));
-        ++record_completed_;
+        record_completed_.fetch_add(1, std::memory_order_release);
         notify_done = record_sync_waiters_ != 0;
       }
       if (record_queue_.empty() && !record_stop_) {
@@ -600,10 +696,12 @@ void CommandProcessor::RecordThreadMain() {
           record_done_.notify_all();
           notify_done = false;
         }
-        read_cpu(std::chrono::steady_clock::now());
+        read_cpu(now_tick());
         lock.lock();
         record_recorder_waiting_ = true;
+        const uint64_t espera_ini = now_tick();
         record_ready_.wait(lock, [this]() { return record_stop_ || !record_queue_.empty(); });
+        recorder_idle_ns_.fetch_add(ticks_to_ns(now_tick() - espera_ini), std::memory_order_relaxed);
         record_recorder_waiting_ = false;
       }
       if (record_queue_.empty()) {
@@ -619,14 +717,13 @@ void CommandProcessor::RecordThreadMain() {
     if (notify_done) {
       record_done_.notify_all();
     }
-    const auto busy_start = std::chrono::steady_clock::now();
+    const uint64_t busy_start = now_tick();
     ExecuteRecordBatch(*batch);
-    const auto busy_end = std::chrono::steady_clock::now();
-    const int64_t busy_ns =
-        std::chrono::duration_cast<std::chrono::nanoseconds>(busy_end - busy_start).count();
-    PERF_counter_add(kGpuRecorderBusyNs, busy_ns);
-    record_batch_ns_ += uint64_t(busy_ns);
-    if (busy_end - cpu_read_time >= std::chrono::milliseconds(1)) {
+    const uint64_t busy_end = now_tick();
+    const uint64_t busy_ns = ticks_to_ns(busy_end - busy_start);
+    PERF_counter_add(kGpuRecorderBusyNs, int64_t(busy_ns));
+    record_batch_ns_ += busy_ns;
+    if (busy_end - cpu_read_tick >= one_ms_ticks) {
       read_cpu(busy_end);
     }
     batch->words.clear();
@@ -642,7 +739,14 @@ void CommandProcessor::ExecuteRecordBatch(RecordBatch& batch) {
     return;
   }
   for (size_t i = 0; i < count;) {
-    switch (words[i]) {
+    const uint32_t op = words[i];
+    if (op <= kRecordOne) {
+      if (const size_t consumed = ExecuteRecordRegisterRun(words + i, count - i)) {
+        i += consumed;
+        continue;
+      }
+    }
+    switch (op) {
       case kRecordRun: {
         const uint32_t start = words[i + 1];
         const uint32_t run = words[i + 2];
@@ -666,6 +770,18 @@ void CommandProcessor::ExecuteRecordBatch(RecordBatch& batch) {
       case kRecordLoadShader:
         ExecuteLoadShaderRecord(words + i + 1);
         i += 1 + kLoadShaderRecordWords;
+        break;
+      case kRecordEventWriteShd:
+        ExecuteEventWriteShdRecord(words + i + 1);
+        i += 1 + kEventWriteShdRecordWords;
+        break;
+      case kRecordXeSwap:
+        ExecuteXeSwapRecord(words[i + 1], words[i + 2], words[i + 3]);
+        i += 1 + kXeSwapRecordWords;
+        break;
+      case kRecordEventWriteZpd:
+        ExecuteEventWriteZpd(words[i + 1], words[i + 2] != 0);
+        i += 1 + kEventWriteZpdRecordWords;
         break;
       default:
         assert_always();
@@ -751,6 +867,24 @@ void CommandProcessor::ExecuteRecordBatchTimed(RecordBatch& batch) {
         record_calls_ns_ += elapsed(start);
         ++census->calls;
         break;
+      case kRecordEventWriteShd:
+        ExecuteEventWriteShdRecord(words + i + 1);
+        i += 1 + kEventWriteShdRecordWords;
+        record_calls_ns_ += elapsed(start);
+        ++census->calls;
+        break;
+      case kRecordXeSwap:
+        ExecuteXeSwapRecord(words[i + 1], words[i + 2], words[i + 3]);
+        i += 1 + kXeSwapRecordWords;
+        record_calls_ns_ += elapsed(start);
+        ++census->calls;
+        break;
+      case kRecordEventWriteZpd:
+        ExecuteEventWriteZpd(words[i + 1], words[i + 2] != 0);
+        i += 1 + kEventWriteZpdRecordWords;
+        record_calls_ns_ += elapsed(start);
+        ++census->calls;
+        break;
       default:
         assert_always();
         return;
@@ -781,18 +915,27 @@ bool RunHasRegisterWriteAlwaysMatters(uint32_t start, uint32_t end) {
          overlaps(XE_GPU_REG_VGT_EVENT_INITIATOR, XE_GPU_REG_VGT_DRAW_INITIATOR);
 }
 
-// The first index in [i, count) whose guest (big-endian) value differs from
-// the shadow register (kChanged) or equals it (!kChanged), or count. Four
-// registers a step: the decoder compares about a million dwords a frame.
-template <bool kChanged>
-uint32_t FindRegisterChange(const uint32_t* shadow, const uint32_t* guest, uint32_t i,
-                            uint32_t count) {
+#if REX_ARCH_ARM64
+// Byte-swap each 32-bit half of a 64-bit integer in one ARM64 `rev32` instruction.
+inline uint64_t ByteSwap32x2(uint64_t v) {
+  uint64_t out;
+  asm("rev32 %0, %1" : "=r"(out) : "r"(v));
+  return out;
+}
+#endif
+
+// The first index in [i, count) whose value differs from the shadow register
+// (kChanged) or equals it (!kChanged), or count. When kSwap is true, `src` is
+// guest (big-endian) data; when false, `src` is already in host byte order.
+template <bool kChanged, bool kSwap = true>
+inline uint32_t FindRegisterChange(const uint32_t* shadow, const uint32_t* src, uint32_t i,
+                                   uint32_t count) {
 #if REX_ARCH_AMD64
   const __m128i swap = _mm_set_epi8(0x0C, 0x0D, 0x0E, 0x0F, 0x08, 0x09, 0x0A, 0x0B, 0x04, 0x05,
                                     0x06, 0x07, 0x00, 0x01, 0x02, 0x03);
   for (; i + 4 <= count; i += 4) {
-    const __m128i value =
-        _mm_shuffle_epi8(_mm_loadu_si128(reinterpret_cast<const __m128i*>(guest + i)), swap);
+    const __m128i raw = _mm_loadu_si128(reinterpret_cast<const __m128i*>(src + i));
+    const __m128i value = kSwap ? _mm_shuffle_epi8(raw, swap) : raw;
     const __m128i current = _mm_loadu_si128(reinterpret_cast<const __m128i*>(shadow + i));
     const int equal = _mm_movemask_ps(_mm_castsi128_ps(_mm_cmpeq_epi32(value, current)));
     const int hit = kChanged ? (~equal & 0xF) : equal;
@@ -801,23 +944,158 @@ uint32_t FindRegisterChange(const uint32_t* shadow, const uint32_t* guest, uint3
     }
   }
 #elif REX_ARCH_ARM64
-  for (; i + 4 <= count; i += 4) {
-    const uint32x4_t value =
-        vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(reinterpret_cast<const uint8_t*>(guest + i))));
-    const uint32x4_t equal = vceqq_u32(value, vld1q_u32(shadow + i));
-    if (vmaxvq_u32(kChanged ? vmvnq_u32(equal) : equal)) {
-      break;  // the scalar loop finds the lane
+  if constexpr (kChanged) {
+    // Pure 64-bit integer GPR + rev32 comparison: zero Cortex-A57 vminvq_u32/umov cross-domain stalls,
+    // and exact lane resolution directly from d0..d3 without reloading or re-swapping src.
+    for (; i + 8 <= count; i += 8) {
+      uint64_t s0, s1, s2, s3, c0, c1, c2, c3;
+      std::memcpy(&s0, src + i, 8);
+      std::memcpy(&s1, src + i + 2, 8);
+      std::memcpy(&s2, src + i + 4, 8);
+      std::memcpy(&s3, src + i + 6, 8);
+      if constexpr (kSwap) {
+        s0 = ByteSwap32x2(s0);
+        s1 = ByteSwap32x2(s1);
+        s2 = ByteSwap32x2(s2);
+        s3 = ByteSwap32x2(s3);
+      }
+      std::memcpy(&c0, shadow + i, 8);
+      std::memcpy(&c1, shadow + i + 2, 8);
+      std::memcpy(&c2, shadow + i + 4, 8);
+      std::memcpy(&c3, shadow + i + 6, 8);
+      const uint64_t d0 = s0 ^ c0;
+      const uint64_t d1 = s1 ^ c1;
+      const uint64_t d2 = s2 ^ c2;
+      const uint64_t d3 = s3 ^ c3;
+      if ((d0 | d1 | d2 | d3) != 0) {
+        if (d0) return i + (uint32_t(d0) != 0 ? 0u : 1u);
+        if (d1) return i + 2u + (uint32_t(d1) != 0 ? 0u : 1u);
+        if (d2) return i + 4u + (uint32_t(d2) != 0 ? 0u : 1u);
+        return i + 6u + (uint32_t(d3) != 0 ? 0u : 1u);
+      }
+    }
+    if (i + 4 <= count) {
+      uint64_t s0, s1, c0, c1;
+      std::memcpy(&s0, src + i, 8);
+      std::memcpy(&s1, src + i + 2, 8);
+      if constexpr (kSwap) {
+        s0 = ByteSwap32x2(s0);
+        s1 = ByteSwap32x2(s1);
+      }
+      std::memcpy(&c0, shadow + i, 8);
+      std::memcpy(&c1, shadow + i + 2, 8);
+      const uint64_t d0 = s0 ^ c0;
+      const uint64_t d1 = s1 ^ c1;
+      if ((d0 | d1) != 0) {
+        if (d0) return i + (uint32_t(d0) != 0 ? 0u : 1u);
+        return i + 2u + (uint32_t(d1) != 0 ? 0u : 1u);
+      }
+      i += 4;
+    }
+  } else {
+    for (; i + 4 <= count; i += 4) {
+      uint64_t s0, s1, c0, c1;
+      std::memcpy(&s0, src + i, 8);
+      std::memcpy(&s1, src + i + 2, 8);
+      if constexpr (kSwap) {
+        s0 = ByteSwap32x2(s0);
+        s1 = ByteSwap32x2(s1);
+      }
+      std::memcpy(&c0, shadow + i, 8);
+      std::memcpy(&c1, shadow + i + 2, 8);
+      const uint64_t d0 = s0 ^ c0;
+      const uint64_t d1 = s1 ^ c1;
+      if (uint32_t(d0) == 0) return i;
+      if (uint32_t(d0 >> 32) == 0) return i + 1;
+      if (uint32_t(d1) == 0) return i + 2;
+      if (uint32_t(d1 >> 32) == 0) return i + 3;
     }
   }
 #endif
   for (; i < count; ++i) {
-    if ((shadow[i] != rex::byte_swap(guest[i])) == kChanged) {
+    const uint32_t v = kSwap ? rex::byte_swap(src[i]) : src[i];
+    if ((shadow[i] != v) == kChanged) {
       return i;
     }
   }
   return count;
 }
+inline void CopyU32Inline(uint32_t* __restrict dst, const uint32_t* __restrict src, uint32_t n) {
+  uint32_t k = 0;
+#if REX_ARCH_ARM64
+  for (; k + 8 <= n; k += 8) {
+    const uint32x4_t v0 = vld1q_u32(src + k);
+    const uint32x4_t v1 = vld1q_u32(src + k + 4);
+    vst1q_u32(dst + k, v0);
+    vst1q_u32(dst + k + 4, v1);
+  }
+  if (k + 4 <= n) {
+    vst1q_u32(dst + k, vld1q_u32(src + k));
+    k += 4;
+  }
+#endif
+  for (; k < n; ++k) {
+    dst[k] = src[k];
+  }
+}
+
+#if REX_ARCH_ARM64
+// Advances `end` in 4-word (16-byte) steps while copying changed registers into `shadow` in pure 64-bit GPRs
+// (zero Cortex-A57 vminvq_u32/vmaxvq_u32 SIMD-to-GPR cross-domain stalls).
+// - is_float_const == true: stops only when all 4 words of the vec4 match shadow (coalesces partial vec4 updates).
+// - is_float_const == false: stops when any word in the 4-word group matches shadow.
+template <bool kSwap>
+inline uint32_t CopyChangedRun4Arm64(uint32_t* __restrict shadow, const uint32_t* __restrict base,
+                                     uint32_t end, uint32_t num_registers, bool is_float_const) {
+  if (is_float_const) {
+    for (; end + 4 <= num_registers; end += 4) {
+      uint64_t v0, v1, c0, c1;
+      std::memcpy(&v0, base + end, 8);
+      std::memcpy(&v1, base + end + 2, 8);
+      if constexpr (kSwap) {
+        v0 = ByteSwap32x2(v0);
+        v1 = ByteSwap32x2(v1);
+      }
+      std::memcpy(&c0, shadow + end, 8);
+      std::memcpy(&c1, shadow + end + 2, 8);
+      if (((v0 ^ c0) | (v1 ^ c1)) == 0) {
+        break;
+      }
+      std::memcpy(shadow + end, &v0, 8);
+      std::memcpy(shadow + end + 2, &v1, 8);
+    }
+  } else {
+    for (; end + 4 <= num_registers; end += 4) {
+      uint64_t v0, v1, c0, c1;
+      std::memcpy(&v0, base + end, 8);
+      std::memcpy(&v1, base + end + 2, 8);
+      if constexpr (kSwap) {
+        v0 = ByteSwap32x2(v0);
+        v1 = ByteSwap32x2(v1);
+      }
+      std::memcpy(&c0, shadow + end, 8);
+      std::memcpy(&c1, shadow + end + 2, 8);
+      const uint64_t d0 = v0 ^ c0;
+      const uint64_t d1 = v1 ^ c1;
+      if (uint32_t(d0) == 0 || uint32_t(d0 >> 32) == 0 ||
+          uint32_t(d1) == 0 || uint32_t(d1 >> 32) == 0) {
+        break;
+      }
+      std::memcpy(shadow + end, &v0, 8);
+      std::memcpy(shadow + end + 2, &v1, 8);
+    }
+  }
+  return end;
+}
+#endif
 }  // namespace
+
+static_assert(XE_GPU_REG_SCRATCH_REG7 < 0x2000 && XE_GPU_REG_SCRATCH_UMSK < 0x2000 &&
+                  XE_GPU_REG_SCRATCH_ADDR < 0x2000 && XE_GPU_REG_COHER_STATUS_HOST < 0x2000 &&
+                  XE_GPU_REG_DC_LUT_30_COLOR < 0x2000 &&
+                  XE_GPU_REG_VGT_EVENT_INITIATOR >= 0x2000 &&
+                  XE_GPU_REG_VGT_DRAW_INITIATOR < 0x2200,
+              "fast-path >= 0x2000 (excluding VGT_EVENT..VGT_DRAW) assumes all other side-effect/scratch/always-matters registers are < 0x2000");
 
 void CommandProcessor::FlushPendingScratchWrites() {
   uint32_t pending = decode_pending_scratch_;
@@ -830,9 +1108,10 @@ void CommandProcessor::FlushPendingScratchWrites() {
   while (rex::bit_scan_forward(pending, &scratch)) {
     pending &= ~(UINT32_C(1) << scratch);
     const uint32_t index = XE_GPU_REG_SCRATCH_REG0 + scratch;
-    words.push_back(kRecordOne);
-    words.push_back(index);
-    words.push_back(decode_register_file_->values[index]);
+    uint32_t* dst = words.Alloc(3);
+    dst[0] = kRecordOne;
+    dst[1] = index;
+    dst[2] = decode_register_file_->values[index];
     decode_scratch_recorded_.store(decode_scratch_recorded_.load(std::memory_order_relaxed) + 1,
                                    std::memory_order_relaxed);
   }
@@ -1008,18 +1287,36 @@ int64_t ReplayProbeNowNs() {
 }  // namespace
 
 void CommandProcessor::PacketWriteRegister(uint32_t index, uint32_t value) {
-  if (replay_probe.capturing) {
+  if (decoder_capture_hook_) [[unlikely]] {
+    OnDecoderRegisterWrite(index, 1);
+  }
+  if (replay_probe.capturing) [[unlikely]] {
     ReplayProbeTouch(index, 1);
   }
   if (!record_split_) {
     WriteRegister(index, value);
     return;
   }
+  // All side-effect/scratch/always-matters registers are < 0x2200 (static_assert above).
+  if (index >= 0x2200 && index < RegisterFile::kRegisterCount) [[likely]] {
+    uint32_t& slot = decode_register_file_->values[index];
+    if (elide_unchanged_registers_ && slot == value) {
+      return;
+    }
+    slot = value;
+    uint32_t* dst = record_batch_->words.Alloc(3);
+    dst[0] = kRecordOne;
+    dst[1] = index;
+    dst[2] = value;
+    return;
+  }
   if (index >= XE_GPU_REG_SCRATCH_REG0 && index <= XE_GPU_REG_SCRATCH_REG7) {
     const uint32_t scratch = index - XE_GPU_REG_SCRATCH_REG0;
-    decode_scratch_writes_.store(decode_scratch_writes_.load(std::memory_order_relaxed) + 1,
-                                 std::memory_order_relaxed);
-    if (REXCVAR_GET(gpu_record_coalesce_scratch) &&
+    if (record_cost_enabled_) [[unlikely]] {
+      decode_scratch_writes_.store(decode_scratch_writes_.load(std::memory_order_relaxed) + 1,
+                                   std::memory_order_relaxed);
+    }
+    if (coalesce_scratch_ &&
         !((decode_register_file_->values[XE_GPU_REG_SCRATCH_UMSK] >> scratch) & 1)) {
       // No write back: only the register holds it, and nothing on the
       // recorder reads it before the pending value is recorded.
@@ -1028,8 +1325,18 @@ void CommandProcessor::PacketWriteRegister(uint32_t index, uint32_t value) {
       return;
     }
     FlushPendingScratchWrites();
-    decode_scratch_recorded_.store(decode_scratch_recorded_.load(std::memory_order_relaxed) + 1,
-                                   std::memory_order_relaxed);
+    if (record_cost_enabled_) [[unlikely]] {
+      decode_scratch_recorded_.store(decode_scratch_recorded_.load(std::memory_order_relaxed) + 1,
+                                     std::memory_order_relaxed);
+    }
+    if (decode_time_callbacks_ && ((decode_register_file_->values[XE_GPU_REG_SCRATCH_UMSK] >> scratch) & 1)) {
+      // gpu_decode_time_callbacks: the write-back now (the recorder's WriteRegister then skips it).
+      RecordLagGuard();
+      const uint32_t mem_addr = decode_register_file_->values[XE_GPU_REG_SCRATCH_ADDR] + scratch * 4;
+      memory::store_and_swap<uint32_t>(memory_->TranslatePhysical(mem_addr), value);
+      system::SignalGpuWrite();
+      ++decode_time_writebacks_;
+    }
   } else if (index == XE_GPU_REG_SCRATCH_UMSK || index == XE_GPU_REG_SCRATCH_ADDR) {
     FlushPendingScratchWrites();
   }
@@ -1048,10 +1355,10 @@ void CommandProcessor::PacketWriteRegister(uint32_t index, uint32_t value) {
   } else {
     decode_extended_register_values_.insert_or_assign(index, value);
   }
-  RecordWords& words = record_batch_->words;
-  words.push_back(kRecordOne);
-  words.push_back(index);
-  words.push_back(value);
+  uint32_t* dst = record_batch_->words.Alloc(3);
+  dst[0] = kRecordOne;
+  dst[1] = index;
+  dst[2] = value;
 }
 
 void CommandProcessor::PacketWriteRegistersFromMem(uint32_t start_index, const uint32_t* base,
@@ -1059,88 +1366,409 @@ void CommandProcessor::PacketWriteRegistersFromMem(uint32_t start_index, const u
   if (!num_registers) {
     return;
   }
-  if (replay_probe.capturing) {
+  if (decoder_capture_hook_) [[unlikely]] {
+    OnDecoderRegisterWrite(start_index, num_registers);
+  }
+  if (replay_probe.capturing) [[unlikely]] {
     ReplayProbeTouch(start_index, num_registers);
   }
   if (!record_split_) {
     WriteRegistersFromMem(start_index, const_cast<uint32_t*>(base), num_registers);
     return;
   }
-  if (decode_pending_scratch_ && start_index <= XE_GPU_REG_SCRATCH_REG7 &&
-      uint64_t(start_index) + num_registers > XE_GPU_REG_SCRATCH_UMSK) {
-    FlushPendingScratchWrites();
-  }
-  if (uint64_t(start_index) + num_registers > RegisterFile::kRegisterCount) {
-    // Out of the register file: one at a time, as the unsplit path does.
-    for (uint32_t i = 0; i < num_registers; ++i) {
-      PacketWriteRegister(start_index + i, memory::load_and_swap<uint32_t>(base + i));
+  // Fast path for single-register Type-0 packets in the state/constant range (>= 0x2000):
+  // skips scratch checks, prefetch loops, wide scan dispatch, and memcpy overhead.
+  if (num_registers == 1 && start_index >= 0x2000 && start_index < RegisterFile::kRegisterCount) {
+    const uint32_t value = rex::byte_swap(base[0]);
+    uint32_t& slot = decode_register_file_->values[start_index];
+    if (elide_unchanged_registers_) {
+      if (record_cost_enabled_) [[unlikely]] {
+        decode_source_runs_.store(decode_source_runs_.load(std::memory_order_relaxed) + 1,
+                                  std::memory_order_relaxed);
+      }
+      if (slot == value &&
+          !(start_index >= XE_GPU_REG_VGT_EVENT_INITIATOR &&
+            start_index <= XE_GPU_REG_VGT_DRAW_INITIATOR)) {
+        return;
+      }
+      if (record_cost_enabled_) [[unlikely]] {
+        decode_sub_runs_.store(decode_sub_runs_.load(std::memory_order_relaxed) + 1,
+                               std::memory_order_relaxed);
+      }
+    }
+    slot = value;
+    if (start_index >= XE_GPU_REG_SHADER_CONSTANT_000_X &&
+        start_index <= XE_GPU_REG_SHADER_CONSTANT_511_W) {
+      RecordRegisterRun(start_index, 1);
+      return;
+    }
+    RecordWords& words = record_batch_->words;
+    uint32_t* dst = words.Alloc(3);
+    dst[0] = kRecordOne;
+    dst[1] = start_index;
+    dst[2] = value;
+    if (words.size() >= 65536) {
+      PublishRecordBatch();
     }
     return;
+  }
+  // All side-effect/scratch/always-matters registers are < 0x2200 (static_assert above).
+  const bool sin_efectos_laterales =
+      start_index >= 0x2200 && uint64_t(start_index) + num_registers <= RegisterFile::kRegisterCount;
+  if (!sin_efectos_laterales) {
+    if (decode_pending_scratch_ && start_index <= XE_GPU_REG_SCRATCH_REG7 &&
+        uint64_t(start_index) + num_registers > XE_GPU_REG_SCRATCH_UMSK) {
+      FlushPendingScratchWrites();
+    }
+    if (decode_time_callbacks_ && start_index <= XE_GPU_REG_SCRATCH_REG7 &&
+        uint64_t(start_index) + num_registers > XE_GPU_REG_SCRATCH_REG0 &&
+        uint64_t(start_index) + num_registers <= RegisterFile::kRegisterCount) {
+      // gpu_decode_time_callbacks: a run over the scratch registers goes one register at a time, so each write-back is
+      // stored by the decoder (the recorder no longer stores them; without this the decoder's own WAIT_REG_MEM for the
+      // write-back never ended and the game stalled at start-up, 2026-11-14).
+      for (uint32_t i = 0; i < num_registers; ++i) {
+        PacketWriteRegister(start_index + i, memory::load_and_swap<uint32_t>(base + i));
+      }
+      return;
+    }
+    if (uint64_t(start_index) + num_registers > RegisterFile::kRegisterCount) {
+      // Out of the register file: one at a time, as the unsplit path does.
+      for (uint32_t i = 0; i < num_registers; ++i) {
+        PacketWriteRegister(start_index + i, memory::load_and_swap<uint32_t>(base + i));
+      }
+      return;
+    }
   }
   if (elide_unchanged_registers_) {
     // Record only the sub-runs that change a register (or whose write always
     // matters); the rest would leave the recorder's register file as it is.
     uint32_t* shadow = decode_register_file_->values + start_index;
+    // Prefetch upcoming cache lines for larger runs (first line is already adjacent to the packet header).
+    if (num_registers > 16) {
+      for (uint32_t k = 16; k < num_registers && k < 128; k += 16) {
+        __builtin_prefetch(base + k);
+      }
+    }
     uint32_t i = 0;
-    decode_source_runs_.store(decode_source_runs_.load(std::memory_order_relaxed) + 1,
-                              std::memory_order_relaxed);
-    if (REXCVAR_GET(gpu_decode_compare_runs_wide) &&
-        !RunHasRegisterWriteAlwaysMatters(start_index, start_index + num_registers)) {
-      // The same sub-runs as below, found four registers at a time.
+    if (record_cost_enabled_) [[unlikely]] {
+      decode_source_runs_.store(decode_source_runs_.load(std::memory_order_relaxed) + 1,
+                                std::memory_order_relaxed);
+    }
+    if (compare_runs_wide_ &&
+        (sin_efectos_laterales || !RunHasRegisterWriteAlwaysMatters(start_index, start_index + num_registers))) {
+      // Single-pass changed-run scan: finds each changed sub-run and writes swapped words into shadow in one pass.
+#if REX_ARCH_ARM64
+      const bool is_float_const =
+          merge_constant_runs_ && start_index >= XE_GPU_REG_SHADER_CONSTANT_000_X &&
+          start_index + num_registers - 1 <= XE_GPU_REG_SHADER_CONSTANT_511_W;
+#endif
       i = FindRegisterChange<true>(shadow, base, 0, num_registers);
       while (i < num_registers) {
-        const uint32_t end = FindRegisterChange<false>(shadow, base, i + 1, num_registers);
-        memory::copy_and_swap(shadow + i, base + i, end - i);
-        decode_sub_runs_.store(decode_sub_runs_.load(std::memory_order_relaxed) + 1,
-                               std::memory_order_relaxed);
-        RecordRegisterRun(start_index + i, base + i, end - i);
+        uint32_t end = i;
+#if REX_ARCH_ARM64
+        end = CopyChangedRun4Arm64<true>(shadow, base, end, num_registers, is_float_const);
+#endif
+        while (end < num_registers) {
+          const uint32_t val = rex::byte_swap(base[end]);
+          if (shadow[end] == val) {
+            break;
+          }
+          shadow[end] = val;
+          ++end;
+        }
+        if (record_cost_enabled_) [[unlikely]] {
+          decode_sub_runs_.store(decode_sub_runs_.load(std::memory_order_relaxed) + 1,
+                                 std::memory_order_relaxed);
+        }
+        RecordRegisterRun(start_index + i, end - i);
         i = FindRegisterChange<true>(shadow, base, end, num_registers);
       }
       return;
     }
     while (i < num_registers) {
-      if (shadow[i] == rex::byte_swap(base[i]) && !RegisterWriteAlwaysMatters(start_index + i)) {
+      const uint32_t swapped = rex::byte_swap(base[i]);
+      if (shadow[i] == swapped && !RegisterWriteAlwaysMatters(start_index + i)) {
         ++i;
         continue;
       }
       uint32_t end = i;
-      do {
-        shadow[end] = rex::byte_swap(base[end]);
-        ++end;
-      } while (end < num_registers &&
-               (shadow[end] != rex::byte_swap(base[end]) ||
-                RegisterWriteAlwaysMatters(start_index + end)));
+      shadow[end++] = swapped;
+      while (end < num_registers) {
+        const uint32_t next_val = rex::byte_swap(base[end]);
+        if (shadow[end] == next_val && !RegisterWriteAlwaysMatters(start_index + end)) {
+          break;
+        }
+        shadow[end++] = next_val;
+      }
       if (start_index + i <= XE_GPU_REG_COHER_STATUS_HOST &&
           start_index + end > XE_GPU_REG_COHER_STATUS_HOST) {
         decode_register_file_->values[XE_GPU_REG_COHER_STATUS_HOST] |= UINT32_C(0x80000000);
       }
-      decode_sub_runs_.store(decode_sub_runs_.load(std::memory_order_relaxed) + 1,
-                             std::memory_order_relaxed);
-      RecordRegisterRun(start_index + i, base + i, end - i);
+      if (record_cost_enabled_) [[unlikely]] {
+        decode_sub_runs_.store(decode_sub_runs_.load(std::memory_order_relaxed) + 1,
+                               std::memory_order_relaxed);
+      }
+      RecordRegisterRun(start_index + i, end - i);
       i = end;
     }
     return;
   }
   memory::copy_and_swap(decode_register_file_->values + start_index, base, num_registers);
-  if (start_index <= XE_GPU_REG_COHER_STATUS_HOST &&
+  if (!sin_efectos_laterales && start_index <= XE_GPU_REG_COHER_STATUS_HOST &&
       start_index + num_registers > XE_GPU_REG_COHER_STATUS_HOST) {
     decode_register_file_->values[XE_GPU_REG_COHER_STATUS_HOST] |= UINT32_C(0x80000000);
   }
-  RecordRegisterRun(start_index, base, num_registers);
+  RecordRegisterRun(start_index, num_registers);
 }
 
-void CommandProcessor::RecordRegisterRun(uint32_t start_index, const uint32_t* base,
-                                         uint32_t num_registers) {
+void CommandProcessor::PacketWriteRegistersHost(uint32_t start_index, const uint32_t* base,
+                                                uint32_t num_registers) {
+  if (!num_registers) {
+    return;
+  }
+  if (decoder_capture_hook_) [[unlikely]] {
+    OnDecoderRegisterWrite(start_index, num_registers);
+  }
+  if (replay_probe.capturing) [[unlikely]] {
+    ReplayProbeTouch(start_index, num_registers);
+  }
+  if (!record_split_) {
+    WriteRegistersHost(start_index, base, num_registers);
+    return;
+  }
+  if (num_registers == 1 && start_index >= 0x2000 && start_index < RegisterFile::kRegisterCount) {
+    const uint32_t value = base[0];
+    uint32_t& slot = decode_register_file_->values[start_index];
+    if (elide_unchanged_registers_) {
+      if (slot == value &&
+          !(start_index >= XE_GPU_REG_VGT_EVENT_INITIATOR &&
+            start_index <= XE_GPU_REG_VGT_DRAW_INITIATOR)) {
+        return;
+      }
+    }
+    slot = value;
+    if (start_index >= XE_GPU_REG_SHADER_CONSTANT_000_X &&
+        start_index <= XE_GPU_REG_SHADER_CONSTANT_511_W) {
+      RecordRegisterRun(start_index, 1);
+      return;
+    }
+    RecordWords& words = record_batch_->words;
+    uint32_t* dst = words.Alloc(3);
+    dst[0] = kRecordOne;
+    dst[1] = start_index;
+    dst[2] = value;
+    if (words.size() >= 65536) {
+      PublishRecordBatch();
+    }
+    return;
+  }
+  const bool sin_efectos_laterales =
+      start_index >= 0x2000 && uint64_t(start_index) + num_registers <= RegisterFile::kRegisterCount &&
+      (start_index + num_registers <= XE_GPU_REG_VGT_EVENT_INITIATOR ||
+       start_index > XE_GPU_REG_VGT_DRAW_INITIATOR);
+  if (!sin_efectos_laterales) {
+    if (decode_pending_scratch_ && start_index <= XE_GPU_REG_SCRATCH_REG7 &&
+        uint64_t(start_index) + num_registers > XE_GPU_REG_SCRATCH_UMSK) {
+      FlushPendingScratchWrites();
+    }
+    if ((decode_time_callbacks_ && start_index <= XE_GPU_REG_SCRATCH_REG7 &&
+         uint64_t(start_index) + num_registers > XE_GPU_REG_SCRATCH_REG0 &&
+         uint64_t(start_index) + num_registers <= RegisterFile::kRegisterCount) ||
+        uint64_t(start_index) + num_registers > RegisterFile::kRegisterCount) {
+      for (uint32_t i = 0; i < num_registers; ++i) {
+        PacketWriteRegister(start_index + i, base[i]);
+      }
+      return;
+    }
+  }
+  if (elide_unchanged_registers_) {
+    uint32_t* shadow = decode_register_file_->values + start_index;
+    if (sin_efectos_laterales && num_registers <= 4) {
+      uint32_t i = 0;
+      while (i < num_registers) {
+        const uint32_t v = base[i];
+        if (shadow[i] == v) {
+          ++i;
+          continue;
+        }
+        uint32_t end = i;
+        shadow[end++] = v;
+        while (end < num_registers) {
+          const uint32_t nv = base[end];
+          if (shadow[end] == nv) {
+            break;
+          }
+          shadow[end++] = nv;
+        }
+        RecordRegisterRun(start_index + i, end - i);
+        i = end;
+      }
+      return;
+    }
+    if (compare_runs_wide_ &&
+        (sin_efectos_laterales || !RunHasRegisterWriteAlwaysMatters(start_index, start_index + num_registers))) {
+      if (num_registers > 16) {
+        for (uint32_t k = 16; k < num_registers && k < 128; k += 16) {
+          __builtin_prefetch(base + k);
+        }
+      }
+#if REX_ARCH_ARM64
+      const bool is_float_const =
+          merge_constant_runs_ && start_index >= XE_GPU_REG_SHADER_CONSTANT_000_X &&
+          start_index + num_registers - 1 <= XE_GPU_REG_SHADER_CONSTANT_511_W;
+#endif
+      uint32_t i = FindRegisterChange<true, false>(shadow, base, 0, num_registers);
+      while (i < num_registers) {
+        uint32_t end = i;
+#if REX_ARCH_ARM64
+        end = CopyChangedRun4Arm64<false>(shadow, base, end, num_registers, is_float_const);
+#endif
+        while (end < num_registers) {
+          const uint32_t val = base[end];
+          if (shadow[end] == val) {
+            break;
+          }
+          shadow[end] = val;
+          ++end;
+        }
+        RecordRegisterRun(start_index + i, end - i);
+        i = FindRegisterChange<true, false>(shadow, base, end, num_registers);
+      }
+      return;
+    }
+    uint32_t i = 0;
+    while (i < num_registers) {
+      const uint32_t val = base[i];
+      if (shadow[i] == val && !RegisterWriteAlwaysMatters(start_index + i)) {
+        ++i;
+        continue;
+      }
+      uint32_t end = i;
+      shadow[end++] = val;
+      while (end < num_registers) {
+        const uint32_t next_val = base[end];
+        if (shadow[end] == next_val && !RegisterWriteAlwaysMatters(start_index + end)) {
+          break;
+        }
+        shadow[end++] = next_val;
+      }
+      if (start_index + i <= XE_GPU_REG_COHER_STATUS_HOST &&
+          start_index + end > XE_GPU_REG_COHER_STATUS_HOST) {
+        decode_register_file_->values[XE_GPU_REG_COHER_STATUS_HOST] |= UINT32_C(0x80000000);
+      }
+      RecordRegisterRun(start_index + i, end - i);
+      i = end;
+    }
+    return;
+  }
+  std::memcpy(decode_register_file_->values + start_index, base, size_t(num_registers) * sizeof(uint32_t));
+  if (!sin_efectos_laterales && start_index <= XE_GPU_REG_COHER_STATUS_HOST &&
+      start_index + num_registers > XE_GPU_REG_COHER_STATUS_HOST) {
+    decode_register_file_->values[XE_GPU_REG_COHER_STATUS_HOST] |= UINT32_C(0x80000000);
+  }
+  RecordRegisterRun(start_index, num_registers);
+}
+
+void CommandProcessor::PacketWriteRegistersFromMemFast(uint32_t start_index, const uint32_t* base,
+                                                       uint32_t num_registers) {
+  if (!num_registers) {
+    return;
+  }
+  if (num_registers == 1 && start_index >= 0x2000 && start_index < RegisterFile::kRegisterCount) {
+    const uint32_t value = rex::byte_swap(base[0]);
+    uint32_t& slot = decode_register_file_->values[start_index];
+    if (slot == value &&
+        !(start_index >= XE_GPU_REG_VGT_EVENT_INITIATOR &&
+          start_index <= XE_GPU_REG_VGT_DRAW_INITIATOR)) {
+      return;
+    }
+    slot = value;
+    if (start_index >= XE_GPU_REG_SHADER_CONSTANT_000_X &&
+        start_index <= XE_GPU_REG_SHADER_CONSTANT_511_W) {
+      RecordRegisterRun(start_index, 1);
+      return;
+    }
+    RecordWords& words = record_batch_->words;
+    uint32_t* dst = words.Alloc(3);
+    dst[0] = kRecordOne;
+    dst[1] = start_index;
+    dst[2] = value;
+    if (words.size() >= 65536) {
+      PublishRecordBatch();
+    }
+    return;
+  }
+  if (start_index < 0x2000 ||
+      uint64_t(start_index) + num_registers > RegisterFile::kRegisterCount ||
+      (start_index <= XE_GPU_REG_VGT_DRAW_INITIATOR &&
+       start_index + num_registers > XE_GPU_REG_VGT_EVENT_INITIATOR)) {
+    PacketWriteRegistersFromMem(start_index, base, num_registers);
+    return;
+  }
+  uint32_t* shadow = decode_register_file_->values + start_index;
+  if (num_registers <= 4) {
+    uint32_t i = 0;
+    while (i < num_registers) {
+      const uint32_t v = rex::byte_swap(base[i]);
+      if (shadow[i] == v) {
+        ++i;
+        continue;
+      }
+      uint32_t end = i;
+      shadow[end++] = v;
+      while (end < num_registers) {
+        const uint32_t nv = rex::byte_swap(base[end]);
+        if (shadow[end] == nv) {
+          break;
+        }
+        shadow[end++] = nv;
+      }
+      RecordRegisterRun(start_index + i, end - i);
+      i = end;
+    }
+    return;
+  }
+  if (num_registers > 16) {
+    for (uint32_t k = 16; k < num_registers && k < 128; k += 16) {
+      __builtin_prefetch(base + k);
+    }
+  }
+#if REX_ARCH_ARM64
+  const bool is_float_const =
+      merge_constant_runs_ && start_index >= XE_GPU_REG_SHADER_CONSTANT_000_X &&
+      start_index + num_registers - 1 <= XE_GPU_REG_SHADER_CONSTANT_511_W;
+#endif
+  uint32_t i = FindRegisterChange<true, true>(shadow, base, 0, num_registers);
+  while (i < num_registers) {
+    uint32_t end = i;
+#if REX_ARCH_ARM64
+    end = CopyChangedRun4Arm64<true>(shadow, base, end, num_registers, is_float_const);
+#endif
+    while (end < num_registers) {
+      const uint32_t val = rex::byte_swap(base[end]);
+      if (shadow[end] == val) {
+        break;
+      }
+      shadow[end] = val;
+      ++end;
+    }
+    RecordRegisterRun(start_index + i, end - i);
+    i = FindRegisterChange<true, true>(shadow, base, end, num_registers);
+  }
+}
+
+void CommandProcessor::RecordRegisterRun(uint32_t start_index, uint32_t num_registers) {
   RecordWords& words = record_batch_->words;
+  const bool is_float_constant =
+      start_index >= XE_GPU_REG_SHADER_CONSTANT_000_X &&
+      start_index + num_registers - 1 <= XE_GPU_REG_SHADER_CONSTANT_511_W;
   // Float constants arrive in many small runs (about 12 a draw of 3 to 4
   // registers), and each run costs the recorder a dispatch and its checks:
   // one following the last recorded run within a short gap extends it, the
   // gap holding the registers' current values (rewriting a float constant
   // with its own value only stores it again).
   constexpr uint32_t kConstantRunMergeGap = 16;
-  if (REXCVAR_GET(gpu_record_merge_constant_runs) &&
-      start_index >= XE_GPU_REG_SHADER_CONSTANT_000_X &&
-      start_index + num_registers - 1 <= XE_GPU_REG_SHADER_CONSTANT_511_W &&
+  if (merge_constant_runs_ && is_float_constant &&
       last_constant_run_batch_ == record_batch_.get() &&
       last_constant_run_end_ == words.size()) {
     const uint32_t previous_start = words[last_constant_run_offset_ + 1];
@@ -1148,11 +1776,17 @@ void CommandProcessor::RecordRegisterRun(uint32_t start_index, const uint32_t* b
     const uint32_t previous_end = previous_start + previous_count;
     if (start_index >= previous_end && start_index - previous_end <= kConstantRunMergeGap) {
       const uint32_t gap = start_index - previous_end;
-      const size_t offset = words.size();
-      words.resize(offset + gap + num_registers);
-      std::memcpy(words.data() + offset, decode_register_file_->values + previous_end,
-                  sizeof(uint32_t) * gap);
-      memory::copy_and_swap(words.data() + offset + gap, base, num_registers);
+      uint32_t* dst = words.Alloc(gap + num_registers);
+      if (gap) {
+        CopyU32Inline(dst, decode_register_file_->values + previous_end, gap);
+      }
+      const uint32_t* src = decode_register_file_->values + start_index;
+      uint32_t* dst_run = dst + gap;
+      if (num_registers <= 64) {
+        CopyU32Inline(dst_run, src, num_registers);
+      } else {
+        std::memcpy(dst_run, src, sizeof(uint32_t) * num_registers);
+      }
       words[last_constant_run_offset_ + 2] = previous_count + gap + num_registers;
       last_constant_run_end_ = words.size();
       if (words.size() >= 65536) {
@@ -1162,14 +1796,19 @@ void CommandProcessor::RecordRegisterRun(uint32_t start_index, const uint32_t* b
     }
   }
   const size_t offset = words.size();
-  words.resize(offset + 3 + num_registers);
-  words[offset] = kRecordRun;
-  words[offset + 1] = start_index;
-  words[offset + 2] = num_registers;
-  // In host byte order: the recorder stores them without swapping.
-  memory::copy_and_swap(words.data() + offset + 3, base, num_registers);
-  if (start_index >= XE_GPU_REG_SHADER_CONSTANT_000_X &&
-      start_index + num_registers - 1 <= XE_GPU_REG_SHADER_CONSTANT_511_W) {
+  uint32_t* dst = words.Alloc(3 + num_registers);
+  dst[0] = kRecordRun;
+  dst[1] = start_index;
+  dst[2] = num_registers;
+  // In host byte order: the decoder already swapped these into the shadow,
+  // so this is a plain copy instead of a second byte-swap pass over the run.
+  const uint32_t* src = decode_register_file_->values + start_index;
+  if (num_registers <= 64) {
+    CopyU32Inline(dst + 3, src, num_registers);
+  } else {
+    std::memcpy(dst + 3, src, sizeof(uint32_t) * num_registers);
+  }
+  if (is_float_constant) {
     last_constant_run_batch_ = record_batch_.get();
     last_constant_run_offset_ = offset;
     last_constant_run_end_ = words.size();
@@ -1187,8 +1826,9 @@ void CommandProcessor::RecordCall(std::function<void()> fn) {
   // A call may read any register.
   FlushPendingScratchWrites();
   RecordBatch& batch = *record_batch_;
-  batch.words.push_back(kRecordCall);
-  batch.words.push_back(uint32_t(batch.fns.size()));
+  uint32_t* dst = batch.words.Alloc(2);
+  dst[0] = kRecordCall;
+  dst[1] = uint32_t(batch.fns.size());
   batch.fns.push_back(std::move(fn));
   // Small batches keep the recorder close behind the decoder.
   if (batch.fns.size() >= 32) {
@@ -1226,14 +1866,43 @@ void CommandProcessor::PublishRecordBatch() {
   record_batch_draws_ = 0;
 }
 
+void CommandProcessor::RecordLagGuard() {
+  // Lock-free fast check: record_published_ is written only on this decoder thread, and
+  // record_completed_ is incremented with release semantics by the recorder under record_mutex_.
+  const uint64_t completed = record_completed_.load(std::memory_order_acquire);
+  const uint64_t lag = record_published_ >= completed ? record_published_ - completed : 0;
+  decode_lag_max_ = std::max<uint32_t>(decode_lag_max_, uint32_t(std::min<uint64_t>(lag, UINT32_MAX)));
+  if (!decode_time_max_lag_ || lag <= decode_time_max_lag_) {
+    return;
+  }
+  std::unique_lock<std::mutex> lock(record_mutex_);
+  if (record_published_ - record_completed_.load(std::memory_order_relaxed) <= decode_time_max_lag_) {
+    return;
+  }
+  ++decode_lag_waits_;
+  ++record_sync_waiters_;  // the recorder notifies record_done_ only when someone waits (RecordSync's rule)
+  const auto espera_ini = std::chrono::steady_clock::now();
+  record_done_.wait(lock, [this]() {
+    return record_published_ - record_completed_.load(std::memory_order_relaxed) <= decode_time_max_lag_;
+  });
+  decoder_lag_wait_ns_.fetch_add(uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                              std::chrono::steady_clock::now() - espera_ini)
+                                              .count()),
+                                 std::memory_order_relaxed);
+  --record_sync_waiters_;
+}
+
 void CommandProcessor::RecordSync() {
   if (!record_split_) {
     return;
   }
   PublishRecordBatch();
+  ++decode_counts_.record_syncs;
   std::unique_lock<std::mutex> lock(record_mutex_);
   ++record_sync_waiters_;
-  record_done_.wait(lock, [this]() { return record_completed_ == record_published_; });
+  record_done_.wait(lock, [this]() {
+    return record_completed_.load(std::memory_order_relaxed) == record_published_;
+  });
   --record_sync_waiters_;
 }
 
@@ -1337,9 +2006,15 @@ bool CommandProcessor::SetupContext() {
 void CommandProcessor::ShutdownContext() { D3dShaderCacheReset(); }
 
 void CommandProcessor::InitializeRingBuffer(uint32_t ptr, uint32_t size_log2) {
-  read_ptr_index_ = 0;
+  // torchlight: called from a game thread. The GPU thread, the only writer of read_ptr_index_, applies the reset
+  // (ring_reset_pending_): otherwise a running ExecutePrimaryBuffer overwrote it and the GPU resumed from its old
+  // position (a random hang at startup: a fence never executed). The flag is set BEFORE the write pointer goes to 0:
+  // a GPU thread that sees the old write pointer has nothing new; one that sees the new one also sees the flag.
   primary_buffer_ptr_ = ptr;
   primary_buffer_size_ = uint32_t(1) << (size_log2 + 3);
+  ring_reset_pending_.store(true, std::memory_order_seq_cst);
+  write_ptr_index_.store(0, std::memory_order_seq_cst);
+  if (write_ptr_index_event_) write_ptr_index_event_->Set();
 }
 
 void CommandProcessor::EnableReadPointerWriteBack(uint32_t ptr, uint32_t block_size_log2) {
@@ -1353,8 +2028,15 @@ void CommandProcessor::EnableReadPointerWriteBack(uint32_t ptr, uint32_t block_s
 }
 
 void CommandProcessor::UpdateWritePointer(uint32_t value) {
+#if REX_PLATFORM_SWITCH
+  write_ptr_index_.store(value, std::memory_order_seq_cst);
+  if (write_ptr_waiting_.load(std::memory_order_seq_cst)) {
+    write_ptr_index_event_->Set();
+  }
+#else
   write_ptr_index_ = value;
   write_ptr_index_event_->Set();
+#endif
 }
 
 uint32_t CommandProcessor::ReadRegisterValue(uint32_t index) const {
@@ -1397,8 +2079,9 @@ void CommandProcessor::WriteRegister(uint32_t index, uint32_t value) {
   // Scratch register writeback.
   if (index >= XE_GPU_REG_SCRATCH_REG0 && index <= XE_GPU_REG_SCRATCH_REG7) {
     uint32_t scratch_reg = index - XE_GPU_REG_SCRATCH_REG0;
-    if ((1 << scratch_reg) & regs.values[XE_GPU_REG_SCRATCH_UMSK]) {
-      // Enabled - write to address.
+    if (((1 << scratch_reg) & regs.values[XE_GPU_REG_SCRATCH_UMSK]) && !(record_split_ && decode_time_callbacks_)) {
+      // Enabled - write to address. (gpu_decode_time_callbacks: the decoder stored it when it decoded the write;
+      // storing it again here, later, would put an older handshake's value over a newer one.)
       uint32_t scratch_addr = regs.values[XE_GPU_REG_SCRATCH_ADDR];
       uint32_t mem_addr = scratch_addr + (scratch_reg * 4);
       memory::store_and_swap<uint32_t>(memory_->TranslatePhysical(mem_addr), value);
@@ -1829,6 +2512,8 @@ IbIdentityStats ib_stats;
 
 void CommandProcessor::ExecuteIndirectBuffer(uint32_t ptr, uint32_t count) {
   SCOPE_profile_cpu_f("gpu");
+  const bool skip_d3d_list = d3d_list_already_tried_;
+  d3d_list_already_tried_ = false;
   ++trace_ib_depth_;
   struct DepthGuard {
     uint32_t& depth;
@@ -1849,7 +2534,11 @@ void CommandProcessor::ExecuteIndirectBuffer(uint32_t ptr, uint32_t count) {
   for (uint32_t level = 0; level < replay_probe.active; ++level) {
     replay_probe.levels[level].nested.emplace_back(ptr, count);
   }
-  if (const int32_t trace_writers = REXCVAR_GET(gpu_trace_ib_writers)) {
+  const int32_t trace_writers = REXCVAR_GET(gpu_trace_ib_writers);
+  if (trace_ib_depth_ == 1) {
+    trace_ib_writers_ = trace_writers != 0;
+  }
+  if (trace_writers) {
     static void* const callback =
         memory_->RegisterPhysicalMemoryAccessCallback(LogIbWrite, nullptr);
     (void)callback;
@@ -1981,26 +2670,595 @@ void CommandProcessor::ExecuteIndirectBuffer(uint32_t ptr, uint32_t count) {
 
   // DL-2.1: nested buffers (display lists) from their compiled form. The
   // mode is 0 whenever the census, the packet recorder or bin tracing is on.
-  if (d3d_list_mode_ && trace_ib_depth_ >= 2 && !d3d_draw_open_ && !probe_mode &&
-      !ib_stats_enabled && !template_stats && D3dListExecute(ptr, count)) {
+  if (!skip_d3d_list && d3d_list_mode_ && trace_ib_depth_ >= 2 && !d3d_draw_open_ &&
+      !decoder_capture_hook_ && !probe_mode && !ib_stats_enabled && !template_stats &&
+      D3dListExecute(ptr, count)) {
     return;
   }
 
   // Execute commands!
-  memory::RingBuffer reader(memory_->TranslatePhysical(ptr), count * sizeof(uint32_t));
+  ++decode_counts_.ibs;
+  decode_counts_.ib_dwords += count;
+  const uint32_t* const ib_words = memory_->TranslatePhysical<const uint32_t*>(ptr);
+  memory::RingBuffer reader(const_cast<uint8_t*>(reinterpret_cast<const uint8_t*>(ib_words)),
+                            count * sizeof(uint32_t));
   reader.set_write_offset(count * sizeof(uint32_t));
-  // Its first lines at once (ExecutePacket then keeps a few lines ahead).
-  for (uint32_t offset = 0; offset < std::min<uint32_t>(count * sizeof(uint32_t), 192); offset += 64) {
+  // Its first lines at once (ExecutePacket then keeps a few lines ahead): the first 192 bytes into L1, up to
+  // gpu_prefetch_ib_bytes into L2.
+  const uint32_t ib_bytes = count * uint32_t(sizeof(uint32_t));
+  for (uint32_t offset = 0; offset < std::min<uint32_t>(ib_bytes, 192); offset += 64) {
     __builtin_prefetch(reinterpret_cast<const void*>(reader.read_ptr() + offset));
   }
-  do {
-    if (!ExecutePacket(&reader)) {
-      // Return up a level if we encounter a bad packet.
-      REXGPU_ERROR("**** INDIRECT RINGBUFFER: Failed to execute packet.");
-      assert_always();
-      break;
+  if (trace_ib_depth_ == 1) {
+    bin_mask_fast_ = REXCVAR_GET(gpu_type3_bin_mask_fast);
+    prefetch_l2_ahead_ = uint32_t(REXCVAR_GET(gpu_prefetch_ib_bytes)) / 2;
+  }
+  const uint32_t prefetch_bytes = prefetch_l2_ahead_ * 2;
+  for (uint32_t offset = 192; offset < std::min(ib_bytes, prefetch_bytes); offset += 64) {
+    __builtin_prefetch(reinterpret_cast<const void*>(reader.read_ptr() + offset), 0, 2);
+  }
+  // FH1-nx (veinte48): Unified linear-pointer IB fast path runs FIRST for ALL depths (Depth 1 Tile 0,
+  // Depth 1 later tiles, and Depth >= 2 display lists) whenever record_split_ && elide_unchanged_registers_.
+  // Previously linear_later_tile_eligible matched trace_ib_depth_ == 1 first and fell back to ExecutePacketInline
+  // on every Tile 0 packet (SkipModeFast() != 3), bypassing this loop on all Depth-1 Tile 0 IBs.
+  const bool linear_unified_eligible =
+      record_split_ && elide_unchanged_registers_ && !d3d_draw_open_ && !probe_mode &&
+      !ib_stats_enabled && !template_stats && !decoder_capture_hook_ &&
+      !d3d_census_decoder::Active() && !packet_recorder_ && trace_bins_vblank_ < 0 &&
+      d3d_list_verify_depth_ == ~0u && !decode_timing_.load(std::memory_order_relaxed) &&
+      !record_cost_enabled_;
+  const bool linear_later_tile_eligible =
+      !linear_unified_eligible && trace_ib_depth_ == 1 && later_tile_skip_ >= 3 &&
+      !d3d_draw_open_ && !probe_mode && !ib_stats_enabled && !template_stats &&
+      !decoder_capture_hook_ && !d3d_census_decoder::Active() && !packet_recorder_ &&
+      trace_bins_vblank_ < 0 && !decode_timing_.load(std::memory_order_relaxed);
+  if (linear_unified_eligible) {
+    const uint32_t* p = ib_words;
+    const uint32_t* const end = ib_words + count;
+    const uint32_t* next_prefetch = p;
+    uint32_t* const shadow_vals = decode_register_file_->values;
+    const bool defer_im_load = SupportsDecoderShaderIdentity();
+    const uint32_t prefetch_l2_words = prefetch_l2_ahead_ >> 2;
+    int32_t skip_mode = SkipModeFast();
+    auto sync_from_reader = [&]() -> bool {
+      if (!reader.read_count()) {
+        return false;
+      }
+      p = ib_words + (reader.read_offset() >> 2);
+      next_prefetch = p;
+      return true;
+    };
+    while (p < end) {
+      if (p >= next_prefetch) {
+        __builtin_prefetch(p + 64);
+        __builtin_prefetch(p + (prefetch_l2_words ? prefetch_l2_words : 128u), 0, 2);
+        next_prefetch = p + 16;
+      }
+      const uint32_t raw_packet = *p++;
+      if (raw_packet == 0) {
+        continue;
+      }
+      const uint32_t packet = rex::byte_swap(raw_packet);
+      const uint32_t packet_type = packet >> 30;
+      ++decode_counts_.packets[packet_type];
+      if (packet_type == 0x02) {
+        continue;  // Type-2 NOP
+      }
+      if (packet_type == 0x00) {
+        const uint32_t cnt = ((packet >> 16) & 0x3FFF) + 1;
+        if (size_t(end - p) < cnt) [[unlikely]] {
+          REXGPU_ERROR("ExecutePacketType0 overflow in linear IB path");
+          assert_always();
+          break;
+        }
+        const uint32_t base_index = packet & 0x7FFF;
+        const uint32_t write_one_reg = (packet >> 15) & 0x1;
+        if (skip_mode && D3dCensusSkippableRange(base_index, write_one_reg ? 1 : cnt, skip_mode)) {
+          PERF_counter_inc(kD3dCensusSkippedConstantPackets);
+          p += cnt;
+          continue;
+        }
+        if (!write_one_reg) {
+          if (cnt == 1) {
+            if (base_index >= 0x2000 && base_index < RegisterFile::kRegisterCount) {
+              const uint32_t val = rex::byte_swap(*p++);
+              uint32_t& slot = shadow_vals[base_index];
+              if (slot != val || (base_index >= XE_GPU_REG_VGT_EVENT_INITIATOR &&
+                                  base_index <= XE_GPU_REG_VGT_DRAW_INITIATOR)) {
+                slot = val;
+                if (base_index == XE_GPU_REG_PA_SC_WINDOW_OFFSET) {
+                  skip_mode = SkipModeFast();
+                }
+                if (base_index >= XE_GPU_REG_SHADER_CONSTANT_000_X &&
+                    base_index <= XE_GPU_REG_SHADER_CONSTANT_511_W) {
+                  RecordRegisterRun(base_index, 1);
+                } else {
+                  RecordWords& words = record_batch_->words;
+                  uint32_t* dst = words.Alloc(3);
+                  dst[0] = kRecordOne;
+                  dst[1] = base_index;
+                  dst[2] = val;
+                  if (words.size() >= 65536) {
+                    PublishRecordBatch();
+                  }
+                }
+              }
+              continue;
+            }
+            if (coalesce_scratch_ && base_index >= XE_GPU_REG_SCRATCH_REG0 &&
+                base_index <= XE_GPU_REG_SCRATCH_REG7) {
+              const uint32_t scratch = base_index - XE_GPU_REG_SCRATCH_REG0;
+              if (!((shadow_vals[XE_GPU_REG_SCRATCH_UMSK] >> scratch) & 1)) {
+                shadow_vals[base_index] = rex::byte_swap(*p++);
+                decode_pending_scratch_ |= UINT32_C(1) << scratch;
+                continue;
+              }
+            }
+          } else if (base_index >= 0x2000 &&
+                     uint64_t(base_index) + cnt <= RegisterFile::kRegisterCount &&
+                     (base_index + cnt <= XE_GPU_REG_VGT_EVENT_INITIATOR ||
+                      base_index > XE_GPU_REG_VGT_DRAW_INITIATOR)) {
+            PacketWriteRegistersFromMemFast(base_index, p, cnt);
+            if (base_index <= XE_GPU_REG_PA_SC_WINDOW_OFFSET &&
+                base_index + cnt > XE_GPU_REG_PA_SC_WINDOW_OFFSET) {
+              skip_mode = SkipModeFast();
+            }
+            p += cnt;
+            continue;
+          }
+        }
+        reader.set_read_offset(uint32_t((p - ib_words) * sizeof(uint32_t)));
+        if (!ExecutePacketType0(&reader, packet)) {
+          REXGPU_ERROR("**** INDIRECT RINGBUFFER: Failed to execute packet.");
+          assert_always();
+          break;
+        }
+        skip_mode = SkipModeFast();
+        if (!sync_from_reader()) break;
+        continue;
+      }
+      if (packet_type == 0x03) {
+        const uint32_t opcode = (packet >> 8) & 0x7F;
+        const uint32_t cnt = ((packet >> 16) & 0x3FFF) + 1;
+        ++decode_counts_.type3[opcode];
+        if (size_t(end - p) < cnt) [[unlikely]] {
+          REXGPU_ERROR("ExecutePacketType3 overflow in linear IB path");
+          assert_always();
+          break;
+        }
+        if ((packet & 1) && PredicatedOut(packet, opcode)) {
+          p += cnt;
+          continue;
+        }
+        switch (opcode) {
+          case PM4_NOP:
+            if (cnt != 3) {
+              p += cnt;
+              continue;
+            }
+            break;
+          case PM4_SET_BIN_MASK_LO:
+            if (cnt == 1) {
+              bin_mask_ = (bin_mask_ & 0xFFFFFFFF00000000ull) | uint64_t(rex::byte_swap(*p++));
+              continue;
+            }
+            break;
+          case PM4_SET_BIN_MASK_HI:
+            if (cnt == 1) {
+              bin_mask_ = (bin_mask_ & 0xFFFFFFFFull) | (uint64_t(rex::byte_swap(*p++)) << 32);
+              continue;
+            }
+            break;
+          case PM4_SET_BIN_MASK:
+            if (cnt == 2) {
+              const uint64_t val_hi = rex::byte_swap(p[0]);
+              const uint64_t val_lo = rex::byte_swap(p[1]);
+              bin_mask_ = (val_hi << 32) | val_lo;
+              p += 2;
+              continue;
+            }
+            break;
+          case PM4_SET_BIN_SELECT_LO:
+            if (cnt == 1) {
+              bin_select_ = (bin_select_ & 0xFFFFFFFF00000000ull) | uint64_t(rex::byte_swap(*p++));
+              skip_mode = SkipModeFast();
+              continue;
+            }
+            break;
+          case PM4_SET_BIN_SELECT_HI:
+            if (cnt == 1) {
+              bin_select_ = (bin_select_ & 0xFFFFFFFFull) | (uint64_t(rex::byte_swap(*p++)) << 32);
+              skip_mode = SkipModeFast();
+              continue;
+            }
+            break;
+          case PM4_SET_CONSTANT: {
+            static constexpr uint32_t kBase[] = {0x4000, 0x4800, 0x4900, 0x4908, 0x2000};
+            const uint32_t offset_type = rex::byte_swap(p[0]);
+            const uint32_t type = (offset_type >> 16) & 0xFF;
+            if (type < std::size(kBase)) {
+              const uint32_t start = kBase[type] + (offset_type & 0x7FF);
+              const uint32_t n = cnt - 1;
+              if (skip_mode && D3dCensusSkippableRange(start, n, skip_mode)) {
+                PERF_counter_inc(kD3dCensusSkippedConstantPackets);
+                p += cnt;
+                continue;
+              }
+              PacketWriteRegistersFromMemFast(start, p + 1, n);
+              if (start <= XE_GPU_REG_PA_SC_WINDOW_OFFSET &&
+                  start + n > XE_GPU_REG_PA_SC_WINDOW_OFFSET) {
+                skip_mode = SkipModeFast();
+              }
+              p += cnt;
+              continue;
+            }
+          } break;
+          case PM4_LOAD_ALU_CONSTANT:
+            if (cnt >= 3) {
+              static constexpr uint32_t kBase[] = {0x4000, 0x4800, 0x4900, 0x4908, 0x2000};
+              const uint32_t addr = rex::byte_swap(p[0]) & 0x3FFFFFFFu;
+              const uint32_t offset_type = rex::byte_swap(p[1]);
+              const uint32_t type = (offset_type >> 16) & 0xFF;
+              const uint32_t n = rex::byte_swap(p[2]) & 0xFFFu;
+              if (type < std::size(kBase)) {
+                const uint32_t start = kBase[type] + (offset_type & 0x7FF);
+                if (skip_mode && D3dCensusSkippableRange(start, n, skip_mode)) {
+                  PERF_counter_inc(kD3dCensusSkippedConstantPackets);
+                  p += cnt;
+                  continue;
+                }
+                const uint32_t* xlat = memory_->TranslatePhysical<const uint32_t*>(addr);
+                PacketWriteRegistersFromMemFast(start, xlat, n);
+                if (start <= XE_GPU_REG_PA_SC_WINDOW_OFFSET &&
+                    start + n > XE_GPU_REG_PA_SC_WINDOW_OFFSET) {
+                  skip_mode = SkipModeFast();
+                }
+                p += cnt;
+                continue;
+              }
+            }
+            break;
+          case PM4_SET_CONSTANT2:
+          case PM4_SET_SHADER_CONSTANTS: {
+            const uint32_t start = rex::byte_swap(p[0]) & 0xFFFFu;
+            const uint32_t n = cnt - 1;
+            if (skip_mode && D3dCensusSkippableRange(start, n, skip_mode)) {
+              PERF_counter_inc(kD3dCensusSkippedConstantPackets);
+              p += cnt;
+              continue;
+            }
+            PacketWriteRegistersFromMemFast(start, p + 1, n);
+            if (start <= XE_GPU_REG_PA_SC_WINDOW_OFFSET &&
+                start + n > XE_GPU_REG_PA_SC_WINDOW_OFFSET) {
+              skip_mode = SkipModeFast();
+            }
+            p += cnt;
+            continue;
+          }
+          case PM4_INDIRECT_BUFFER:
+          case PM4_INDIRECT_BUFFER_PFD:
+            if (cnt == 2) {
+              const uint32_t list_ptr = CpuToGpu(rex::byte_swap(p[0]));
+              const uint32_t list_length = rex::byte_swap(p[1]) & 0xFFFFFu;
+              p += 2;
+              const uint32_t cpu_ptr = GpuToCpu(list_ptr);
+              if (d3d_list_mode_ && !trace_ib_writers_) {
+                ++trace_ib_depth_;
+                const bool handled = D3dListExecute(cpu_ptr, list_length);
+                --trace_ib_depth_;
+                if (handled) {
+                  skip_mode = SkipModeFast();
+                  continue;
+                }
+                d3d_list_already_tried_ = true;
+              }
+              ExecuteIndirectBuffer(cpu_ptr, list_length);
+              skip_mode = SkipModeFast();
+              continue;
+            }
+            break;
+          case PM4_EVENT_WRITE:
+            if (cnt == 1) {
+              PacketWriteRegister(XE_GPU_REG_VGT_EVENT_INITIATOR, rex::byte_swap(*p++) & 0x3Fu);
+              continue;
+            }
+            break;
+          case PM4_WAIT_REG_MEM:
+            if (cnt == 5 && ExecuteWaitRegMemInline(p)) {
+              p += 5;
+              continue;
+            }
+            break;
+          case PM4_IM_LOAD:
+            if (cnt == 2) {
+              const uint32_t addr_type = rex::byte_swap(p[0]);
+              const auto shader_type = static_cast<xenos::ShaderType>(addr_type & 0x3u);
+              if (shader_type == xenos::ShaderType::kVertex ||
+                  shader_type == xenos::ShaderType::kPixel) {
+                const uint32_t addr = addr_type & ~0x3u;
+                const uint32_t size_dwords = rex::byte_swap(p[1]) & 0xFFFFu;
+                if (skip_mode && defer_im_load) {
+                  const bool is_ps = shader_type == xenos::ShaderType::kPixel;
+                  d3d_skipped_load_[is_ps] = {true, shader_type, addr,
+                                              memory_->TranslatePhysical<uint32_t*>(addr),
+                                              size_dwords};
+                  ++d3d_skipped_load_seq_[is_ps];
+                  d3d_skipped_loads_pending_ = true;
+                  PERF_counter_inc(kD3dCensusSkippedShaderLoads);
+                } else {
+                  LoadGuestShader(shader_type, addr, size_dwords);
+                }
+                p += 2;
+                continue;
+              }
+            }
+            break;
+          case PM4_DRAW_INDX:
+          case PM4_DRAW_INDX_2:
+            if (skip_mode && (shadow_vals[XE_GPU_REG_RB_MODECONTROL] & 0x7u) != 6u) {
+              ++ib_stats.decoded_draws;
+              PERF_counter_inc(kGpuDecodedDraws);
+              ++untile_skipped_draws_;
+              PERF_counter_inc(kD3dCensusSkippedDraws);
+              p += cnt;
+              continue;
+            }
+            break;
+          default:
+            break;
+        }
+        reader.set_read_offset(uint32_t((p - ib_words) * sizeof(uint32_t)));
+        if (!ExecutePacketType3(&reader, packet)) {
+          REXGPU_ERROR("**** INDIRECT RINGBUFFER: Failed to execute packet.");
+          assert_always();
+          break;
+        }
+        if (d3d_draw_open_) [[unlikely]] {
+          while (reader.read_count()) {
+            if (!ExecutePacketInline(&reader)) {
+              REXGPU_ERROR("**** INDIRECT RINGBUFFER: Failed to execute packet.");
+              assert_always();
+              break;
+            }
+          }
+          break;
+        }
+        skip_mode = SkipModeFast();
+        if (!sync_from_reader()) break;
+        continue;
+      }
+      // Type-1 packet (rare)
+      if (size_t(end - p) < 2) [[unlikely]] {
+        REXGPU_ERROR("ExecutePacketType1 overflow in linear IB path");
+        assert_always();
+        break;
+      }
+      reader.set_read_offset(uint32_t((p - ib_words) * sizeof(uint32_t)));
+      if (!ExecutePacketType1(&reader, packet)) {
+        REXGPU_ERROR("**** INDIRECT RINGBUFFER: Failed to execute packet.");
+        assert_always();
+        break;
+      }
+      skip_mode = SkipModeFast();
+      if (!sync_from_reader()) break;
     }
-  } while (reader.read_count());
+  } else if (linear_later_tile_eligible) {
+    const uint32_t* p = ib_words;
+    const uint32_t* const end = ib_words + count;
+    const uint32_t* next_prefetch = p;
+    const uint32_t* const decode_vals =
+        (record_split_ ? decode_register_file_.get() : register_file_)->values;
+    const bool defer_im_load = !record_split_ || SupportsDecoderShaderIdentity();
+    const uint32_t prefetch_l2_words = prefetch_l2_ahead_ >> 2;
+    auto sync_from_reader = [&]() -> bool {
+      if (!reader.read_count()) {
+        return false;  // RingBuffer wrapped read_offset_ to 0 at end of buffer
+      }
+      p = ib_words + (reader.read_offset() >> 2);
+      next_prefetch = p;
+      return true;
+    };
+    while (p < end) {
+      if (SkipModeFast() != 3) {
+        reader.set_read_offset(uint32_t((p - ib_words) * sizeof(uint32_t)));
+        if (!ExecutePacketInline(&reader)) {
+          REXGPU_ERROR("**** INDIRECT RINGBUFFER: Failed to execute packet.");
+          assert_always();
+          break;
+        }
+        if (!sync_from_reader()) break;
+        continue;
+      }
+      if (p >= next_prefetch) {
+        __builtin_prefetch(p + 48);
+        if (prefetch_l2_words) {
+          __builtin_prefetch(p + prefetch_l2_words, 0, 2);
+        }
+        next_prefetch = p + 16;
+      }
+      const uint32_t packet = rex::byte_swap(*p++);
+      if (packet == 0) {
+        continue;
+      }
+      const uint32_t packet_type = packet >> 30;
+      ++decode_counts_.packets[packet_type];
+      if (packet_type == 0x02) {
+        continue;  // Type-2 NOP
+      }
+      if (packet_type == 0x00) {
+        const uint32_t cnt = ((packet >> 16) & 0x3FFF) + 1;
+        if (size_t(end - p) < cnt) [[unlikely]] {
+          REXGPU_ERROR("ExecutePacketType0 overflow in linear later-tile path");
+          assert_always();
+          break;
+        }
+        const uint32_t base_index = packet & 0x7FFF;
+        const uint32_t write_one_reg = (packet >> 15) & 0x1;
+        if (D3dCensusSkippableRange(base_index, write_one_reg ? 1 : cnt, 3)) {
+          PERF_counter_inc(kD3dCensusSkippedConstantPackets);
+          p += cnt;
+          continue;
+        }
+        if (cnt == 1 && !write_one_reg && record_split_ && coalesce_scratch_ &&
+            base_index >= XE_GPU_REG_SCRATCH_REG0 && base_index <= XE_GPU_REG_SCRATCH_REG7) {
+          const uint32_t scratch = base_index - XE_GPU_REG_SCRATCH_REG0;
+          if (!((decode_register_file_->values[XE_GPU_REG_SCRATCH_UMSK] >> scratch) & 1)) {
+            decode_register_file_->values[base_index] = rex::byte_swap(*p++);
+            decode_pending_scratch_ |= UINT32_C(1) << scratch;
+            continue;
+          }
+        }
+        reader.set_read_offset(uint32_t((p - ib_words) * sizeof(uint32_t)));
+        if (!ExecutePacketType0(&reader, packet)) {
+          REXGPU_ERROR("**** INDIRECT RINGBUFFER: Failed to execute packet.");
+          assert_always();
+          break;
+        }
+        if (!sync_from_reader()) break;
+        continue;
+      }
+      if (packet_type == 0x03) {
+        const uint32_t opcode = (packet >> 8) & 0x7F;
+        const uint32_t cnt = ((packet >> 16) & 0x3FFF) + 1;
+        ++decode_counts_.type3[opcode];
+        if (size_t(end - p) < cnt) [[unlikely]] {
+          REXGPU_ERROR("ExecutePacketType3 overflow in linear later-tile path");
+          assert_always();
+          break;
+        }
+        if ((packet & 1) && PredicatedOut(packet, opcode)) {
+          p += cnt;
+          continue;
+        }
+        switch (opcode) {
+          case PM4_NOP:
+            if (cnt != 3) {
+              p += cnt;
+              continue;
+            }
+            break;
+          case PM4_SET_BIN_MASK_LO:
+            if (cnt == 1) {
+              bin_mask_ = (bin_mask_ & 0xFFFFFFFF00000000ull) | uint64_t(rex::byte_swap(*p++));
+              continue;
+            }
+            break;
+          case PM4_SET_BIN_MASK_HI:
+            if (cnt == 1) {
+              bin_mask_ = (bin_mask_ & 0xFFFFFFFFull) | (uint64_t(rex::byte_swap(*p++)) << 32);
+              continue;
+            }
+            break;
+          case PM4_INDIRECT_BUFFER:
+          case PM4_INDIRECT_BUFFER_PFD:
+            if (cnt == 2) {
+              const uint32_t list_ptr = CpuToGpu(rex::byte_swap(p[0]));
+              const uint32_t list_length = rex::byte_swap(p[1]) & 0xFFFFFu;
+              p += 2;
+              ExecuteIndirectBuffer(GpuToCpu(list_ptr), list_length);
+              continue;
+            }
+            break;
+          case PM4_DRAW_INDX:
+          case PM4_DRAW_INDX_2:
+            if ((decode_vals[XE_GPU_REG_RB_MODECONTROL] & 0x7u) != 6u) {
+              ++ib_stats.decoded_draws;
+              PERF_counter_inc(kGpuDecodedDraws);
+              ++untile_skipped_draws_;
+              PERF_counter_inc(kD3dCensusSkippedDraws);
+              p += cnt;
+              continue;
+            }
+            break;
+          case PM4_SET_CONSTANT: {
+            static constexpr uint32_t kBase[] = {0x4000, 0x4800, 0x4900, 0x4908, 0x2000};
+            const uint32_t offset_type = rex::byte_swap(p[0]);
+            const uint32_t type = (offset_type >> 16) & 0xFF;
+            if (type < std::size(kBase) &&
+                D3dCensusSkippableRange(kBase[type] + (offset_type & 0x7FF), cnt - 1, 3)) {
+              PERF_counter_inc(kD3dCensusSkippedConstantPackets);
+              p += cnt;
+              continue;
+            }
+          } break;
+          case PM4_LOAD_ALU_CONSTANT:
+            if (cnt >= 3) {
+              static constexpr uint32_t kBase[] = {0x4000, 0x4800, 0x4900, 0x4908, 0x2000};
+              const uint32_t offset_type = rex::byte_swap(p[1]);
+              const uint32_t type = (offset_type >> 16) & 0xFF;
+              const uint32_t regs = rex::byte_swap(p[2]) & 0xFFF;
+              if (type < std::size(kBase) &&
+                  D3dCensusSkippableRange(kBase[type] + (offset_type & 0x7FF), regs, 3)) {
+                PERF_counter_inc(kD3dCensusSkippedConstantPackets);
+                p += cnt;
+                continue;
+              }
+            }
+            break;
+          case PM4_SET_CONSTANT2:
+          case PM4_SET_SHADER_CONSTANTS:
+            if (D3dCensusSkippableRange(rex::byte_swap(p[0]) & 0xFFFF, cnt - 1, 3)) {
+              PERF_counter_inc(kD3dCensusSkippedConstantPackets);
+              p += cnt;
+              continue;
+            }
+            break;
+          case PM4_IM_LOAD:
+            if (defer_im_load && cnt == 2) {
+              const uint32_t addr_type = rex::byte_swap(p[0]);
+              const auto shader_type = static_cast<xenos::ShaderType>(addr_type & 0x3);
+              if (shader_type == xenos::ShaderType::kVertex ||
+                  shader_type == xenos::ShaderType::kPixel) {
+                const uint32_t addr = addr_type & ~0x3u;
+                const uint32_t size_dwords = rex::byte_swap(p[1]) & 0xFFFFu;
+                const bool is_ps = shader_type == xenos::ShaderType::kPixel;
+                d3d_skipped_load_[is_ps] = {true, shader_type, addr,
+                                            memory_->TranslatePhysical<uint32_t*>(addr),
+                                            size_dwords};
+                ++d3d_skipped_load_seq_[is_ps];
+                d3d_skipped_loads_pending_ = true;
+                PERF_counter_inc(kD3dCensusSkippedShaderLoads);
+                p += 2;
+                continue;
+              }
+            }
+            break;
+          default:
+            break;
+        }
+        reader.set_read_offset(uint32_t((p - ib_words) * sizeof(uint32_t)));
+        if (!ExecutePacketType3(&reader, packet)) {
+          REXGPU_ERROR("**** INDIRECT RINGBUFFER: Failed to execute packet.");
+          assert_always();
+          break;
+        }
+        if (!sync_from_reader()) break;
+        continue;
+      }
+      // Type-1 packet (rare)
+      if (size_t(end - p) < 2) [[unlikely]] {
+        REXGPU_ERROR("ExecutePacketType1 overflow in linear later-tile path");
+        assert_always();
+        break;
+      }
+      reader.set_read_offset(uint32_t((p - ib_words) * sizeof(uint32_t)));
+      if (!ExecutePacketType1(&reader, packet)) {
+        REXGPU_ERROR("**** INDIRECT RINGBUFFER: Failed to execute packet.");
+        assert_always();
+        break;
+      }
+      if (!sync_from_reader()) break;
+    }
+  } else {
+    do {
+      if (!ExecutePacketInline(&reader)) {
+        // Return up a level if we encounter a bad packet.
+        REXGPU_ERROR("**** INDIRECT RINGBUFFER: Failed to execute packet.");
+        assert_always();
+        break;
+      }
+    } while (reader.read_count());
+  }
   if (d3d_list_verify_depth_ == trace_ib_depth_) D3dListVerifyEnd();
 
   if (template_stats) {
@@ -2218,17 +3476,9 @@ bool CommandProcessor::ExecuteHostPackets(const uint32_t* dwords, uint32_t count
   return true;
 }
 
-bool CommandProcessor::ExecutePacket(memory::RingBuffer* reader) {
-  // The command stream ahead of this packet, asked for now: the title's Direct3D wrote it on another core, frames
-  // ago for its display lists, and the first load of each packet was the decoder's largest stall (FH1-nx console
-  // profile, 2026-10-29). A prefetch never faults, past the buffer's end included.
-  __builtin_prefetch(reinterpret_cast<const void*>(reader->read_ptr() + 192));
-  const uint32_t packet_offset = reader->read_offset();
-  const uint32_t packet = reader->ReadAndSwap<uint32_t>();
+[[gnu::noinline]] void CommandProcessor::ExecutePacketExtras(memory::RingBuffer* reader, uint32_t packet,
+                                                            uint32_t packet_offset) {
   const uint32_t packet_type = packet >> 30;
-  if (packet == 0) {
-    return true;
-  }
   if (d3d_census_decoder::Active()) {
     d3d_census_decoder::Packet(packet_offset);
   }
@@ -2258,12 +3508,46 @@ bool CommandProcessor::ExecutePacket(memory::RingBuffer* reader) {
       }
     }
   }
+}
+
+bool CommandProcessor::InLaterTile() const {
+  // SkipMode's test without its setting: a later tiling pass, window y offset not 0.
+  if (TilingPassOfSelect() <= 0) return false;
+  const uint32_t* values = (record_split_ ? decode_register_file_.get() : register_file_)->values;
+  const int32_t window_y = int32_t(((values[XE_GPU_REG_PA_SC_WINDOW_OFFSET] >> 16) & 0x7FFF) << 17) >> 17;
+  return window_y != 0;
+}
+
+
+[[gnu::always_inline]] inline bool CommandProcessor::ExecutePacketInline(memory::RingBuffer* reader) {
+  // The command stream ahead of this packet, asked for now: the title's Direct3D wrote it on another core, frames
+  // ago for its display lists, and the first load of each packet was the decoder's largest stall (FH1-nx console
+  // profile, 2026-10-29). A prefetch never faults, past the buffer's end included.
+  __builtin_prefetch(reinterpret_cast<const void*>(reader->read_ptr() + 192));
+  if (prefetch_l2_ahead_) {
+    __builtin_prefetch(reinterpret_cast<const void*>(reader->read_ptr() + prefetch_l2_ahead_), 0, 2);
+  }
+  const uint32_t packet_offset = reader->read_offset();
+  const uint32_t packet = reader->ReadAndSwap<uint32_t>();
+  const uint32_t packet_type = packet >> 30;
+  if (packet == 0) {
+    return true;
+  }
+  ++decode_counts_.packets[packet_type];
+  if (packet_type == 3) {
+    ++decode_counts_.type3[(packet >> 8) & 0x7F];
+  }
+  if (d3d_census_decoder::Active() || packet_recorder_) [[unlikely]] {
+    ExecutePacketExtras(reader, packet, packet_offset);
+  }
 
   if (packet == 0xCDCDCDCD) {
     REXGPU_WARN("GPU packet is CDCDCDCD - probably read uninitialized memory!");
   }
 
   bool result = false;
+  const bool timed = decode_timing_.load(std::memory_order_relaxed);
+  const uint64_t timing_start = timed ? DecodeTimingTick() : 0;
   switch (packet_type) {
     case 0x00:
       result = ExecutePacketType0(reader, packet);
@@ -2281,8 +3565,28 @@ bool CommandProcessor::ExecutePacket(memory::RingBuffer* reader) {
       assert_unhandled_case(packet_type);
       break;
   }
+  if (timed) [[unlikely]] {
+    uint32_t cls = 6;
+    if (packet_type == 0) {
+      cls = 0;
+    } else if (packet_type == 3) {
+      const uint32_t op = (packet >> 8) & 0x7F;
+      if (op == 0x3F || op == 0x3E) {
+        return result;  // indirect buffer: its own packets are timed
+      }
+      cls = (op == 0x22 || op == 0x36)                                  ? 1
+            : (op == 0x2D || op == 0x55 || op == 0x2F || op == 0x56)    ? 2
+            : (op == 0x27 || op == 0x2B)                                ? 3
+            : (op >= 0x60 && op <= 0x63)                                ? 4
+                                                                        : 5;
+    }
+    decode_timing_ticks_[cls] += DecodeTimingTick() - timing_start;
+    ++decode_timing_calls_[cls];
+  }
   return result;
 }
+
+bool CommandProcessor::ExecutePacket(memory::RingBuffer* reader) { return ExecutePacketInline(reader); }
 
 bool CommandProcessor::ExecutePacketType0(memory::RingBuffer* reader, uint32_t packet) {
   // Type-0 packet.
@@ -2301,7 +3605,7 @@ bool CommandProcessor::ExecutePacketType0(memory::RingBuffer* reader, uint32_t p
   }
   uint32_t base_index = (packet & 0x7FFF);
   uint32_t write_one_reg = (packet >> 15) & 0x1;
-  if (const int32_t skip = SkipMode();
+  if (const int32_t skip = SkipModeFast();
       skip >= 2 && D3dCensusSkippableRange(base_index, write_one_reg ? 1 : count, skip)) {
     // DL-1.1: state of a visible buffer.
     PERF_counter_inc(kD3dCensusSkippedConstantPackets);
@@ -2348,6 +3652,45 @@ bool CommandProcessor::ExecutePacketType3(memory::RingBuffer* reader, uint32_t p
     REXGPU_ERROR("ExecutePacketType3 overflow (read count {:08X}, packet count {:08X})",
                  reader->read_count(), count * sizeof(uint32_t));
     return false;
+  }
+
+  // SET_BIN_MASK_LO/HI are 40 % of FH1's type-3 packets (about 16,000 a frame) and only store the mask: done before
+  // the prologue below, which none of its parts concerns when the packet is not predicated and no bin trace, D3D draw
+  // capture or replay probe capture is running (gpu_type3_bin_mask_fast).
+  // The same for the constant and shader-load packets (another 40 %): of the prologue they need only the later-tile
+  // skip, and nothing after their handler applies to them (no CPU-visible write).
+  if (!(packet & 1) && trace_bins_vblank_ < 0 && !d3d_draw_open_ && !replay_probe.capturing && bin_mask_fast_) {
+    switch (opcode) {
+      case PM4_SET_BIN_MASK_LO:
+      case PM4_SET_BIN_MASK_HI:
+        if (count == 1) {
+          const uint64_t value = reader->ReadAndSwap<uint32_t>();
+          bin_mask_ = opcode == PM4_SET_BIN_MASK_LO ? (bin_mask_ & 0xFFFFFFFF00000000ull) | value
+                                                    : (bin_mask_ & 0xFFFFFFFFull) | (value << 32);
+          return true;
+        }
+        break;
+      case PM4_SET_CONSTANT:
+      case PM4_SET_CONSTANT2:
+      case PM4_LOAD_ALU_CONSTANT:
+      case PM4_IM_LOAD: {
+        if (const int32_t skip = SkipModeFast(); skip >= 2 && D3dCensusSkipConstants(reader, opcode, count, skip)) {
+          return true;
+        }
+        switch (opcode) {
+          case PM4_SET_CONSTANT:
+            return ExecutePacketType3_SET_CONSTANT(reader, packet, count);
+          case PM4_SET_CONSTANT2:
+            return ExecutePacketType3_SET_CONSTANT2(reader, packet, count);
+          case PM4_LOAD_ALU_CONSTANT:
+            return ExecutePacketType3_LOAD_ALU_CONSTANT(reader, packet, count);
+          default:
+            return ExecutePacketType3_IM_LOAD(reader, packet, count);
+        }
+      }
+      default:
+        break;
+    }
   }
 
   // & 1 == predicate - when set, we do bin check to see if we should execute
@@ -2417,7 +3760,7 @@ bool CommandProcessor::ExecutePacketType3(memory::RingBuffer* reader, uint32_t p
     }
   }
 
-  if (const int32_t skip = SkipMode(); skip >= 2 && D3dCensusSkipConstants(reader, opcode, count, skip)) {
+  if (const int32_t skip = SkipModeFast(); skip >= 2 && D3dCensusSkipConstants(reader, opcode, count, skip)) {
     return true;
   }
 
@@ -2434,7 +3777,10 @@ bool CommandProcessor::ExecutePacketType3(memory::RingBuffer* reader, uint32_t p
       if (!record_split_) {
         FlushCpuVisibleResults();
       } else if (opcode != PM4_EVENT_WRITE_EXT && opcode != PM4_XE_SWAP &&
-                 opcode != PM4_EVENT_WRITE_SHD && opcode != PM4_INTERRUPT) {
+                 opcode != PM4_EVENT_WRITE_SHD && opcode != PM4_INTERRUPT &&
+                 opcode != PM4_EVENT_WRITE_ZPD) {
+        // (EVENT_WRITE_ZPD: either a fixed fake count written immediately, or a recorder-ordered
+        // kRecordEventWriteZpd record bracketing draws without stalling the decoder. FH1 sends 72-180/frame at night.)
         // The CPU may read what the draws before this wrote: let the
         // recorder finish them first. Screen extents are constant; the swap,
         // fence writes and interrupts are recorded in order like draws, so
@@ -2442,6 +3788,7 @@ bool CommandProcessor::ExecutePacketType3(memory::RingBuffer* reader, uint32_t p
         // draws before it.
         RecordCall([this]() { FlushCpuVisibleResults(); });
         RecordSync();
+        ++g_decoder_record_syncs;  // reported with the WAIT_REG_MEM line
       }
       cpu_visible_write = true;
       break;
@@ -2623,12 +3970,18 @@ bool CommandProcessor::ExecutePacketType3_NOP(memory::RingBuffer* reader, uint32
   return true;
 }
 
-bool CommandProcessor::ExecutePacketType3_INTERRUPT(memory::RingBuffer* reader, uint32_t packet,
-                                                    uint32_t count) {
-  SCOPE_profile_cpu_f("gpu");
-
-  // generate interrupt from the command stream
-  uint32_t cpu_mask = reader->ReadAndSwap<uint32_t>();
+void CommandProcessor::ReplayInterrupt(uint32_t cpu_mask) {
+  if (record_split_ && decode_time_callbacks_) {
+    // gpu_decode_time_callbacks: the callback from the decoder (an XHostThread, as the one command thread is).
+    RecordLagGuard();
+    ++decode_time_interrupts_;
+    for (int n = 0; n < 6; n++) {
+      if ((cpu_mask & (1 << n)) && graphics_system_) {
+        graphics_system_->DispatchInterruptCallback(1, n);
+      }
+    }
+    return;
+  }
   RecordCall([this, cpu_mask]() {
     if (record_split_) {
       FlushCpuVisibleResults();
@@ -2642,6 +3995,18 @@ bool CommandProcessor::ExecutePacketType3_INTERRUPT(memory::RingBuffer* reader, 
     }
   });
   PublishRecordBatch();
+}
+
+bool CommandProcessor::ExecutePacketType3_INTERRUPT(memory::RingBuffer* reader, uint32_t packet,
+                                                    uint32_t count) {
+  SCOPE_profile_cpu_f("gpu");
+
+  // generate interrupt from the command stream
+  uint32_t cpu_mask = reader->ReadAndSwap<uint32_t>();
+  if (decoder_capture_hook_) [[unlikely]] {
+    OnDecoderInterrupt(cpu_mask);
+  }
+  ReplayInterrupt(cpu_mask);
   return true;
 }
 
@@ -2692,21 +4057,33 @@ bool CommandProcessor::ExecutePacketType3_XE_SWAP(memory::RingBuffer* reader, ui
   uint32_t frontbuffer_height = reader->ReadAndSwap<uint32_t>();
   reader->AdvanceRead((count - 4) * sizeof(uint32_t));
 
-  RecordCall([this, frontbuffer_ptr, frontbuffer_width, frontbuffer_height]() {
-    // FH1's VdSwap packet ordinal pairs with its ordered title source markers.
-    rex::perf::TraceCriticalPath("consumed_swap", int64_t(observation_frame_sequence_),
-                                 int64_t(frontbuffer_ptr));
-    IssueSwap(frontbuffer_ptr, frontbuffer_width, frontbuffer_height);
-    ++observation_frame_sequence_;
-    debug_frame_draw_index_ = 0;
-    if (REXCVAR_GET(gpu_template_stats)) {
-      TemplateStatsFrame();
-    }
-  });
-  PublishRecordBatch();
+  if (!record_split_) {
+    ExecuteXeSwapRecord(frontbuffer_ptr, frontbuffer_width, frontbuffer_height);
+  } else {
+    FlushPendingScratchWrites();
+    uint32_t* dst = record_batch_->words.Alloc(1 + kXeSwapRecordWords);
+    dst[0] = kRecordXeSwap;
+    dst[1] = frontbuffer_ptr;
+    dst[2] = frontbuffer_width;
+    dst[3] = frontbuffer_height;
+    PublishRecordBatch();
+  }
 
   ++counter_;
   return true;
+}
+
+void CommandProcessor::ExecuteXeSwapRecord(uint32_t frontbuffer_ptr, uint32_t frontbuffer_width,
+                                           uint32_t frontbuffer_height) {
+  // FH1's VdSwap packet ordinal pairs with its ordered title source markers.
+  rex::perf::TraceCriticalPath("consumed_swap", int64_t(observation_frame_sequence_),
+                               int64_t(frontbuffer_ptr));
+  IssueSwap(frontbuffer_ptr, frontbuffer_width, frontbuffer_height);
+  ++observation_frame_sequence_;
+  debug_frame_draw_index_ = 0;
+  if (REXCVAR_GET(gpu_template_stats)) {
+    TemplateStatsFrame();
+  }
 }
 
 bool CommandProcessor::ExecutePacketType3_INDIRECT_BUFFER(memory::RingBuffer* reader,
@@ -2747,6 +4124,59 @@ void LogWaitWordAccess(void*, uint32_t physical_address, uint32_t length, bool i
 }
 }  // namespace
 
+bool CommandProcessor::ExecuteWaitRegMemInline(const uint32_t* payload) {
+  const uint32_t wait_info = rex::byte_swap(payload[0]);
+  const uint32_t poll_reg_addr = rex::byte_swap(payload[1]);
+  const uint32_t ref = rex::byte_swap(payload[2]);
+  const uint32_t mask = rex::byte_swap(payload[3]);
+  const bool is_memory = (wait_info & 0x10u) != 0;
+  uint32_t value = 0;
+  if (is_memory) {
+    bool from_pending = false;
+    uint32_t pending_word = 0;
+    const uint32_t aligned_addr = poll_reg_addr & ~uint32_t(0x3);
+    if (record_split_ && pending_fences_count_.load(std::memory_order_acquire) != 0) {
+      std::lock_guard lock(pending_fences_mutex_);
+      for (const PendingFence& f : pending_fences_) {
+        if (f.address == aligned_addr) {
+          from_pending = true;
+          pending_word = f.value;
+          break;
+        }
+      }
+    }
+    const uint32_t raw =
+        from_pending ? pending_word
+                     : *reinterpret_cast<const uint32_t*>(memory_->TranslatePhysical(aligned_addr));
+    value = xenos::GpuSwap(raw, static_cast<xenos::Endian>(poll_reg_addr & 0x3));
+  } else {
+    if (poll_reg_addr == XE_GPU_REG_COHER_STATUS_HOST) {
+      MakeCoherent();
+    }
+    value = ReadRegisterValue(poll_reg_addr);
+  }
+  switch (wait_info & 0x7u) {
+    case 0x0:
+      return false;
+    case 0x1:
+      return (value & mask) < ref;
+    case 0x2:
+      return (value & mask) <= ref;
+    case 0x3:
+      return (value & mask) == ref;
+    case 0x4:
+      return (value & mask) != ref;
+    case 0x5:
+      return (value & mask) >= ref;
+    case 0x6:
+      return (value & mask) > ref;
+    case 0x7:
+      return true;
+    default:
+      return false;
+  }
+}
+
 bool CommandProcessor::ExecutePacketType3_WAIT_REG_MEM(memory::RingBuffer* reader, uint32_t packet,
                                                        uint32_t count) {
   SCOPE_profile_cpu_f("gpu");
@@ -2765,11 +4195,28 @@ bool CommandProcessor::ExecutePacketType3_WAIT_REG_MEM(memory::RingBuffer* reade
   bool slept = false;
   std::chrono::steady_clock::time_point wait_start{};
   uint32_t first_value = 0, last_value = 0;
+  // A word an earlier EVENT_WRITE_SHD writes, still in the recorder's queue: the value the stream leaves there.
+  bool from_pending = false;
+  uint32_t pending_word = 0;
+  if (is_memory && record_split_ && pending_fences_count_.load(std::memory_order_acquire) != 0) {
+    const uint32_t aligned_addr = poll_reg_addr & ~uint32_t(0x3);
+    std::lock_guard lock(pending_fences_mutex_);
+    for (const PendingFence& f : pending_fences_) {
+      if (f.address == aligned_addr) {
+        from_pending = true;
+        pending_word = f.value;
+        break;
+      }
+    }
+  }
+  const bool had_pending = from_pending;
   do {
     uint32_t value = 0;
     if (is_memory) {
-      value =
-          *reinterpret_cast<uint32_t*>(memory_->TranslatePhysical(poll_reg_addr & ~uint32_t(0x3)));
+      value = from_pending ? pending_word
+                           : *reinterpret_cast<uint32_t*>(
+                                 memory_->TranslatePhysical(poll_reg_addr & ~uint32_t(0x3)));
+      from_pending = false;  // a retry reads memory: by then the recorder may have stored it
       value = xenos::GpuSwap(value, static_cast<xenos::Endian>(poll_reg_addr & 0x3));
     } else {
       value = ReadRegisterValue(poll_reg_addr);
@@ -2867,6 +4314,32 @@ bool CommandProcessor::ExecutePacketType3_WAIT_REG_MEM(memory::RingBuffer* reade
       }
     }
   } while (!matched);
+  {
+    // Every 10 s on the decoder: how many waits stopped it, and for how long (the 2026-11-12 race profile had it
+    // asleep here 17 % of the time).
+    thread_local uint64_t memory_waits = 0, pending_seen = 0, waits_memory = 0, waits_register = 0;
+    thread_local double waited_ms = 0;
+    thread_local std::chrono::steady_clock::time_point report{};
+    memory_waits += is_memory;
+    pending_seen += had_pending;
+    const auto now = std::chrono::steady_clock::now();
+    if (wait_start != std::chrono::steady_clock::time_point{}) {
+      ++(is_memory ? waits_memory : waits_register);
+      waited_ms += std::chrono::duration<double, std::milli>(now - wait_start).count();
+    }
+    if (now - report >= std::chrono::seconds(10)) {
+      if (report != std::chrono::steady_clock::time_point{}) {
+        REXGPU_INFO("WAIT_REG_MEM, last 10 s: {} on memory ({} on a fence still queued for the recorder), stopped "
+                    "the decoder {} times on memory and {} on registers, {:.1f} ms in all; {} memory writes "
+                    "waited for the recorder to drain",
+                    memory_waits, pending_seen, waits_memory, waits_register, waited_ms, g_decoder_record_syncs);
+        g_decoder_record_syncs = 0;
+      }
+      report = now;
+      memory_waits = pending_seen = waits_memory = waits_register = 0;
+      waited_ms = 0;
+    }
+  }
   if (wait_start != std::chrono::steady_clock::time_point{}) {
     const auto waited = std::chrono::steady_clock::now() - wait_start;
     PERF_counter_inc(kGpuRegMemWaitCount);
@@ -3049,13 +4522,56 @@ bool CommandProcessor::ExecutePacketType3_EVENT_WRITE_SHD(memory::RingBuffer* re
     memory::store(memory_->TranslatePhysical(address), data_value);
     return true;
   }
-  RecordCall([this, address, data_value]() {
-    FlushCpuVisibleResults();
-    memory::store(memory_->TranslatePhysical(address), data_value);
-    system::SignalGpuWrite();
-  });
+  static const bool pending = REXCVAR_GET(gpu_wait_sees_pending_fences);
+  uint64_t number = 0;
+  if (pending) {
+    std::lock_guard lock(pending_fences_mutex_);
+    number = ++pending_fence_number_;
+    bool updated = false;
+    for (PendingFence& f : pending_fences_) {
+      if (f.address == address) {
+        f.value = data_value;
+        f.number = number;
+        updated = true;
+        break;
+      }
+    }
+    if (!updated) {
+      pending_fences_.push_back({address, data_value, number});
+      pending_fences_count_.store(uint32_t(pending_fences_.size()), std::memory_order_release);
+    }
+  }
+  FlushPendingScratchWrites();
+  uint32_t* dst = record_batch_->words.Alloc(1 + kEventWriteShdRecordWords);
+  dst[0] = kRecordEventWriteShd;
+  dst[1] = address;
+  dst[2] = data_value;
+  dst[3] = uint32_t(number);
+  dst[4] = uint32_t(number >> 32);
   PublishRecordBatch();
   return true;
+}
+
+void CommandProcessor::ExecuteEventWriteShdRecord(const uint32_t* words) {
+  const uint32_t address = words[0];
+  const uint32_t data_value = words[1];
+  const uint64_t number = uint64_t(words[2]) | (uint64_t(words[3]) << 32);
+  FlushCpuVisibleResults();
+  memory::store(memory_->TranslatePhysical(address), data_value);
+  system::SignalGpuWrite();
+  if (number) {
+    std::lock_guard lock(pending_fences_mutex_);
+    for (size_t i = 0; i < pending_fences_.size(); ++i) {
+      if (pending_fences_[i].address == address) {
+        if (pending_fences_[i].number == number) {
+          pending_fences_[i] = pending_fences_.back();
+          pending_fences_.pop_back();
+          pending_fences_count_.store(uint32_t(pending_fences_.size()), std::memory_order_release);
+        }
+        break;
+      }
+    }
+  }
 }
 
 bool CommandProcessor::ExecutePacketType3_EVENT_WRITE_EXT(memory::RingBuffer* reader,
@@ -3086,21 +4602,26 @@ bool CommandProcessor::ExecutePacketType3_EVENT_WRITE_EXT(memory::RingBuffer* re
   return true;
 }
 
-bool CommandProcessor::ExecutePacketType3_EVENT_WRITE_ZPD(memory::RingBuffer* reader,
-                                                          uint32_t packet, uint32_t count) {
-  assert_true(count == 1);
-  uint32_t initiator = reader->ReadAndSwap<uint32_t>();
-  // Writeback initiator.
-  PacketWriteRegister(XE_GPU_REG_VGT_EVENT_INITIATOR, initiator & 0x3F);
-
+void CommandProcessor::ReplayEventWriteZpd(uint32_t sample_count_addr) {
+  if (SupportsRecorderOcclusionQueries()) {
+    const bool later_tile = IsLaterTileZpd();
+    if (record_split_) {
+      uint32_t* dst = record_batch_->words.Alloc(1 + kEventWriteZpdRecordWords);
+      dst[0] = kRecordEventWriteZpd;
+      dst[1] = sample_count_addr;
+      dst[2] = later_tile ? 1u : 0u;
+    } else {
+      ExecuteEventWriteZpd(sample_count_addr, later_tile);
+    }
+    return;
+  }
   // Occlusion queries without host queries: the packet is sent on query
   // begin and end; report a fixed number of passed samples at the end, which
   // the title marks by writing the pending sentinel into the report.
   const uint32_t kQueryFinished = rex::byte_swap(0xFFFFFEED);
-  auto* sample_counts = memory_->TranslatePhysical<xe_gpu_depth_sample_counts*>(
-      register_file_->values[XE_GPU_REG_RB_SAMPLE_COUNT_ADDR]);
+  auto* sample_counts = memory_->TranslatePhysical<xe_gpu_depth_sample_counts*>(sample_count_addr);
   if (!sample_counts) {
-    return true;
+    return;
   }
   bool is_end = sample_counts->ZPass_A == kQueryFinished ||
                 sample_counts->ZPass_B == kQueryFinished ||
@@ -3112,6 +4633,21 @@ bool CommandProcessor::ExecutePacketType3_EVENT_WRITE_ZPD(memory::RingBuffer* re
     sample_counts->ZPass_A = fake_sample_count;
     sample_counts->Total_A = fake_sample_count;
   }
+}
+
+bool CommandProcessor::ExecutePacketType3_EVENT_WRITE_ZPD(memory::RingBuffer* reader,
+                                                          uint32_t packet, uint32_t count) {
+  assert_true(count == 1);
+  uint32_t initiator = reader->ReadAndSwap<uint32_t>();
+  // Writeback initiator.
+  PacketWriteRegister(XE_GPU_REG_VGT_EVENT_INITIATOR, initiator & 0x3F);
+
+  const uint32_t sample_count_addr =
+      (record_split_ ? decode_register_file_.get() : register_file_)->values[XE_GPU_REG_RB_SAMPLE_COUNT_ADDR];
+  if (decoder_capture_hook_) [[unlikely]] {
+    OnDecoderEventWriteZpd(sample_count_addr);
+  }
+  ReplayEventWriteZpd(sample_count_addr);
   return true;
 }
 
@@ -3247,18 +4783,21 @@ bool CommandProcessor::ExecutePacketType3Draw(memory::RingBuffer* reader, uint32
     record.dma_size = fused_dma_size;
     record.index_buffer_info = index_buffer_info;
     record.opcode_name = opcode_name;
+    record.tiling_pass = TilingPassOfSelect();
     if (!record_split_) {
       ExecuteDrawRecord(record);
     } else {
+      if (decoder_capture_hook_) [[unlikely]] {
+        OnDecoderDrawRecorded();
+      }
       // A plain record rather than a closure: the draw's state is too large
       // for std::function's inline storage, and a heap allocation per draw
       // freed on the other thread costs more than the copy.
       RecordWords& words = record_batch_->words;
-      const size_t offset = words.size();
-      words.resize(offset + 1 + kDrawRecordWords);
-      words[offset] = kRecordDraw;
-      std::memcpy(words.data() + offset + 1, &record, sizeof(record));
-      if (++record_batch_draws_ >= 32) {
+      uint32_t* dst = words.Alloc(1 + kDrawRecordWords);
+      dst[0] = kRecordDraw;
+      std::memcpy(dst + 1, &record, sizeof(record));
+      if (++record_batch_draws_ >= 64) {
         PublishRecordBatch();
       }
     }
@@ -3272,6 +4811,7 @@ bool CommandProcessor::ExecutePacketType3Draw(memory::RingBuffer* reader, uint32
 }
 
 void CommandProcessor::ExecuteDrawRecord(const DrawRecord& record) {
+  draw_tiling_pass_ = record.tiling_pass;
   if (record.fused_registers) {
     // Per-draw registers outside the state epoch and hash, with no write side
     // effect: stored as WriteRegister would.
@@ -3412,16 +4952,17 @@ void CommandProcessor::ExecuteDrawRecord(const DrawRecord& record) {
 int32_t CommandProcessor::SkipMode() const {
   if (d3d_skip_visible_ && d3d_census_decoder::Active() && d3d_census_decoder::Visible()) return d3d_skip_visible_;
   if (later_tile_skip_ && TilingPassOfSelect() > 0) {
-    // The backend's own test for a later tile's draw (fh1_dk_graphics.cpp IssueDraw): window y offset not 0.
-    const int32_t window_y =
-        int32_t(((register_file_->values[XE_GPU_REG_PA_SC_WINDOW_OFFSET] >> 16) & 0x7FFF) << 17) >> 17;
+    // The backend's own test for a later tile's draw (fh1_dk_graphics.cpp IssueDraw): window y offset not 0. With
+    // gpu_record_thread this runs on the decoder, whose registers are its own shadow (the recorder's are behind).
+    const uint32_t* values = (record_split_ ? decode_register_file_.get() : register_file_)->values;
+    const int32_t window_y = int32_t(((values[XE_GPU_REG_PA_SC_WINDOW_OFFSET] >> 16) & 0x7FFF) << 17) >> 17;
     if (window_y) return later_tile_skip_;
   }
   return 0;
 }
 
 bool CommandProcessor::D3dCensusDraw(memory::RingBuffer* reader, uint32_t count) {
-  const int32_t skip = SkipMode();
+  const int32_t skip = SkipModeFast();
   if (d3d_census_decoder::Active() || skip) {
     const bool copy =
         decode_regs().Get<reg::RB_MODECONTROL>().edram_mode == xenos::EdramMode::kCopy;
@@ -3458,6 +4999,10 @@ void CommandProcessor::FlushSkippedShaderLoads() {
   for (SkippedShaderLoad& load : d3d_skipped_load_) {
     if (!load.valid) continue;
     load.valid = false;
+    if (record_split_) {
+      LoadGuestShader(load.type, load.address, load.dword_count);  // recorded, in order with the draw that follows
+      continue;
+    }
     auto shader = LoadShader(load.type, load.address, load.ucode, load.dword_count);
     if (load.type == xenos::ShaderType::kVertex) {
       active_vertex_shader_ = shader;
@@ -3465,30 +5010,6 @@ void CommandProcessor::FlushSkippedShaderLoads() {
       active_pixel_shader_ = shader;
     }
   }
-}
-
-bool CommandProcessor::D3dCensusSkippableRange(uint32_t first, uint32_t count, int32_t mode) const {
-  if (!count) return false;
-  const uint32_t last = first + count - 1;
-  // ALU constants: from mode 2.
-  if (first >= 0x4000 && last < 0x4800) return true;
-  if (mode < 3) return false;
-  // Mode 3: anything but the registers fences, events, render targets,
-  // windows, copies and resolves read (and fetch constant 0, the resolve
-  // rectangle's vertices), so EDRAM copies and the CPU-visible protocol stay
-  // exact while the draw state of visible buffers is not applied.
-  static constexpr uint32_t kKept[][2] = {
-      {0x0000, 0x2010},  // control, scratch, coherency; RB_*_INFO, screen scissor
-      {0x2080, 0x2090},  // window offset and scissors
-      {0x21F9, 0x21FA},  // VGT_EVENT_INITIATOR
-      {0x2200, 0x2210},  // PA_SU_SC_MODE_CNTL, PA_CL_VTE_CNTL, RB_MODECONTROL
-      {0x2310, 0x2330},  // RB_COPY_*, clears, sample counts
-      {0x4800, 0x4806},  // fetch constant 0
-  };
-  for (const auto& range : kKept) {
-    if (first < range[1] && last >= range[0]) return false;
-  }
-  return last < 0x10000;
 }
 
 bool CommandProcessor::D3dCensusSkipConstants(memory::RingBuffer* reader, uint32_t opcode,
@@ -3697,10 +5218,13 @@ bool CommandProcessor::ExecutePacketType3_IM_LOAD(memory::RingBuffer* reader, ui
     assert_unhandled_case(shader_type);
     return false;
   }
-  if (!record_split_ && SkipMode()) {
-    // DL-1.1: done only if a draw that runs comes before the next load.
-    d3d_skipped_load_[shader_type == xenos::ShaderType::kPixel] = {
+  if ((!record_split_ || SupportsDecoderShaderIdentity()) && SkipModeFast()) {
+    // DL-1.1: done only if a draw that runs comes before the next load. (With gpu_record_thread only when the
+    // backend identifies loads on the decoder: otherwise every load is hashed here, skipped or not.)
+    const bool is_ps = shader_type == xenos::ShaderType::kPixel;
+    d3d_skipped_load_[is_ps] = {
         true, shader_type, addr, memory_->TranslatePhysical<uint32_t*>(addr), size_dwords};
+    ++d3d_skipped_load_seq_[is_ps];
     d3d_skipped_loads_pending_ = true;
     PERF_counter_inc(kD3dCensusSkippedShaderLoads);
     return true;
@@ -3723,6 +5247,9 @@ void CommandProcessor::LoadGuestShader(xenos::ShaderType shader_type, uint32_t a
     decode_last_shader_load_[shader_type == xenos::ShaderType::kPixel].valid = false;
     return;
   }
+  if (record_split_ && RecordIdentifiedShaderLoad(shader_type, addr, ucode, size_dwords)) {
+    return;
+  }
   // Hashing the microcode is most of a shader load; the decoder has time.
   // The shader cache may have hashed it already.
   const uint64_t ucode_hash =
@@ -3743,9 +5270,7 @@ void CommandProcessor::LoadGuestShader(xenos::ShaderType shader_type, uint32_t a
     last.dword_count = size_dwords;
     FlushPendingScratchWrites();
     RecordWords& words = record_batch_->words;
-    const size_t offset = words.size();
-    words.resize(offset + 1 + kLoadShaderRecordWords);
-    uint32_t* entry = words.data() + offset;
+    uint32_t* entry = words.Alloc(1 + kLoadShaderRecordWords);
     entry[0] = kRecordLoadShader;
     entry[1] = uint32_t(shader_type);
     entry[2] = addr;
@@ -3775,11 +5300,62 @@ void CommandProcessor::LoadGuestShader(xenos::ShaderType shader_type, uint32_t a
   RecordCall(std::move(load));
 }
 
+void CommandProcessor::RecordIdentifiedShaderPointer(xenos::ShaderType shader_type, Shader* shader) {
+  if (!record_split_ || !shader) {
+    return;
+  }
+  decode_shader_loads_.store(decode_shader_loads_.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
+  LastShaderLoad& last = decode_last_shader_load_[shader_type == xenos::ShaderType::kPixel];
+  const uint64_t pointer = uint64_t(reinterpret_cast<uintptr_t>(shader));
+  // An identified Shader* is uniquely keyed by its full microcode bytes (including any D3D fetch patches),
+  // so repeating the exact same Shader* pointer leaves both the shader and its patched microcode unchanged.
+  if (last.valid && last.hash == pointer && last.dword_count == kIdentifiedLoad) {
+    decode_shader_loads_skipped_.store(decode_shader_loads_skipped_.load(std::memory_order_relaxed) + 1,
+                                       std::memory_order_relaxed);
+    return;
+  }
+  last.valid = true;
+  last.hash = pointer;
+  last.dword_count = kIdentifiedLoad;
+  FlushPendingScratchWrites();
+  RecordWords& words = record_batch_->words;
+  uint32_t* entry = words.Alloc(1 + kLoadShaderRecordWords);
+  entry[0] = kRecordLoadShader;
+  entry[1] = uint32_t(shader_type);
+  entry[2] = 0;
+  entry[3] = kIdentifiedLoad;
+  std::memcpy(entry + 4, &pointer, sizeof(pointer));
+  const uint64_t zero = 0;
+  std::memcpy(entry + 6, &zero, sizeof(zero));
+}
+
+bool CommandProcessor::RecordIdentifiedShaderLoad(xenos::ShaderType shader_type, uint32_t addr,
+                                                  const uint32_t* ucode, uint32_t size_dwords) {
+  // The backend names the shader from the microcode as it is now, on this thread (the title may patch it before the
+  // recorder gets there); the record carries the shader, marked by a dword count of kIdentifiedLoad.
+  Shader* shader = IdentifyShaderOnDecoder(shader_type, addr, ucode, size_dwords);
+  if (!shader) {
+    return false;
+  }
+  RecordIdentifiedShaderPointer(shader_type, shader);
+  return true;
+}
+
 void CommandProcessor::ExecuteLoadShaderRecord(const uint32_t* words) {
   const auto shader_type = xenos::ShaderType(words[0]);
   uint64_t ucode_pointer, ucode_hash;
   std::memcpy(&ucode_pointer, words + 3, sizeof(ucode_pointer));
   std::memcpy(&ucode_hash, words + 5, sizeof(ucode_hash));
+  if (words[2] == kIdentifiedLoad) {
+    Shader* shader = reinterpret_cast<Shader*>(uintptr_t(ucode_pointer));
+    OnIdentifiedShaderLoaded(shader_type, shader);
+    if (shader_type == xenos::ShaderType::kVertex) {
+      active_vertex_shader_ = shader;
+    } else {
+      active_pixel_shader_ = shader;
+    }
+    return;
+  }
   const uint32_t* ucode = reinterpret_cast<const uint32_t*>(uintptr_t(ucode_pointer));
   Shader* shader = LoadShaderHashed(shader_type, words[1], ucode, words[2], ucode_hash);
   if (shader_type == xenos::ShaderType::kVertex) {
@@ -3828,6 +5404,9 @@ void CommandProcessor::LoadInlineShader(xenos::ShaderType shader_type, uint32_t 
       active_pixel_shader_ = shader;
     }
   } else {
+    if (RecordIdentifiedShaderLoad(shader_type, guest_address, ucode_words, size_dwords)) {
+      return;
+    }
     // The microcode is in the ring, which the title may reuse once this
     // thread moves on: the recorder gets a copy.
     decode_last_shader_load_[shader_type == xenos::ShaderType::kPixel].valid = false;

@@ -28,6 +28,16 @@ bool ShouldTraceXStudioRequest(uint32_t request) {
 
 }  // namespace
 
+namespace rex::kernel::xam {
+
+u32 XamGetActiveDashAppInfo_entry(mapped_void info_ptr) {
+  (void)info_ptr;
+  REXKRNL_DEBUG("XamGetActiveDashAppInfo - no-op");
+  return 0;
+}
+
+}  // namespace rex::kernel::xam
+
 // kinda gross but oh well
 REX_EXPORT_STUB(__imp__CancelWaitableTimer);
 REX_EXPORT_STUB(__imp__ControlPackGetCursorPosition);
@@ -253,13 +263,13 @@ REX_EXPORT_STUB(__imp__XNetLogonGetExtendedStatus);
 REX_EXPORT_STUB(__imp__XNetLogonGetFlowToken);
 REX_EXPORT_STUB(__imp__XNetLogonGetLastUPnPStatus);
 REX_EXPORT_STUB(__imp__XNetLogonGetLoggedOnUsers);
-REX_EXPORT_STUB(__imp__XNetLogonGetMachineID);
+REX_EXPORT_STUB_OVERRIDABLE(__imp__XNetLogonGetMachineID);
 REX_EXPORT_STUB(__imp__XNetLogonGetNatType);
 REX_EXPORT_STUB(__imp__XNetLogonGetServiceInfo);
 REX_EXPORT_STUB(__imp__XNetLogonGetServiceNetworkID);
 REX_EXPORT_STUB(__imp__XNetLogonGetState);
 REX_EXPORT_STUB(__imp__XNetLogonGetTicketOpt);
-REX_EXPORT_STUB(__imp__XNetLogonGetTitleID);
+REX_EXPORT_STUB_OVERRIDABLE(__imp__XNetLogonGetTitleID);
 REX_EXPORT_STUB(__imp__XNetLogonGetTitleVersion);
 REX_EXPORT_STUB(__imp__XNetLogonGetUserPrivileges);
 REX_EXPORT_STUB(__imp__XNetLogonInitOverrideInfo);
@@ -447,7 +457,7 @@ REX_EXPORT_STUB(__imp__XamFitnessUnInitialize);
 REX_EXPORT_STUB(__imp__XamFlushAgraTemperatureReport);
 REX_EXPORT_STUB(__imp__XamFreeToken);
 REX_EXPORT_STUB(__imp__XamGetActiveCounterMeasures);
-REX_EXPORT_STUB(__imp__XamGetActiveDashAppInfo);
+REX_EXPORT(__imp__XamGetActiveDashAppInfo, rex::kernel::xam::XamGetActiveDashAppInfo_entry)
 REX_EXPORT_STUB(__imp__XamGetAdaptersCollection);
 REX_EXPORT_STUB(__imp__XamGetAppliesTo);
 REX_EXPORT_STUB(__imp__XamGetCachedGamerTag);

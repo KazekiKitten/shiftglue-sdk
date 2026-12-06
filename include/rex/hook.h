@@ -185,6 +185,39 @@ inline void EmitStubReachabilitySummary() {
   REX_STUB_RETURN(name, retval)              \
   static rex::ppc::detail::PPCFuncRegistrar _ppc_reg_##name(#name, &name);
 
+// FH1-nx: Overridable export for statically linked builds (Switch NRO).
+// Defines strong __sdk_<name> (the SDK's real implementation) and weak <name> that delegates to it,
+// so a title TU can define a strong extern "C" REX_FUNC(<name>) and chain directly to __sdk_<name>
+// with zero dlsym or linker --wrap overhead.
+#define REX_EXPORT_OVERRIDABLE(name, function)                                \
+  extern "C" REX_FUNC(__sdk_##name) {                                         \
+    REX_TRACE_IMPORT_REACH(name);                                             \
+    REX_EXPORT_CENSUS(#name);                                                 \
+    rex::ppc::HostToGuestFunction<function>(ctx, base);                       \
+  }                                                                           \
+  extern "C" __attribute__((weak)) REX_FUNC(name) { __sdk_##name(ctx, base); } \
+  static rex::ppc::detail::PPCFuncRegistrar _ppc_reg_##name(#name, &name);
+
+#define REX_EXPORT_STUB_OVERRIDABLE(name)                                     \
+  extern "C" REX_FUNC(__sdk_##name) {                                         \
+    (void)base;                                                               \
+    REX_TRACK_STUB_REACH(name);                                               \
+    if (rex_stub_call_count_ == 1) REXKRNL_WARN("{} STUB", #name);            \
+  }                                                                           \
+  extern "C" __attribute__((weak)) REX_FUNC(name) { __sdk_##name(ctx, base); } \
+  static rex::ppc::detail::PPCFuncRegistrar _ppc_reg_##name(#name, &name);
+
+#define REX_EXPORT_STUB_RETURN_OVERRIDABLE(name, retval)                                 \
+  extern "C" REX_FUNC(__sdk_##name) {                                                    \
+    (void)base;                                                                          \
+    REX_TRACK_STUB_REACH(name);                                                          \
+    if (rex_stub_call_count_ == 1)                                                       \
+      REXKRNL_WARN("{} STUB - returning {:#x}", #name, static_cast<uint32_t>(retval));   \
+    ctx.r3.u64 = (retval);                                                               \
+  }                                                                                      \
+  extern "C" __attribute__((weak)) REX_FUNC(name) { __sdk_##name(ctx, base); }           \
+  static rex::ppc::detail::PPCFuncRegistrar _ppc_reg_##name(#name, &name);
+
 namespace rex {
 
 //=============================================================================

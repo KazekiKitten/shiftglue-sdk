@@ -222,6 +222,7 @@ bool CommandProcessor::D3dShaderCacheLoad(xenos::ShaderType shader_type, uint32_
 }
 
 void CommandProcessor::D3dShaderCacheReset() {
+  D3dListResetPacked();
   if (!d3d_shader_cache_) return;
   for (uint32_t i = 0; i < D3dShaderCache::kEntries; ++i) d3d_shader_cache_->entries[i] = {};
 }

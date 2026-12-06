@@ -480,7 +480,12 @@ void ImGuiDrawer::Draw(UIDrawContext& ui_draw_context) {
   if (!dialogs_.empty()) {
     // Repaint (and handle input) continuously if still active. In detached mode
     // there is no presenter; the app drives repaint via its own present loop.
-    if (presenter_) {
+    // Not while every dialog is an overlay (RepaintsContinuously false): the next guest frame repaints.
+    bool continuo = false;
+    for (const ImGuiDialog* dialog : dialogs_) {
+      continuo = continuo || dialog->RepaintsContinuously();
+    }
+    if (presenter_ && continuo) {
       presenter_->RequestUIPaintFromUIThread();
     }
   }

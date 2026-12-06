@@ -385,47 +385,62 @@ u32 RtlInitializeCriticalSectionAndSpinCount_entry(ppc_ptr_t<X_RTL_CRITICAL_SECT
   return xeRtlInitializeCriticalSectionAndSpinCount(cs, cs.guest_address(), spin_count);
 }
 
-// The guest thread object of the caller. Guest code runs with r13 at its
-// thread's PCR, whose PRCB names the current thread; reading it there avoids
-// the host's dynamic TLS lookup (a resolver call from this library).
-uint32_t CriticalSectionThread(const PPCContext& ctx, uint8_t* base) {
-  if (REXCVAR_GET(rtl_critical_section_pcr_thread)) {
-    const auto* pcr = rex::memory::GuestPtr<const X_KPCR*>(base, ctx.r13.u32);
-    return pcr->prcb_data.current_thread;
-  }
+constexpr int32_t kBeOne =
+    (std::endian::native == std::endian::big) ? int32_t{1} : rex::byte_swap(int32_t{1});
+
+[[gnu::always_inline]] inline void CriticalSectionLegacyBarrier() {
+#if !defined(_WIN32)
+  rex::thread::detail::LegacyBarrier();
+#endif
+}
+
+[[gnu::noinline]] uint32_t CriticalSectionThreadSlow() {
   PERF_counter_inc(kRtlCriticalSectionThreadLookups);
   return XThread::GetCurrentThread()->guest_object();
 }
 
-void RtlEnterCriticalSection(X_RTL_CRITICAL_SECTION* cs, uint32_t cur_thread) {
+static const bool* const g_cs_pcr_thread = &REXCVAR_GET(rtl_critical_section_pcr_thread);
+
+// The guest thread object of the caller in guest big-endian wire format,
+// matching X_RTL_CRITICAL_SECTION::owning_thread.value without byte swaps.
+[[gnu::always_inline]] inline uint32_t CriticalSectionThreadRawBe(const PPCContext& ctx,
+                                                                  uint8_t* base) {
+  if (*g_cs_pcr_thread) [[likely]] {
+    const auto* pcr = rex::memory::GuestPtr<const X_KPCR*>(base, ctx.r13.u32);
+    return pcr->prcb_data.current_thread.value.value;
+  }
+  return rex::be<uint32_t>(CriticalSectionThreadSlow()).value;
+}
+
+[[gnu::noinline]] void RtlEnterCriticalSectionContended(X_RTL_CRITICAL_SECTION* cs,
+                                                        uint32_t cur_thread_be) {
+  std::atomic_ref<int32_t> lock_count(cs->lock_count);
   // The title's spin counts (up to 255 * 256) were tuned for the Xenon; cap
   // them, and read before each compare-exchange with a pause so waiters do
   // not keep stealing the cache line the owner needs to release the lock.
   constexpr uint32_t kMaxSpinCount = 1024;
   uint32_t spin_count = std::min<uint32_t>(cs->header.absolute * 256, kMaxSpinCount);
 
-  if (cs->owning_thread == cur_thread) {
-    // We already own the lock.
-    rex::thread::atomic_inc(&cs->lock_count);
-    cs->recursion_count++;
-    return;
-  }
-
-  // Spin loop
   while (spin_count--) {
-    if (std::atomic_ref<int32_t>(cs->lock_count).load(std::memory_order_relaxed) != -1) {
+    if (lock_count.load(std::memory_order_relaxed) != -1) {
       rex::thread::SpinPause();
       continue;
     }
-    if (rex::thread::atomic_cas(-1, 0, &cs->lock_count)) {
-      // Acquired.
-      cs->owning_thread = cur_thread;
-      cs->recursion_count = 1;
+    int32_t expected = -1;
+    if (lock_count.compare_exchange_strong(expected, 0, std::memory_order_acquire,
+                                           std::memory_order_relaxed)) {
+      CriticalSectionLegacyBarrier();
+      std::atomic_ref<uint32_t>(cs->owning_thread.value)
+          .store(cur_thread_be, std::memory_order_relaxed);
+      cs->recursion_count.value = kBeOne;
       return;
     }
   }
 
-  if (rex::thread::atomic_inc(&cs->lock_count) != 0) {
+  // fetch_add returns previous value; prev == -1 means new value == 0 (acquired).
+  const int32_t prev = lock_count.fetch_add(1, std::memory_order_acq_rel);
+  CriticalSectionLegacyBarrier();
+  if (prev != -1) {
     // Create a full waiter.
     // FH1-nx (diagnosis): in 3 s slices, logging the section, its owner and the waiter each time one runs out (the
     // prologue race's hang: the main thread waited here for good). The wait itself is unchanged.
@@ -456,21 +471,52 @@ void RtlEnterCriticalSection(X_RTL_CRITICAL_SECTION* cs, uint32_t cur_thread) {
     }
   }
 
-  assert_true(cs->owning_thread == 0);
-  cs->owning_thread = cur_thread;
-  cs->recursion_count = 1;
+  assert_true(cs->owning_thread.value == 0);
+  std::atomic_ref<uint32_t>(cs->owning_thread.value)
+      .store(cur_thread_be, std::memory_order_relaxed);
+  cs->recursion_count.value = kBeOne;
 }
 
-uint32_t RtlTryEnterCriticalSection(X_RTL_CRITICAL_SECTION* cs, uint32_t thread) {
+[[gnu::always_inline]] inline void RtlEnterCriticalSectionFast(X_RTL_CRITICAL_SECTION* cs,
+                                                               uint32_t cur_thread_be) {
+  std::atomic_ref<int32_t> lock_count(cs->lock_count);
+  int32_t expected = -1;
+  if (lock_count.compare_exchange_strong(expected, 0, std::memory_order_acquire,
+                                         std::memory_order_relaxed)) [[likely]] {
+    CriticalSectionLegacyBarrier();
+    std::atomic_ref<uint32_t>(cs->owning_thread.value)
+        .store(cur_thread_be, std::memory_order_relaxed);
+    cs->recursion_count.value = kBeOne;
+    return;
+  }
 
-  if (rex::thread::atomic_cas(-1, 0, &cs->lock_count)) {
-    // Able to steal the lock right away.
-    cs->owning_thread = thread;
-    cs->recursion_count = 1;
+  if (std::atomic_ref<uint32_t>(cs->owning_thread.value).load(std::memory_order_relaxed) ==
+      cur_thread_be) {
+    // We already own the lock.
+    lock_count.fetch_add(1, std::memory_order_relaxed);
+    ++cs->recursion_count;
+    return;
+  }
+
+  RtlEnterCriticalSectionContended(cs, cur_thread_be);
+}
+
+[[gnu::always_inline]] inline uint32_t RtlTryEnterCriticalSectionFast(X_RTL_CRITICAL_SECTION* cs,
+                                                                      uint32_t cur_thread_be) {
+  std::atomic_ref<int32_t> lock_count(cs->lock_count);
+  int32_t expected = -1;
+  if (lock_count.compare_exchange_strong(expected, 0, std::memory_order_acquire,
+                                         std::memory_order_relaxed)) [[likely]] {
+    CriticalSectionLegacyBarrier();
+    std::atomic_ref<uint32_t>(cs->owning_thread.value)
+        .store(cur_thread_be, std::memory_order_relaxed);
+    cs->recursion_count.value = kBeOne;
     return 1;
-  } else if (cs->owning_thread == thread) {
+  }
+  if (std::atomic_ref<uint32_t>(cs->owning_thread.value).load(std::memory_order_relaxed) ==
+      cur_thread_be) {
     // Already own the lock.
-    rex::thread::atomic_inc(&cs->lock_count);
+    lock_count.fetch_add(1, std::memory_order_relaxed);
     ++cs->recursion_count;
     return 1;
   }
@@ -479,24 +525,32 @@ uint32_t RtlTryEnterCriticalSection(X_RTL_CRITICAL_SECTION* cs, uint32_t thread)
   return 0;
 }
 
-void RtlLeaveCriticalSection_entry(ppc_ptr_t<X_RTL_CRITICAL_SECTION> cs) {
+[[gnu::noinline]] void RtlLeaveCriticalSectionWake(X_RTL_CRITICAL_SECTION* cs) {
+  xeKeSetEvent(reinterpret_cast<X_KEVENT*>(cs), 1, 0);
+}
+
+[[gnu::always_inline]] inline void RtlLeaveCriticalSectionFast(X_RTL_CRITICAL_SECTION* cs) {
   assert_true(cs->owning_thread == XThread::GetCurrentThread()->guest_object());
-
-  // Drop recursion count - if it isn't zero we still have the lock.
   assert_true(cs->recursion_count > 0);
-  if (--cs->recursion_count != 0) {
-    assert_true(cs->recursion_count >= 0);
 
-    rex::thread::atomic_dec(&cs->lock_count);
+  std::atomic_ref<int32_t> lock_count(cs->lock_count);
+  if (cs->recursion_count.value == kBeOne) [[likely]] {
+    // Final release: clear owner and recursion before releasing lock_count.
+    cs->recursion_count.value = 0;
+    std::atomic_ref<uint32_t>(cs->owning_thread.value).store(0, std::memory_order_relaxed);
+    const int32_t prev = lock_count.fetch_sub(1, std::memory_order_release);
+    CriticalSectionLegacyBarrier();
+    if (prev != 0) [[unlikely]] {
+      // There were waiters - wake one of them.
+      RtlLeaveCriticalSectionWake(cs);
+    }
     return;
   }
 
-  // Not owned - unlock!
-  cs->owning_thread = 0;
-  if (rex::thread::atomic_dec(&cs->lock_count) != -1) {
-    // There were waiters - wake one of them.
-    xeKeSetEvent(reinterpret_cast<X_KEVENT*>(cs.host_address()), 1, 0);
-  }
+  // Recursive release - we still own the lock.
+  --cs->recursion_count;
+  assert_true(cs->recursion_count >= 0);
+  lock_count.fetch_sub(1, std::memory_order_relaxed);
 }
 
 struct X_TIME_FIELDS {
@@ -671,29 +725,34 @@ REX_EXPORT(__imp__RtlInitializeCriticalSection,
            rex::kernel::xboxkrnl::RtlInitializeCriticalSection_entry)
 REX_EXPORT(__imp__RtlInitializeCriticalSectionAndSpinCount,
            rex::kernel::xboxkrnl::RtlInitializeCriticalSectionAndSpinCount_entry)
-// Raw hooks: the current thread comes from the caller's r13 (see
-// CriticalSectionThread).
+// Raw hooks: avoid REX_EXPORT/MappedPtr marshaling overhead and read the
+// calling guest thread directly from r13 in big-endian wire format.
 extern "C" REX_FUNC(__imp__RtlEnterCriticalSection) {
   REX_TRACE_IMPORT_REACH(__imp__RtlEnterCriticalSection);
   using namespace rex::kernel::xboxkrnl;
-  // GuestPtr adds the 0xE0000000 view's host offset (Apple silicon), as
-  // RtlLeaveCriticalSection's translated pointer does: critical sections in
-  // physical memory must be entered and left at the same host address.
-  RtlEnterCriticalSection(rex::memory::GuestPtr<X_RTL_CRITICAL_SECTION*>(base, ctx.r3.u32),
-                          CriticalSectionThread(ctx, base));
+  // GuestPtr adds the 0xE0000000 view's host offset (Apple silicon): critical
+  // sections in physical memory must be entered and left at the same host address.
+  RtlEnterCriticalSectionFast(rex::memory::GuestPtr<X_RTL_CRITICAL_SECTION*>(base, ctx.r3.u32),
+                              CriticalSectionThreadRawBe(ctx, base));
 }
 static rex::ppc::detail::PPCFuncRegistrar _ppc_reg___imp__RtlEnterCriticalSection(
     "__imp__RtlEnterCriticalSection", &__imp__RtlEnterCriticalSection);
 extern "C" REX_FUNC(__imp__RtlTryEnterCriticalSection) {
   REX_TRACE_IMPORT_REACH(__imp__RtlTryEnterCriticalSection);
   using namespace rex::kernel::xboxkrnl;
-  ctx.r3.u64 = RtlTryEnterCriticalSection(
+  ctx.r3.u64 = RtlTryEnterCriticalSectionFast(
       rex::memory::GuestPtr<X_RTL_CRITICAL_SECTION*>(base, ctx.r3.u32),
-      CriticalSectionThread(ctx, base));
+      CriticalSectionThreadRawBe(ctx, base));
 }
 static rex::ppc::detail::PPCFuncRegistrar _ppc_reg___imp__RtlTryEnterCriticalSection(
     "__imp__RtlTryEnterCriticalSection", &__imp__RtlTryEnterCriticalSection);
-REX_EXPORT(__imp__RtlLeaveCriticalSection, rex::kernel::xboxkrnl::RtlLeaveCriticalSection_entry)
+extern "C" REX_FUNC(__imp__RtlLeaveCriticalSection) {
+  REX_TRACE_IMPORT_REACH(__imp__RtlLeaveCriticalSection);
+  using namespace rex::kernel::xboxkrnl;
+  RtlLeaveCriticalSectionFast(rex::memory::GuestPtr<X_RTL_CRITICAL_SECTION*>(base, ctx.r3.u32));
+}
+static rex::ppc::detail::PPCFuncRegistrar _ppc_reg___imp__RtlLeaveCriticalSection(
+    "__imp__RtlLeaveCriticalSection", &__imp__RtlLeaveCriticalSection);
 REX_EXPORT(__imp__RtlTimeToTimeFields, rex::kernel::xboxkrnl::RtlTimeToTimeFields_entry)
 REX_EXPORT(__imp__RtlTimeFieldsToTime, rex::kernel::xboxkrnl::RtlTimeFieldsToTime_entry)
 REX_EXPORT(__imp__RtlComputeCrc32, rex::kernel::xboxkrnl::RtlComputeCrc32_entry)

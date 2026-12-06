@@ -52,6 +52,12 @@ class ImGuiDialog {
   virtual void OnClose() {}
   virtual void OnDraw(ImGuiIO& io) { (void)io; }
 
+ public:
+  // A dialog that takes no input and only shows what changes with the game's frames (an overlay) returns false: while
+  // every dialog does, the drawer paints only when the guest output changes, not continuously. Each continuous repaint
+  // is a present, and on the Switch a present puts the swapchain image's fence wait into the GPU queue the game uses.
+  virtual bool RepaintsContinuously() const { return true; }
+
  private:
   ImGuiDrawer* imgui_drawer_ = nullptr;
   bool has_close_pending_ = false;

@@ -23,6 +23,10 @@
 
 namespace rex::filesystem {
 
+#if defined(__SWITCH__)
+bool TruncateIfOpenSwitchFile(const std::filesystem::path& path, size_t length);
+#endif
+
 HostPathEntry::HostPathEntry(Device* device, Entry* parent, const std::string_view path,
                              const std::filesystem::path& host_path)
     : Entry(device, parent, path), host_path_(host_path) {}
@@ -103,6 +107,13 @@ bool HostPathEntry::Truncate() {
   if (is_read_only() || (attributes_ & kFileAttributeDirectory)) {
     return false;
   }
+#if defined(__SWITCH__)
+  if (TruncateIfOpenSwitchFile(host_path_, 0)) {
+    size_ = 0;
+    allocation_size_ = 0;
+    return true;
+  }
+#endif
   auto file = rex::filesystem::OpenFile(host_path_, "wb");
   if (!file) {
     return false;
@@ -117,7 +128,9 @@ std::unique_ptr<Entry> HostPathEntry::CreateEntryInternal(const std::string_view
                                                           uint32_t attributes) {
   auto full_path = host_path_ / rex::to_path(name);
   if (attributes & kFileAttributeDirectory) {
-    if (!std::filesystem::create_directories(full_path)) {
+    std::error_code ec;
+    if (!std::filesystem::create_directories(full_path, ec) &&
+        !std::filesystem::is_directory(full_path, ec)) {
       return nullptr;
     }
   } else {
@@ -136,14 +149,18 @@ std::unique_ptr<Entry> HostPathEntry::CreateEntryInternal(const std::string_view
 
 bool HostPathEntry::DeleteEntryInternal(Entry* entry) {
   auto full_path = host_path_ / rex::to_path(entry->name());
-  std::error_code ec;  // avoid exception on remove/remove_all failure
+  std::error_code ec;  // avoid exception on status/remove/remove_all failure
   if (entry->attributes() & kFileAttributeDirectory) {
     // Delete entire directory and contents.
     auto removed = std::filesystem::remove_all(full_path, ec);
-    return removed >= 1 && removed != static_cast<std::uintmax_t>(-1);
+    return !ec && removed >= 1 && removed != static_cast<std::uintmax_t>(-1);
   } else {
     // Delete file.
-    return !std::filesystem::is_directory(full_path) && std::filesystem::remove(full_path, ec);
+    const bool is_dir = std::filesystem::is_directory(full_path, ec);
+    if (ec || is_dir) {
+      return false;
+    }
+    return std::filesystem::remove(full_path, ec) && !ec;
   }
 }
 

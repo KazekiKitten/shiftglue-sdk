@@ -782,16 +782,16 @@ u32 XamSessionRefObjByHandle_entry(u32 handle, mapped_u32 obj_ptr) {
 }  // namespace kernel
 }  // namespace rex
 
-REX_EXPORT(__imp__XamUserGetXUID, rex::kernel::xam::XamUserGetXUID_entry)
-REX_EXPORT(__imp__XamUserGetSigninState, rex::kernel::xam::XamUserGetSigninState_entry)
-REX_EXPORT(__imp__XamUserGetSigninInfo, rex::kernel::xam::XamUserGetSigninInfo_entry)
-REX_EXPORT(__imp__XamUserGetName, rex::kernel::xam::XamUserGetName_entry)
+REX_EXPORT_OVERRIDABLE(__imp__XamUserGetXUID, rex::kernel::xam::XamUserGetXUID_entry)
+REX_EXPORT_OVERRIDABLE(__imp__XamUserGetSigninState, rex::kernel::xam::XamUserGetSigninState_entry)
+REX_EXPORT_OVERRIDABLE(__imp__XamUserGetSigninInfo, rex::kernel::xam::XamUserGetSigninInfo_entry)
+REX_EXPORT_OVERRIDABLE(__imp__XamUserGetName, rex::kernel::xam::XamUserGetName_entry)
 REX_EXPORT(__imp__XamUserGetGamerTag, rex::kernel::xam::XamUserGetGamerTag_entry)
 REX_EXPORT(__imp__XamUserReadProfileSettings, rex::kernel::xam::XamUserReadProfileSettings_entry)
 REX_EXPORT(__imp__XamUserReadProfileSettingsEx,
            rex::kernel::xam::XamUserReadProfileSettingsEx_entry)
 REX_EXPORT(__imp__XamUserWriteProfileSettings, rex::kernel::xam::XamUserWriteProfileSettings_entry)
-REX_EXPORT(__imp__XamUserCheckPrivilege, rex::kernel::xam::XamUserCheckPrivilege_entry)
+REX_EXPORT_OVERRIDABLE(__imp__XamUserCheckPrivilege, rex::kernel::xam::XamUserCheckPrivilege_entry)
 REX_EXPORT(__imp__XamUserContentRestrictionGetFlags,
            rex::kernel::xam::XamUserContentRestrictionGetFlags_entry)
 REX_EXPORT(__imp__XamUserContentRestrictionGetRating,
@@ -799,8 +799,10 @@ REX_EXPORT(__imp__XamUserContentRestrictionGetRating,
 REX_EXPORT(__imp__XamUserContentRestrictionCheckAccess,
            rex::kernel::xam::XamUserContentRestrictionCheckAccess_entry)
 REX_EXPORT(__imp__XamUserIsOnlineEnabled, rex::kernel::xam::XamUserIsOnlineEnabled_entry)
-REX_EXPORT(__imp__XamUserGetMembershipTier, rex::kernel::xam::XamUserGetMembershipTier_entry)
-REX_EXPORT(__imp__XamUserAreUsersFriends, rex::kernel::xam::XamUserAreUsersFriends_entry)
+REX_EXPORT_OVERRIDABLE(__imp__XamUserGetMembershipTier,
+                       rex::kernel::xam::XamUserGetMembershipTier_entry)
+REX_EXPORT_OVERRIDABLE(__imp__XamUserAreUsersFriends,
+                       rex::kernel::xam::XamUserAreUsersFriends_entry)
 REX_EXPORT(__imp__XamShowSigninUI, rex::kernel::xam::XamShowSigninUI_entry)
 REX_EXPORT(__imp__XamUserCreateAchievementEnumerator,
            rex::kernel::xam::XamUserCreateAchievementEnumerator_entry)
@@ -821,8 +823,8 @@ REX_EXPORT_STUB(__imp__XamUserGetAge);
 REX_EXPORT_STUB(__imp__XamUserGetAgeGroup);
 REX_EXPORT_STUB(__imp__XamUserGetCachedUserFlags);
 REX_EXPORT_STUB(__imp__XamUserGetDeviceId);
-REX_EXPORT_STUB(__imp__XamUserGetIndexFromXUID);
-REX_EXPORT_STUB(__imp__XamUserGetMembershipTierFromXUID);
+REX_EXPORT_STUB_OVERRIDABLE(__imp__XamUserGetIndexFromXUID);
+REX_EXPORT_STUB_OVERRIDABLE(__imp__XamUserGetMembershipTierFromXUID);
 REX_EXPORT_STUB(__imp__XamUserGetOnlineCountryFromXUID);
 REX_EXPORT_STUB(__imp__XamUserGetOnlineLanguageFromXUID);
 REX_EXPORT_STUB(__imp__XamUserGetOnlineXUIDFromOfflineXUID);

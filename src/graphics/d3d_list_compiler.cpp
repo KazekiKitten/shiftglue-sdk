@@ -45,12 +45,18 @@
 // d3d_shader_cache.cpp.
 
 #include <algorithm>
+#include <cstddef>
 #include <cstring>
 #include <memory>
+#include <type_traits>
 #include <unordered_map>
 #include <vector>
 
 #include <fmt/format.h>
+#include <xxhash.h>
+#if defined(__ARM_FEATURE_CRC32)
+#include <arm_acle.h>
+#endif
 
 #include <rex/cvar.h>
 #include <rex/graphics/command_processor.h>
@@ -58,6 +64,7 @@
 #include <rex/graphics/xenos.h>
 #include <rex/logging.h>
 #include <rex/memory.h>
+#include <rex/perf/counter.h>
 #include <rex/system/d3d_draw.h>
 
 #include "d3d_census_decoder.h"
@@ -75,23 +82,30 @@ REXCVAR_DEFINE_INT32(gpu_d3d_list_compile, -1, "GPU",
 
 REXCVAR_DEFINE_INT32(gpu_d3d_list_watch, -1, "GPU",
                      "D3D_RENDERER_RESEARCH DL-2.1 attempt 2: with gpu_d3d_list_compile, "
-                     "validate a compiled list by a write watch on its pages instead of "
-                     "comparing its words at every run (-1: on with the compiler; 0: compare "
-                     "every run; 1: watch). Read at each swap")
-    .range(-1, 1)
+                     "validate a compiled list (-1: CRC32C content hash = 2; 0: compare header "
+                     "check words every run; 1: legacy page write-watch; 2: ARM64 CRC32C/XXH3 "
+                     "full-buffer content hash, zero page faults). Read at each swap")
+    .range(-1, 2)
     .lifecycle(rex::cvar::Lifecycle::kHotReload);
 REXCVAR_DEFINE_INT32(gpu_d3d_list_host_regs, -1, "GPU",
                      "D3D_RENDERER_RESEARCH DL-2.1 attempt 2: replay the register writes of a "
-                     "watched compiled list from a precomputed plan (host order, split by "
+                     "validated compiled list from a precomputed plan (host order, split by "
                      "register class, repeated values dropped) instead of from its packets "
-                     "(-1: on with the watch; 0: off; 1: on). Not with gpu_record_thread. Read "
-                     "at each swap")
+                     "(-1: on with watch/CRC validation; 0: off; 1: on). Compatible with "
+                     "gpu_record_thread via PacketWriteRegistersHost. Read at each swap")
     .range(-1, 1)
     .lifecycle(rex::cvar::Lifecycle::kHotReload);
+REXCVAR_DEFINE_BOOL(gpu_d3d_list_pack, true, "GPU",
+                    "Pre-pack CRC32C-validated display-list host plans into flat RecordBatch "
+                    "word chunks (kRecordRun/kRecordOne/kRecordLoadShader/kRecordDraw) for "
+                    "single-memcpy Tile-0 replay under gpu_record_thread")
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
+REXCVAR_DECLARE(bool, gpu_record_fused_draw_registers);
 REXCVAR_DECLARE(int32_t, gpu_trace_bins_vblank);
 REXCVAR_DECLARE(bool, gpu_ib_identity_stats);
 REXCVAR_DECLARE(bool, gpu_template_stats);
 REXCVAR_DECLARE(int32_t, gpu_replay_floor_probe);
+REXCVAR_DECLARE(int32_t, gpu_trace_ib_writers);
 
 namespace rex::graphics {
 
@@ -101,6 +115,80 @@ namespace d3d_draw = rex::system::d3d_draw;
 namespace {
 
 uint32_t Swap(uint32_t raw) { return rex::byte_swap(raw); }
+
+// Four-way interleaved hardware CRC32C (64-bit fingerprint) on ARM64, XXH3_64bits elsewhere.
+// Four independent accumulators hide Cortex-A57's 3-cycle crc32cx latency (1/cycle throughput).
+// Covers every dword in [words, words + count) so a matching hash proves neither packet
+// headers, register payloads, draw parameters, nor inline shader microcode changed.
+inline uint64_t HashWordsCrc32c(const uint32_t* words, uint32_t count) {
+  const uint8_t* p = reinterpret_cast<const uint8_t*>(words);
+  const size_t bytes = size_t(count) * sizeof(uint32_t);
+#if defined(__ARM_FEATURE_CRC32)
+  uint32_t a = ~0u;
+  uint32_t b = 0x6A09E667u ^ count;
+  uint32_t c = 0xBB67AE85u ^ count;
+  uint32_t d = 0x3C6EF372u ^ count;
+  size_t k = 0;
+  for (; k + 64 <= bytes; k += 64) {
+    if (k + 256 < bytes) {
+      __builtin_prefetch(p + k + 256);
+    }
+    uint64_t v0, v1, v2, v3, v4, v5, v6, v7;
+    std::memcpy(&v0, p + k + 0, 8);
+    std::memcpy(&v1, p + k + 8, 8);
+    std::memcpy(&v2, p + k + 16, 8);
+    std::memcpy(&v3, p + k + 24, 8);
+    a = __crc32cd(a, v0);
+    b = __crc32cd(b, v1);
+    c = __crc32cd(c, v2);
+    d = __crc32cd(d, v3);
+    std::memcpy(&v4, p + k + 32, 8);
+    std::memcpy(&v5, p + k + 40, 8);
+    std::memcpy(&v6, p + k + 48, 8);
+    std::memcpy(&v7, p + k + 56, 8);
+    a = __crc32cd(a, v4);
+    b = __crc32cd(b, v5);
+    c = __crc32cd(c, v6);
+    d = __crc32cd(d, v7);
+  }
+  if (k + 32 <= bytes) {
+    uint64_t v0, v1, v2, v3;
+    std::memcpy(&v0, p + k + 0, 8);
+    std::memcpy(&v1, p + k + 8, 8);
+    std::memcpy(&v2, p + k + 16, 8);
+    std::memcpy(&v3, p + k + 24, 8);
+    a = __crc32cd(a, v0);
+    b = __crc32cd(b, v1);
+    c = __crc32cd(c, v2);
+    d = __crc32cd(d, v3);
+    k += 32;
+  }
+  if (k + 16 <= bytes) {
+    uint64_t v0, v1;
+    std::memcpy(&v0, p + k, 8);
+    std::memcpy(&v1, p + k + 8, 8);
+    a = __crc32cd(a, v0);
+    b = __crc32cd(b, v1);
+    k += 16;
+  }
+  if (k + 8 <= bytes) {
+    uint64_t v0;
+    std::memcpy(&v0, p + k, 8);
+    c = __crc32cd(c, v0);
+    k += 8;
+  }
+  if (k + 4 <= bytes) {
+    uint32_t w;
+    std::memcpy(&w, p + k, 4);
+    d = __crc32cw(d, w);
+  }
+  a = __crc32cw(a, c);
+  b = __crc32cw(b, d);
+  return (uint64_t(a) << 32) | b;
+#else
+  return XXH3_64bits(p, bytes);
+#endif
+}
 
 constexpr uint32_t kConstantBase[] = {0x4000, 0x4800, 0x4900, 0x4908, 0x2000};
 
@@ -128,7 +216,9 @@ bool CompileList(const uint32_t* words, uint32_t count, List& list) {
   list.draws = 0;
   auto check = [&](uint32_t offset) { list.checks.push_back({offset, words[offset]}); };
   auto op = [&](uint32_t kind, uint32_t offset, uint32_t first, uint32_t n, uint32_t payload,
-                uint32_t packet) { list.ops.push_back(Op{kind, offset, first, n, payload, packet}); };
+                uint32_t packet) {
+    list.ops.push_back(Op{kind, offset, first, n, payload, packet, UINT32_MAX});
+  };
   uint32_t i = 0;
   while (i < count) {
     const uint32_t packet = Swap(words[i]);
@@ -224,7 +314,10 @@ bool CompileList(const uint32_t* words, uint32_t count, List& list) {
             } break;
             case PM4_NOP:
               // A three-word NOP may be a marker.
-              if (n == 3) op(5, i, 0, size, 0, packet);
+              if (n == 3) {
+                check(i + 1);
+                op(5, i, 0, size, 0, packet);
+              }
               break;
             case PM4_INVALIDATE_STATE:
               break;
@@ -310,6 +403,9 @@ void BuildPlan(Compiler& c, typename Compiler::List& list, const uint32_t* words
   new_epoch();
   list.plan.clear();
   list.plan_values.clear();
+  list.plan_draws.clear();
+  list.plan_inline_shaders.clear();
+  list.plan_aux_built = false;
   list.plan.reserve(list.ops.size());
   auto forget = [&](uint32_t first, uint32_t count) {
     for (uint32_t i = 0; i < count && first + i < kRegisters; ++i) c.plan_stamp[first + i] = 0;
@@ -323,7 +419,8 @@ void BuildPlan(Compiler& c, typename Compiler::List& list, const uint32_t* words
     auto flush = [&]() {
       if (!run_count) return;
       list.plan.push_back(Op{D3dListCompiler::kOpHost, source.offset, run_first, run_count,
-                             uint32_t(list.plan_values.size() - run_count), source.packet});
+                             uint32_t(list.plan_values.size() - run_count), source.packet,
+                             UINT32_MAX});
       written += run_count;
       run_count = 0;
     };
@@ -361,6 +458,10 @@ void BuildPlan(Compiler& c, typename Compiler::List& list, const uint32_t* words
         } else {
           emit(op, op.first, words + op.payload, op.count, true);
         }
+        if (op.first <= XE_GPU_REG_PA_SC_WINDOW_OFFSET &&
+            op.first + op.count > XE_GPU_REG_PA_SC_WINDOW_OFFSET) {
+          new_epoch();
+        }
         break;
       case D3dListCompiler::kOpRegsOne:
         if (!op.count) break;
@@ -371,10 +472,23 @@ void BuildPlan(Compiler& c, typename Compiler::List& list, const uint32_t* words
           // Plain state: only the last value lands.
           emit(op, op.first, words + op.payload + op.count - 1, 1, true);
         }
+        if (op.first == XE_GPU_REG_PA_SC_WINDOW_OFFSET) {
+          new_epoch();
+        }
         break;
       case D3dListCompiler::kOpRegsMem:
         list.plan.push_back(op);
         forget(op.first, op.count);
+        if (op.first <= XE_GPU_REG_PA_SC_WINDOW_OFFSET &&
+            op.first + op.count > XE_GPU_REG_PA_SC_WINDOW_OFFSET) {
+          new_epoch();
+        }
+        break;
+      case D3dListCompiler::kOpBin:
+        list.plan.push_back(op);
+        if (op.first == PM4_SET_BIN_SELECT_LO || op.first == PM4_SET_BIN_SELECT_HI) {
+          new_epoch();
+        }
         break;
       case D3dListCompiler::kOpPacket:
         list.plan.push_back(op);
@@ -388,7 +502,66 @@ void BuildPlan(Compiler& c, typename Compiler::List& list, const uint32_t* words
   list.plan_written = written;
   list.plan_elided = elided;
   list.plan_valid = true;
+  list.packed_valid = false;
+  list.packed_attempted = false;
+  list.packed_writes_window_offset = false;
   ++c.stats.plan_builds;
+}
+
+// Pre-decodes a validated display-list draw op (predicated or unpredicated) into a
+// template DrawRecord so replay emits kRecordDraw directly without constructing a
+// RingBuffer or re-swapping/parsing packet words. tiling_pass is filled at replay time.
+template <typename Op, typename DrawRec>
+bool DecodePlanDrawRecord(const Op& op, const uint32_t* words, DrawRec& out) {
+  uint32_t pos = 0;
+  uint32_t rem = op.count;
+  const char* opcode_name = nullptr;
+  if (op.first == PM4_DRAW_INDX) {
+    if (!rem) return false;
+    ++pos;  // viz_query_condition
+    --rem;
+    opcode_name = "PM4_DRAW_INDX";
+  } else if (op.first == PM4_DRAW_INDX_2) {
+    opcode_name = "PM4_DRAW_INDX_2";
+  } else {
+    return false;
+  }
+  if (!rem) return false;
+  reg::VGT_DRAW_INITIATOR vgt_draw_initiator;
+  vgt_draw_initiator.value = Swap(words[op.payload + pos++]);
+  --rem;
+  DrawRec record{};
+  record.packet = op.packet;
+  record.initiator = vgt_draw_initiator.value;
+  record.opcode_name = opcode_name;
+  record.tiling_pass = 0;
+  if (vgt_draw_initiator.source_select == xenos::SourceSelect::kDMA) {
+    if (rem < 2) return false;
+    const uint32_t dma_base = Swap(words[op.payload + pos++]);
+    reg::VGT_DMA_SIZE vgt_dma_size;
+    vgt_dma_size.value = Swap(words[op.payload + pos++]);
+    const uint32_t index_size_bytes =
+        vgt_draw_initiator.index_size == xenos::IndexFormat::kInt16 ? sizeof(uint16_t)
+                                                                    : sizeof(uint32_t);
+    record.is_indexed = 1;
+    record.fused_registers = 3;
+    record.dma_base = dma_base;
+    record.dma_size = vgt_dma_size.value;
+    record.index_buffer_info.guest_base = dma_base & ~(index_size_bytes - 1);
+    record.index_buffer_info.endianness = vgt_dma_size.swap_mode;
+    record.index_buffer_info.format = vgt_draw_initiator.index_size;
+    record.index_buffer_info.length = vgt_dma_size.num_words * index_size_bytes;
+    record.index_buffer_info.count = vgt_draw_initiator.num_indices;
+  } else if (vgt_draw_initiator.source_select == xenos::SourceSelect::kAutoIndex) {
+    record.is_indexed = 0;
+    record.fused_registers = 1;
+    record.index_buffer_info.guest_base = 0;
+    record.index_buffer_info.length = 0;
+  } else {
+    return false;
+  }
+  out = record;
+  return true;
 }
 
 }  // namespace
@@ -402,7 +575,7 @@ bool CommandProcessor::D3dListExecute(uint32_t ptr, uint32_t count) {
     return false;
   }
   const uint64_t key = (uint64_t(ptr) << 32) | count;
-  D3dListCompiler::List& list = c.lists[key];
+  D3dListCompiler::List& list = c.FindOrCreateList(key);
   list.last_swap = c.swaps;
   ++list.runs;
   auto fallback = [&](uint32_t reason) {
@@ -413,11 +586,218 @@ bool CommandProcessor::D3dListExecute(uint32_t ptr, uint32_t count) {
   if (int32_t(list.backoff_until - c.swaps) > 0) return fallback(D3dListCompiler::kBackoff);
   const uint32_t* words = memory_->TranslatePhysical<const uint32_t*>(ptr);
 
-  // Validation. With the page watch, a list whose pages no guest write has
-  // reached since it was last validated is as it was then: no word needs
-  // reading. Otherwise every check word is compared (attempt 1). The
-  // snapshot and the arming come before the words are read, so a write
-  // after this point shows at the next run.
+  const int32_t entry_skip_mode = SkipModeFast();
+  // O(1) later-tile fast path (skip_mode >= 3): a compiled list whose ops are all safe under
+  // mode 3 needs only its header/control check words validated — zero full-buffer CRC32C hash
+  // and zero skippable op loop. Only the compact non-skippable steps (kept registers >= 0x2000,
+  // bin mask updates, rare non-skippable LOAD_ALU_CONSTANT, PM4_WAIT_REG_MEM/PM4_EVENT_WRITE)
+  // and final VS/PS shader loads execute, reading live values directly from `words`.
+  if (d3d_list_mode_ != d3d_draw::kSliceVerify && list.compiled && list.skip3_pure_skippable &&
+      entry_skip_mode >= 3 && !decoder_capture_hook_ && !record_cost_enabled_ && !d3d_draw_open_ &&
+      (decode_regs().values[XE_GPU_REG_RB_MODECONTROL] & 0x7u) != 6u) {
+    ++c.stats.checked;
+    c.stats.check_words += list.checks.size() + list.skip3_guards.size();
+    {
+      const D3dListCompiler::Check* ck = list.checks.data();
+      const size_t n_ck = list.checks.size();
+      uint32_t diff = 0;
+      size_t i = 0;
+      for (; i + 4 <= n_ck; i += 4) {
+        diff |= (words[ck[i].offset] ^ ck[i].raw) |
+                (words[ck[i + 1].offset] ^ ck[i + 1].raw) |
+                (words[ck[i + 2].offset] ^ ck[i + 2].raw) |
+                (words[ck[i + 3].offset] ^ ck[i + 3].raw);
+      }
+      for (; i < n_ck; ++i) {
+        diff |= words[ck[i].offset] ^ ck[i].raw;
+      }
+      if (diff != 0) [[unlikely]] {
+        list.compiled = false;
+        list.skip3_pure_skippable = false;
+        list.skip3_steps.clear();
+        list.skip3_guards.clear();
+        list.watched = false;
+        list.plan_valid = false;
+        list.plan_aux_built = false;
+        list.packed_valid = false;
+        list.packed_attempted = false;
+        list.packed_writes_window_offset = false;
+        list.has_content_hash = false;
+        if (++list.changes >= D3dListCompiler::kVolatileChanges) {
+          list.backoff_until = c.swaps + D3dListCompiler::kBackoffSwaps;
+        }
+        return fallback(D3dListCompiler::kChanged);
+      }
+    }
+    bool skip3_ok = true;
+    uint32_t guard_fail_kind = 0;
+    uint64_t sim_bin_mask = bin_mask_;
+    const uint64_t sel = bin_select_;
+    using Guard = D3dListCompiler::List::Skip3Guard;
+    for (const Guard& g : list.skip3_guards) {
+      if (g.kind >= Guard::kBinMaskLo) {
+        const uint64_t v = Swap(words[g.offset_or_addr]);
+        if (g.kind == Guard::kBinMaskLo) {
+          sim_bin_mask = (sim_bin_mask & 0xFFFFFFFF00000000ull) | v;
+        } else if (g.kind == Guard::kBinMaskHi) {
+          sim_bin_mask = (sim_bin_mask & 0xFFFFFFFFull) | (v << 32);
+        } else {
+          sim_bin_mask = (v << 32) | Swap(words[g.offset_or_addr + 1]);
+        }
+        continue;
+      }
+      // Under entry_skip_mode >= 3, TilingPassOfSelect() > 0, so PredicatedOut is !(sim_bin_mask & bin_select_).
+      if (g.predicated && (sim_bin_mask & sel) == 0) {
+        continue;
+      }
+      switch (g.kind) {
+        case Guard::kWinYNonZero:
+          if (((Swap(words[g.offset_or_addr]) >> 16) & 0x7FFFu) == 0) skip3_ok = false;
+          break;
+        case Guard::kRbNotCopy:
+          if ((Swap(words[g.offset_or_addr]) & 0x7u) == 6u) skip3_ok = false;
+          break;
+        case Guard::kMemWinYNonZero: {
+          const uint32_t* p = memory_->TranslatePhysical<const uint32_t*>(g.offset_or_addr);
+          if (((Swap(*p) >> 16) & 0x7FFFu) == 0) skip3_ok = false;
+        } break;
+        case Guard::kMemRbNotCopy: {
+          const uint32_t* p = memory_->TranslatePhysical<const uint32_t*>(g.offset_or_addr);
+          if ((Swap(*p) & 0x7u) == 6u) skip3_ok = false;
+        } break;
+        default:
+          break;
+      }
+      if (!skip3_ok) {
+        guard_fail_kind = uint32_t(g.kind);
+        break;
+      }
+    }
+    if (!skip3_ok) {
+      // Per-run fallback only: a guest fixup may set window_y == 0 or RB_MODECONTROL == kCopy on
+      // one invocation while later-tile runs remain skip3-safe. Keep skip3_pure_skippable intact.
+      ++c.stats.skip3_guard_fallbacks;
+      if (guard_fail_kind < 4) ++c.stats.skip3_guard_hits[guard_fail_kind];
+    } else {
+      ++c.stats.replayed;
+      ++c.stats.skip3_fast_runs;
+      c.stats.ops += list.ops.size();
+      c.stats.draws += list.draws;
+      if (list.draws) {
+        const int32_t pass = TilingPassOfSelect();
+        const uint32_t tile = pass < 0 ? 0 : (pass == 0 ? 1 : 2);
+        c.stats.tile_draws[tile] += list.draws;
+        untile_skipped_draws_ += list.draws;
+        c.stats.tile_untile_skipped[tile] += list.draws;
+      }
+      using Step = D3dListCompiler::List::Skip3Step;
+      for (const Step& step : list.skip3_steps) {
+        switch (step.kind) {
+          case Step::kRegLive: {
+            if (step.predicated && PredicatedOut(1u, step.opcode)) break;
+            const uint32_t val = Swap(words[step.word_or_addr]);
+            if (step.reg_or_first >= 0x2000 &&
+                step.reg_or_first != XE_GPU_REG_VGT_EVENT_INITIATOR) {
+              PacketWriteRegistersHost(step.reg_or_first, &val, 1);
+            } else {
+              PacketWriteRegister(step.reg_or_first, val);
+            }
+          } break;
+          case Step::kBinMask: {
+            const uint64_t value = Swap(words[step.word_or_addr]);
+            if (step.reg_or_first == PM4_SET_BIN_MASK_LO) {
+              bin_mask_ = (bin_mask_ & 0xFFFFFFFF00000000ull) | value;
+            } else if (step.reg_or_first == PM4_SET_BIN_MASK_HI) {
+              bin_mask_ = (bin_mask_ & 0xFFFFFFFFull) | (value << 32);
+            } else {  // PM4_SET_BIN_MASK
+              bin_mask_ = (value << 32) | Swap(words[step.word_or_addr + 1]);
+            }
+          } break;
+          case Step::kRegsMem: {
+            if (step.predicated && PredicatedOut(1u, step.opcode)) break;
+            const uint32_t* src = memory_->TranslatePhysical<const uint32_t*>(step.word_or_addr);
+            PacketWriteRegistersFromMem(step.reg_or_first, src, step.count_or_pkt);
+          } break;
+          case Step::kEventWrite:
+            PacketWriteRegister(XE_GPU_REG_VGT_EVENT_INITIATOR,
+                                Swap(words[step.word_or_addr]) & 0x3Fu);
+            break;
+          case Step::kWaitRegMem: {
+            if (!ExecuteWaitRegMemInline(words + step.word_or_addr + 1)) {
+              ++c.stats.generic_ops;
+              ++c.generic[D3dListCompiler::GenericKey(step.count_or_pkt)];
+              memory::RingBuffer reader(
+                  reinterpret_cast<uint8_t*>(const_cast<uint32_t*>(words + step.word_or_addr)),
+                  6 * sizeof(uint32_t));
+              reader.set_write_offset(6 * sizeof(uint32_t));
+              if (!ExecutePacket(&reader)) {
+                REXGPU_ERROR("**** INDIRECT RINGBUFFER: Failed to execute skip3 wait packet.");
+                return true;
+              }
+            }
+          } break;
+          case Step::kPacket: {
+            ++c.stats.generic_ops;
+            ++c.generic[D3dListCompiler::GenericKey(step.count_or_pkt)];
+            const uint32_t size = 2 + ((step.count_or_pkt >> 16) & 0x3FFF);
+            memory::RingBuffer reader(
+                reinterpret_cast<uint8_t*>(const_cast<uint32_t*>(words + step.word_or_addr)),
+                size * sizeof(uint32_t));
+            reader.set_write_offset(size * sizeof(uint32_t));
+            if (!ExecutePacket(&reader)) {
+              REXGPU_ERROR("**** INDIRECT RINGBUFFER: Failed to execute skip3 packet.");
+              return true;
+            }
+          } break;
+        }
+      }
+    auto apply_skip3_shader = [&](uint32_t op_idx) {
+      const Op& sop = list.ops[op_idx];
+      const auto shader_type = xenos::ShaderType(sop.first);
+      if (sop.kind == D3dListCompiler::kOpShaderGuest) {
+        if (!record_split_ || SupportsDecoderShaderIdentity()) {
+          const bool is_ps = shader_type == xenos::ShaderType::kPixel;
+          d3d_skipped_load_[is_ps] = {
+              true, shader_type, sop.payload,
+              memory_->TranslatePhysical<uint32_t*>(sop.payload), sop.count};
+          ++d3d_skipped_load_seq_[is_ps];
+          d3d_skipped_loads_pending_ = true;
+        } else {
+          LoadGuestShader(shader_type, sop.payload, sop.count);
+        }
+      } else {
+        const uint32_t* ucode = words + sop.payload;
+        LoadInlineShader(shader_type, uint32_t(uintptr_t(ucode)), ucode, sop.count);
+        d3d_skipped_loads_pending_ = d3d_skipped_load_[0].valid || d3d_skipped_load_[1].valid;
+      }
+    };
+    const uint32_t vs_idx = list.skip3_last_vs_op;
+    const uint32_t ps_idx = list.skip3_last_ps_op;
+    if (vs_idx != UINT32_MAX && ps_idx != UINT32_MAX) {
+      if (vs_idx < ps_idx) {
+        apply_skip3_shader(vs_idx);
+        apply_skip3_shader(ps_idx);
+      } else {
+        apply_skip3_shader(ps_idx);
+        apply_skip3_shader(vs_idx);
+      }
+    } else if (vs_idx != UINT32_MAX) {
+      apply_skip3_shader(vs_idx);
+    } else if (ps_idx != UINT32_MAX) {
+      apply_skip3_shader(ps_idx);
+    }
+    return true;
+    }
+  }
+
+  // Validation:
+  // - CRC32C content hash (d3d_list_crc_watch_, default): hashes all dwords in [words, words+count)
+  //   with two-way interleaved ARM64 __crc32cd (XXH3_64bits elsewhere), zero page faults, safe with
+  //   gpu_record_thread. Matching hash proves both structure and payloads are unchanged -> host plan!
+  // - Legacy page watch (d3d_list_watch_): page write-watch (opt-in via gpu_d3d_list_watch = 1).
+  // - Check-words only (watch = 0 or volatile-dirty list): compares header/control words only.
+  const bool crc_watchable =
+      d3d_list_crc_watch_ && int32_t(list.watch_off_until - c.swaps) <= 0;
   const bool watchable =
       d3d_list_watch_ && int32_t(list.watch_off_until - c.swaps) <= 0;
   auto snapshot_and_arm = [&]() {
@@ -433,8 +813,30 @@ bool CommandProcessor::D3dListExecute(uint32_t ptr, uint32_t count) {
     watch.Arm(list.page_first, list.page_count);
   };
   bool clean = false;
+  list.hash_clean = false;
   if (list.compiled) {
-    if (list.watched && d3d_list_watch_) {
+    if (crc_watchable && list.has_content_hash) {
+      const uint64_t hash = HashWordsCrc32c(words, count);
+      if (hash == list.content_hash) {
+        clean = true;
+        list.hash_clean = true;
+      } else {
+        ++c.stats.dirty;
+        list.plan_valid = false;
+        list.plan_aux_built = false;
+        list.packed_valid = false;
+        list.packed_attempted = false;
+        if (++list.dirty >= D3dListCompiler::kVolatileDirty) {
+          // Payload patched repeatedly: stop full-buffer hashing and use check words only.
+          list.watch_off_until = c.swaps + D3dListCompiler::kWatchOffSwaps;
+          list.has_content_hash = false;
+          ++c.stats.watch_off;
+        } else {
+          // Record the new content hash; if it stabilizes on the next run, plan rebuilds then.
+          list.content_hash = hash;
+        }
+      }
+    } else if (list.watched && d3d_list_watch_) {
       clean = true;
       for (uint32_t i = 0; i < list.page_count; ++i) {
         if (d3d_page_watch_->Gen(list.page_first + i) != list.page_gens[i]) {
@@ -471,6 +873,10 @@ bool CommandProcessor::D3dListExecute(uint32_t ptr, uint32_t count) {
     } else {
       list.watched = false;
       list.plan_valid = false;
+      list.plan_aux_built = false;
+      list.packed_valid = false;
+      list.packed_attempted = false;
+      list.packed_writes_window_offset = false;
       const bool rewatch = watchable && int32_t(list.watch_off_until - c.swaps) <= 0;
       if (rewatch) snapshot_and_arm();
       ++c.stats.checked;
@@ -479,6 +885,10 @@ bool CommandProcessor::D3dListExecute(uint32_t ptr, uint32_t count) {
         if (words[check.offset] != check.raw) {
           // Another write changed the structure: decode, recompile next run.
           list.compiled = false;
+          list.skip3_pure_skippable = false;
+          list.skip3_steps.clear();
+          list.skip3_guards.clear();
+          list.has_content_hash = false;
           if (++list.changes >= D3dListCompiler::kVolatileChanges) {
             list.backoff_until = c.swaps + D3dListCompiler::kBackoffSwaps;
           }
@@ -486,12 +896,27 @@ bool CommandProcessor::D3dListExecute(uint32_t ptr, uint32_t count) {
         }
       }
       list.watched = rewatch;
+      if (d3d_list_crc_watch_ && !list.has_content_hash &&
+          int32_t(list.watch_off_until - c.swaps) <= 0) {
+        list.content_hash = HashWordsCrc32c(words, count);
+        list.has_content_hash = true;
+      }
     }
   } else {
     if (list.runs < 2) return fallback(D3dListCompiler::kFirstRun);
     if (list.uncompilable) return fallback(D3dListCompiler::kUncompilable);
     list.watched = false;
     list.plan_valid = false;
+    list.plan_aux_built = false;
+    list.packed_valid = false;
+    list.packed_attempted = false;
+    list.packed_writes_window_offset = false;
+    list.has_content_hash = false;
+    list.skip3_pure_skippable = false;
+    list.skip3_steps.clear();
+    list.skip3_guards.clear();
+    list.skip3_last_vs_op = UINT32_MAX;
+    list.skip3_last_ps_op = UINT32_MAX;
     if (watchable) snapshot_and_arm();
     ++c.stats.compiles;
     if (!CompileList<D3dListCompiler::List, Op>(words, count, list)) {
@@ -502,9 +927,280 @@ bool CommandProcessor::D3dListExecute(uint32_t ptr, uint32_t count) {
     }
     list.compiled = true;
     list.watched = watchable;
+    bool pure_skip3 = true;
+    uint32_t skip3_abort_reason = 5;
+    Op skip3_abort_op{};
+    uint32_t last_vs_op = UINT32_MAX;
+    uint32_t last_ps_op = UINT32_MAX;
+    constexpr size_t kMaxSkip3Steps = 512;
+    using Step = D3dListCompiler::List::Skip3Step;
+    using Guard = D3dListCompiler::List::Skip3Guard;
+    std::vector<Step> steps;
+    std::vector<Guard> skip3_guards;
+    size_t dedup_floor = 0;
+    auto record_kept_reg = [&](uint32_t reg, uint32_t word_offset, bool pred,
+                               uint8_t opcode) -> bool {
+      if (reg >= RegisterFile::kRegisterCount) {
+        skip3_abort_reason = 0;
+        return false;
+      }
+      if (reg == XE_GPU_REG_PA_SC_WINDOW_OFFSET) {
+        skip3_guards.push_back({Guard::kWinYNonZero, uint8_t(pred ? 1u : 0u), word_offset});
+      } else if (reg == XE_GPU_REG_RB_MODECONTROL) {
+        skip3_guards.push_back({Guard::kRbNotCopy, uint8_t(pred ? 1u : 0u), word_offset});
+      }
+      const bool side_effect = (reg < 0x2000 || reg == XE_GPU_REG_VGT_EVENT_INITIATOR);
+      if (!pred && !side_effect) {
+        for (size_t k = dedup_floor; k < steps.size(); ++k) {
+          if (steps[k].kind == Step::kRegLive && !steps[k].predicated &&
+              steps[k].reg_or_first == reg) {
+            steps[k].word_or_addr = word_offset;
+            return true;
+          }
+        }
+      }
+      if (steps.size() >= kMaxSkip3Steps) {
+        skip3_abort_reason = 2;
+        return false;
+      }
+      Step st{};
+      st.kind = Step::kRegLive;
+      st.predicated = pred ? 1u : 0u;
+      st.opcode = opcode;
+      st.reg_or_first = reg;
+      st.word_or_addr = word_offset;
+      steps.push_back(st);
+      if (pred || side_effect) dedup_floor = steps.size();
+      return true;
+    };
+    for (uint32_t idx = 0; idx < list.ops.size(); ++idx) {
+      const Op& sop = list.ops[idx];
+      switch (sop.kind) {
+        case D3dListCompiler::kOpRegs:
+          if (sop.count && !D3dCensusSkippableRange(sop.first, sop.count, 3)) {
+            const bool pred = D3dListCompiler::Predicated(sop.packet);
+            const uint8_t opc = uint8_t((sop.packet >> 8) & 0x7F);
+            for (uint32_t i = 0; i < sop.count; ++i) {
+              const uint32_t reg = sop.first + i;
+              if (D3dCensusSkippableRange(reg, 1, 3)) continue;
+              if (!record_kept_reg(reg, sop.payload + i, pred, opc)) {
+                pure_skip3 = false;
+                break;
+              }
+            }
+          }
+          break;
+        case D3dListCompiler::kOpRegsMem:
+          if (sop.count && !D3dCensusSkippableRange(sop.first, sop.count, 3)) {
+            if (steps.size() >= kMaxSkip3Steps) {
+              skip3_abort_reason = 2;
+              pure_skip3 = false;
+            } else if (sop.first < 0x2000 ||
+                       uint64_t(sop.first) + sop.count > RegisterFile::kRegisterCount) {
+              skip3_abort_reason = 0;
+              pure_skip3 = false;
+            } else {
+              const uint8_t pred_mem = D3dListCompiler::Predicated(sop.packet) ? 1u : 0u;
+              if (sop.first <= XE_GPU_REG_PA_SC_WINDOW_OFFSET &&
+                  sop.first + sop.count > XE_GPU_REG_PA_SC_WINDOW_OFFSET) {
+                skip3_guards.push_back(
+                    {Guard::kMemWinYNonZero, pred_mem,
+                     sop.payload + (XE_GPU_REG_PA_SC_WINDOW_OFFSET - sop.first) * 4u});
+              }
+              if (sop.first <= XE_GPU_REG_RB_MODECONTROL &&
+                  sop.first + sop.count > XE_GPU_REG_RB_MODECONTROL) {
+                skip3_guards.push_back(
+                    {Guard::kMemRbNotCopy, pred_mem,
+                     sop.payload + (XE_GPU_REG_RB_MODECONTROL - sop.first) * 4u});
+              }
+              Step st{};
+              st.kind = Step::kRegsMem;
+              st.predicated = pred_mem;
+              st.opcode = uint8_t((sop.packet >> 8) & 0x7F);
+              st.reg_or_first = sop.first;
+              st.word_or_addr = sop.payload;
+              st.count_or_pkt = sop.count;
+              steps.push_back(st);
+              dedup_floor = steps.size();
+            }
+          }
+          break;
+        case D3dListCompiler::kOpRegsOne:
+          if (sop.count && !D3dCensusSkippableRange(sop.first, 1, 3)) {
+            const bool pred = D3dListCompiler::Predicated(sop.packet);
+            const uint8_t opc = uint8_t((sop.packet >> 8) & 0x7F);
+            const bool all_writes = (sop.first < 0x2000 ||
+                                     sop.first == XE_GPU_REG_VGT_EVENT_INITIATOR ||
+                                     sop.first == XE_GPU_REG_PA_SC_WINDOW_OFFSET ||
+                                     sop.first == XE_GPU_REG_RB_MODECONTROL);
+            if (all_writes) {
+              for (uint32_t i = 0; i < sop.count; ++i) {
+                if (!record_kept_reg(sop.first, sop.payload + i, pred, opc)) {
+                  pure_skip3 = false;
+                  break;
+                }
+              }
+            } else if (!record_kept_reg(sop.first, sop.payload + sop.count - 1, pred, opc)) {
+              pure_skip3 = false;
+            }
+          }
+          break;
+        case D3dListCompiler::kOpBin:
+          if (sop.first == PM4_SET_BIN_MASK_LO || sop.first == PM4_SET_BIN_MASK_HI ||
+              sop.first == PM4_SET_BIN_MASK) {
+            if (steps.size() >= kMaxSkip3Steps) {
+              skip3_abort_reason = 2;
+              pure_skip3 = false;
+            } else {
+              const Guard::Kind gk = sop.first == PM4_SET_BIN_MASK_LO
+                                         ? Guard::kBinMaskLo
+                                         : (sop.first == PM4_SET_BIN_MASK_HI ? Guard::kBinMaskHi
+                                                                             : Guard::kBinMaskFull);
+              skip3_guards.push_back({gk, 0, sop.payload});
+              Step st{};
+              st.kind = Step::kBinMask;
+              st.reg_or_first = sop.first;
+              st.word_or_addr = sop.payload;
+              steps.push_back(st);
+              dedup_floor = steps.size();
+            }
+          } else {
+            // PM4_SET_BIN_SELECT_LO/HI can change SkipModeFast().
+            skip3_abort_reason = 3;
+            pure_skip3 = false;
+          }
+          break;
+        case D3dListCompiler::kOpDraw:
+          break;
+        case D3dListCompiler::kOpShaderGuest:
+        case D3dListCompiler::kOpShaderInline:
+          if (sop.first == uint32_t(xenos::ShaderType::kVertex)) {
+            last_vs_op = idx;
+          } else if (sop.first == uint32_t(xenos::ShaderType::kPixel)) {
+            last_ps_op = idx;
+          } else {
+            skip3_abort_reason = 5;
+            pure_skip3 = false;
+          }
+          break;
+        case D3dListCompiler::kOpPacket: {
+          if ((sop.packet >> 30) != 3) {
+            skip3_abort_reason = 4;
+            pure_skip3 = false;
+            break;
+          }
+          const uint32_t opc = (sop.packet >> 8) & 0x7F;
+          const uint32_t pkt_cnt = ((sop.packet >> 16) & 0x3FFF) + 1;
+          const bool pkt_pred = (sop.packet & 1) != 0;
+          if (opc == PM4_NOP) {
+            if (sop.count == 4 && sop.offset + 1 < count) {
+              const uint32_t magic = Swap(words[sop.offset + 1]);
+              if (magic == system::d3d_draw::kMarkerMagic ||
+                  magic == system::d3d_draw::kReplaceMagic) {
+                skip3_abort_reason = 4;
+                pure_skip3 = false;
+              }
+            }
+          } else if (opc == PM4_EVENT_WRITE && !pkt_pred && pkt_cnt == 1) {
+            if (steps.size() >= kMaxSkip3Steps) {
+              skip3_abort_reason = 2;
+              pure_skip3 = false;
+            } else {
+              Step st{};
+              st.kind = Step::kEventWrite;
+              st.word_or_addr = sop.offset + 1;
+              steps.push_back(st);
+              dedup_floor = steps.size();
+            }
+          } else if (opc == PM4_WAIT_REG_MEM && !pkt_pred && pkt_cnt == 5) {
+            if (steps.size() >= kMaxSkip3Steps) {
+              skip3_abort_reason = 2;
+              pure_skip3 = false;
+            } else {
+              Step st{};
+              st.kind = Step::kWaitRegMem;
+              st.word_or_addr = sop.offset;
+              st.count_or_pkt = sop.packet;
+              steps.push_back(st);
+              dedup_floor = steps.size();
+            }
+          } else if (opc == PM4_WAIT_REG_MEM || opc == PM4_EVENT_WRITE) {
+            if (steps.size() >= kMaxSkip3Steps) {
+              skip3_abort_reason = 2;
+              pure_skip3 = false;
+            } else {
+              Step st{};
+              st.kind = Step::kPacket;
+              st.word_or_addr = sop.offset;
+              st.count_or_pkt = sop.packet;
+              steps.push_back(st);
+              dedup_floor = steps.size();
+            }
+          } else {
+            skip3_abort_reason = 4;
+            pure_skip3 = false;
+          }
+        } break;
+        default:
+          skip3_abort_reason = 5;
+          pure_skip3 = false;
+          break;
+      }
+      if (!pure_skip3) {
+        skip3_abort_op = sop;
+        break;
+      }
+    }
+    list.skip3_pure_skippable = pure_skip3;
+    if (pure_skip3) {
+      // Prune bin-mask simulation entries that have no subsequent predicated guard.
+      size_t last_pred_guard = 0;
+      bool any_pred_guard = false;
+      for (size_t i = 0; i < skip3_guards.size(); ++i) {
+        if (skip3_guards[i].kind < Guard::kBinMaskLo && skip3_guards[i].predicated) {
+          any_pred_guard = true;
+          last_pred_guard = i;
+        }
+      }
+      if (!any_pred_guard) {
+        std::erase_if(skip3_guards, [](const Guard& g) { return g.kind >= Guard::kBinMaskLo; });
+      } else {
+        std::vector<Guard> compacted;
+        compacted.reserve(skip3_guards.size());
+        for (size_t i = 0; i < skip3_guards.size(); ++i) {
+          if (skip3_guards[i].kind >= Guard::kBinMaskLo && i > last_pred_guard) continue;
+          compacted.push_back(skip3_guards[i]);
+        }
+        skip3_guards = std::move(compacted);
+      }
+      list.skip3_steps = std::move(steps);
+      list.skip3_guards = std::move(skip3_guards);
+      list.skip3_last_vs_op = last_vs_op;
+      list.skip3_last_ps_op = last_ps_op;
+    } else {
+      ++c.stats.skip3_aborts[skip3_abort_reason];
+      if (c.skip3_abort_logs < 8) {
+        ++c.skip3_abort_logs;
+        REXGPU_INFO(
+            "DL-2.1 skip3 abort #{}: list {:08X}+{} reason {} op(kind={}, first={:04X}, count={}, "
+            "pkt={:08X})",
+            c.skip3_abort_logs, ptr, count, skip3_abort_reason, skip3_abort_op.kind,
+            skip3_abort_op.first, skip3_abort_op.count, skip3_abort_op.packet);
+      }
+      list.skip3_steps.clear();
+      list.skip3_guards.clear();
+      list.skip3_last_vs_op = UINT32_MAX;
+      list.skip3_last_ps_op = UINT32_MAX;
+    }
+    if (crc_watchable) {
+      list.content_hash = HashWordsCrc32c(words, count);
+      list.has_content_hash = true;
+      list.hash_clean = true;
+    }
   }
-  // The host plan holds the values as validated, so only while watched.
-  const bool use_plan = d3d_list_host_regs_ && list.watched && !record_split_;
+  // The host plan holds pre-swapped values as validated (by CRC32C content hash or page watch).
+  // Compatible with both record_split_ (via PacketWriteRegistersHost) and single-threaded mode.
+  const bool use_plan = d3d_list_host_regs_ && (list.hash_clean || list.watched);
   if (use_plan && !list.plan_valid) BuildPlan(c, list, words);
   const std::vector<Op>& ops = use_plan ? list.plan : list.ops;
   const uint32_t* plan_values = list.plan_values.data();
@@ -623,40 +1319,620 @@ bool CommandProcessor::D3dListExecute(uint32_t ptr, uint32_t count) {
     ++c.stats.plan_runs;
     c.stats.plan_registers += list.plan_written;
     c.stats.plan_elided += list.plan_elided;
+    if (record_split_ && !list.plan_aux_built) {
+      list.plan_draws.clear();
+      list.plan_inline_shaders.clear();
+      for (Op& pop : list.plan) {
+        pop.aux = UINT32_MAX;
+        if (pop.kind == D3dListCompiler::kOpDraw) {
+          DrawRecord rec{};
+          if (DecodePlanDrawRecord(pop, words, rec)) {
+            pop.aux = uint32_t(list.plan_draws.size());
+            list.plan_draws.push_back(rec);
+          }
+        } else if (pop.kind == D3dListCompiler::kOpShaderInline) {
+          const uint32_t* ucode = words + pop.payload;
+          Shader* shader = IdentifyShaderOnDecoder(xenos::ShaderType(pop.first),
+                                                   uint32_t(uintptr_t(ucode)), ucode, pop.count);
+          if (shader) {
+            pop.aux = uint32_t(list.plan_inline_shaders.size());
+            list.plan_inline_shaders.push_back(shader);
+          }
+        }
+      }
+      list.plan_aux_built = true;
+    }
   }
-  for (size_t index = 0; index < ops.size(); ++index) {
-    const Op& op = ops[index];
+  int32_t skip_mode = entry_skip_mode;
+  const bool use_fast_regs =
+      record_split_ && elide_unchanged_registers_ && !decoder_capture_hook_ && !record_cost_enabled_;
+  const bool use_fast_draw =
+      use_plan && record_split_ && d3d_list_fused_draw_ &&
+      !decoder_capture_hook_ && !record_cost_enabled_ && !d3d_draw_open_ &&
+      !d3d_census_decoder::Active();
+  const bool use_fast_inline_shader =
+      use_plan && record_split_ && !decoder_capture_hook_ && !record_cost_enabled_;
+
+  if (use_plan && record_split_ && skip_mode == 0 && d3d_list_pack_ &&
+      d3d_list_fused_draw_ && !decoder_capture_hook_ &&
+      !record_cost_enabled_ && !d3d_draw_open_ &&
+      !d3d_census_decoder::Active()) {
+    static_assert(std::is_trivially_copyable_v<DrawRecord>);
+    if (!list.packed_attempted) {
+      list.packed_attempted = true;
+      list.packed_valid = false;
+      list.packed_writes_window_offset = false;
+      list.packed_words.clear();
+      list.packed_chunks.clear();
+      list.packed_draw_word_offsets.clear();
+      list.packed_end_regs.clear();
+      const int32_t build_tiling_pass = TilingPassOfSelect();
+      constexpr uint32_t kRegisters = RegisterFile::kRegisterCount;
+      if (!c.plan_stamp) {
+        c.plan_stamp.reset(new uint32_t[kRegisters]());
+        c.plan_known.reset(new uint32_t[kRegisters]);
+      }
+      auto advance_epoch = [&]() {
+        if (++c.plan_epoch == 0) {
+          std::memset(c.plan_stamp.get(), 0, kRegisters * sizeof(uint32_t));
+          c.plan_epoch = 1;
+        }
+      };
+      advance_epoch();
+      std::vector<uint32_t> touched_regs;
+      touched_regs.reserve(64);
+      auto touch_end_reg = [&](uint32_t reg_idx, uint32_t reg_val) {
+        if (reg_idx >= kRegisters) return;
+        if (c.plan_stamp[reg_idx] != c.plan_epoch) {
+          c.plan_stamp[reg_idx] = c.plan_epoch;
+          touched_regs.push_back(reg_idx);
+        }
+        c.plan_known[reg_idx] = reg_val;
+      };
+      using Chunk = D3dListCompiler::List::PackedChunk;
+      bool chunk_open = false;
+      bool pack_aborted = false;
+      bool writes_window_offset = false;
+      uint32_t pack_abort_reason = 5;
+      Op pack_abort_op{};
+      Chunk cur_chunk{};
+      uint32_t words_chunk_count = 0;
+      auto flush_words_chunk = [&]() {
+        if (!chunk_open) return;
+        cur_chunk.word_count = uint32_t(list.packed_words.size()) - cur_chunk.word_offset;
+        if (cur_chunk.word_count) {
+          cur_chunk.tiling_offset_end = uint32_t(list.packed_draw_word_offsets.size());
+          cur_chunk.end_reg_begin = uint32_t(list.packed_end_regs.size());
+          for (uint32_t reg_idx : touched_regs) {
+            list.packed_end_regs.push_back({reg_idx, c.plan_known[reg_idx]});
+          }
+          cur_chunk.end_reg_end = uint32_t(list.packed_end_regs.size());
+          list.packed_chunks.push_back(cur_chunk);
+          ++words_chunk_count;
+        }
+        touched_regs.clear();
+        advance_epoch();
+        chunk_open = false;
+      };
+      auto ensure_words_chunk = [&]() {
+        if (!chunk_open) {
+          cur_chunk = Chunk{};
+          cur_chunk.kind = Chunk::kWords;
+          cur_chunk.word_offset = uint32_t(list.packed_words.size());
+          cur_chunk.tiling_offset_begin = uint32_t(list.packed_draw_word_offsets.size());
+          chunk_open = true;
+        }
+      };
+      auto touches_window_offset = [](uint32_t first, uint32_t cnt) -> bool {
+        return cnt && first <= XE_GPU_REG_PA_SC_WINDOW_OFFSET &&
+               uint64_t(first) + cnt > XE_GPU_REG_PA_SC_WINDOW_OFFSET;
+      };
+      uint32_t total_draws = 0;
+      for (uint32_t op_idx = 0; op_idx < ops.size() && !pack_aborted; ++op_idx) {
+        const Op& op = ops[op_idx];
+        switch (op.kind) {
+          case D3dListCompiler::kOpHost: {
+            if (!op.count) break;
+            if (touches_window_offset(op.first, op.count)) {
+              writes_window_offset = true;
+            }
+            // Float constants (0x4000..0x47FF), side-effect registers (< 0x2000), and extended
+            // registers go through PacketWriteRegistersHost so elide_unchanged_registers_ and
+            // side effects are preserved without aborting packing. PA_SC_WINDOW_OFFSET,
+            // VGT_EVENT_INITIATOR, and VGT_DRAW_INITIATOR have no write side effects and pack
+            // directly into kWords (gated by !writes_window_offset || current_pass <= 0).
+            const bool use_host_chunk =
+                op.first < 0x2000 || uint64_t(op.first) + op.count > kRegisters ||
+                (op.first <= XE_GPU_REG_SHADER_CONSTANT_511_W &&
+                 uint64_t(op.first) + op.count > XE_GPU_REG_SHADER_CONSTANT_000_X);
+            if (use_host_chunk) {
+              flush_words_chunk();
+              Chunk fc{};
+              fc.kind = Chunk::kFloatConst;
+              fc.guest_addr = op.first;
+              fc.dword_count = op.count;
+              fc.word_offset = op.payload;
+              list.packed_chunks.push_back(fc);
+              break;
+            }
+            const uint32_t* vals = plan_values + op.payload;
+            for (uint32_t i = 0; i < op.count; ++i) {
+              touch_end_reg(op.first + i, vals[i]);
+            }
+            ensure_words_chunk();
+            if (op.count == 1) {
+              list.packed_words.push_back(kRecordOne);
+              list.packed_words.push_back(op.first);
+              list.packed_words.push_back(vals[0]);
+            } else {
+              list.packed_words.push_back(kRecordRun);
+              list.packed_words.push_back(op.first);
+              list.packed_words.push_back(op.count);
+              list.packed_words.insert(list.packed_words.end(), vals, vals + op.count);
+            }
+            if (list.packed_words.size() - cur_chunk.word_offset >= 32768) {
+              flush_words_chunk();
+            }
+          } break;
+          case D3dListCompiler::kOpRegs: {
+            if (!op.count) break;
+            if (touches_window_offset(op.first, op.count)) {
+              writes_window_offset = true;
+            }
+            flush_words_chunk();
+            Chunk rc{};
+            rc.kind = Chunk::kPredRegs;
+            rc.guest_addr = op.first;
+            rc.dword_count = op.count;
+            rc.word_offset = op.payload;
+            rc.plan_op_index = op.packet;
+            list.packed_chunks.push_back(rc);
+          } break;
+          case D3dListCompiler::kOpRegsMem: {
+            if (!op.count) break;
+            if (touches_window_offset(op.first, op.count)) {
+              writes_window_offset = true;
+            }
+            flush_words_chunk();
+            Chunk mc{};
+            mc.kind = Chunk::kRegsMem;
+            mc.guest_addr = op.first;
+            mc.dword_count = op.count;
+            mc.word_offset = op.payload;
+            mc.plan_op_index = op.packet;
+            list.packed_chunks.push_back(mc);
+          } break;
+          case D3dListCompiler::kOpRegsOne: {
+            if (!op.count) break;
+            if (op.first == XE_GPU_REG_PA_SC_WINDOW_OFFSET) {
+              writes_window_offset = true;
+            }
+            flush_words_chunk();
+            Chunk oc{};
+            oc.kind = Chunk::kRegsOne;
+            oc.guest_addr = op.first;
+            oc.dword_count = op.count;
+            oc.word_offset = op.payload;
+            list.packed_chunks.push_back(oc);
+          } break;
+          case D3dListCompiler::kOpShaderInline: {
+            if (op.aux == UINT32_MAX) {
+              pack_abort_reason = 1;
+              pack_aborted = true;
+              break;
+            }
+            flush_words_chunk();
+            Chunk sc{};
+            sc.kind = Chunk::kShaderInline;
+            sc.shader_type = uint8_t(op.first);
+            sc.shader_ptr = list.plan_inline_shaders[op.aux];
+            list.packed_chunks.push_back(sc);
+          } break;
+          case D3dListCompiler::kOpShaderGuest: {
+            flush_words_chunk();
+            Chunk sc{};
+            sc.kind = Chunk::kShaderGuest;
+            sc.shader_type = uint8_t(op.first);
+            sc.guest_addr = op.payload;
+            sc.dword_count = op.count;
+            list.packed_chunks.push_back(sc);
+          } break;
+          case D3dListCompiler::kOpBin: {
+            if (op.first == PM4_SET_BIN_MASK_LO || op.first == PM4_SET_BIN_MASK_HI ||
+                op.first == PM4_SET_BIN_MASK) {
+              flush_words_chunk();
+              Chunk bc{};
+              bc.kind = Chunk::kBinMask;
+              bc.guest_addr = op.first;
+              bc.word_offset = op.payload;
+              list.packed_chunks.push_back(bc);
+            } else {
+              // PM4_SET_BIN_SELECT_LO/HI can change skip_mode / tiling pass.
+              pack_abort_reason = 3;
+              pack_aborted = true;
+            }
+          } break;
+          case D3dListCompiler::kOpDraw: {
+            if (op.aux == UINT32_MAX) {
+              pack_abort_reason = 2;
+              pack_aborted = true;
+              break;
+            }
+            if (op.packet & 1) {
+              flush_words_chunk();
+              Chunk pc{};
+              pc.kind = Chunk::kPredDraw;
+              pc.plan_op_index = op.aux;
+              pc.guest_addr = op.packet;
+              pc.dword_count = op.first;
+              list.packed_chunks.push_back(pc);
+              ++total_draws;
+              break;
+            }
+            DrawRecord record = list.plan_draws[op.aux];
+            record.tiling_pass = build_tiling_pass;
+            touch_end_reg(XE_GPU_REG_VGT_DRAW_INITIATOR, record.initiator);
+            if (record.is_indexed) {
+              touch_end_reg(XE_GPU_REG_VGT_DMA_BASE, record.dma_base);
+              touch_end_reg(XE_GPU_REG_VGT_DMA_SIZE, record.dma_size);
+            }
+            ensure_words_chunk();
+            list.packed_words.push_back(kRecordDraw);
+            const uint32_t rec_word_offset = uint32_t(list.packed_words.size());
+            list.packed_words.resize(rec_word_offset + kDrawRecordWords, 0);
+            std::memcpy(list.packed_words.data() + rec_word_offset, &record, sizeof(record));
+            list.packed_draw_word_offsets.push_back(rec_word_offset);
+            ++cur_chunk.draw_count;
+            ++total_draws;
+            if (cur_chunk.draw_count >= 32 ||
+                list.packed_words.size() - cur_chunk.word_offset >= 32768) {
+              flush_words_chunk();
+            }
+          } break;
+          case D3dListCompiler::kOpPacket: {
+            if ((op.packet >> 30) != 3) {
+              pack_abort_reason = 4;
+              pack_aborted = true;
+              break;
+            }
+            const uint32_t opc = (op.packet >> 8) & 0x7F;
+            const uint32_t pkt_cnt = ((op.packet >> 16) & 0x3FFF) + 1;
+            const bool pkt_pred = (op.packet & 1) != 0;
+            if (opc == PM4_NOP) {
+              if (op.count == 4 && op.offset + 1 < count) {
+                const uint32_t magic = Swap(words[op.offset + 1]);
+                if (magic == system::d3d_draw::kMarkerMagic ||
+                    magic == system::d3d_draw::kReplaceMagic) {
+                  pack_abort_reason = 4;
+                  pack_aborted = true;
+                }
+              }
+            } else if (opc == PM4_EVENT_WRITE && !pkt_pred && pkt_cnt == 1) {
+              const uint32_t event_val = Swap(words[op.offset + 1]) & 0x3Fu;
+              touch_end_reg(XE_GPU_REG_VGT_EVENT_INITIATOR, event_val);
+              ensure_words_chunk();
+              list.packed_words.push_back(kRecordOne);
+              list.packed_words.push_back(XE_GPU_REG_VGT_EVENT_INITIATOR);
+              list.packed_words.push_back(event_val);
+              if (list.packed_words.size() - cur_chunk.word_offset >= 32768) {
+                flush_words_chunk();
+              }
+            } else if (opc == PM4_WAIT_REG_MEM && !pkt_pred && pkt_cnt == 5) {
+              flush_words_chunk();
+              Chunk wc{};
+              wc.kind = Chunk::kWaitRegMem;
+              wc.word_offset = op.offset;
+              wc.guest_addr = op.packet;
+              list.packed_chunks.push_back(wc);
+            } else if (opc == PM4_WAIT_REG_MEM || opc == PM4_EVENT_WRITE) {
+              flush_words_chunk();
+              Chunk fb{};
+              fb.kind = Chunk::kFallbackOp;
+              fb.word_offset = op.offset;
+              fb.guest_addr = op.packet;
+              list.packed_chunks.push_back(fb);
+            } else {
+              pack_abort_reason = 4;
+              pack_aborted = true;
+            }
+          } break;
+          default:
+            pack_abort_reason = 5;
+            pack_aborted = true;
+            break;
+        }
+        if (pack_aborted) {
+          pack_abort_op = op;
+        }
+      }
+      if (!pack_aborted) {
+        flush_words_chunk();
+      }
+      if (!pack_aborted && !list.packed_chunks.empty() &&
+          (words_chunk_count > 0 || total_draws > 0)) {
+        list.packed_tiling_pass = build_tiling_pass;
+        list.packed_draws = total_draws;
+        list.packed_writes_window_offset = writes_window_offset;
+        list.packed_valid = true;
+        ++c.stats.packed_builds;
+      } else {
+        ++c.stats.packed_aborts[pack_abort_reason];
+        if (pack_aborted && c.pack_abort_logs < 8) {
+          ++c.pack_abort_logs;
+          REXGPU_INFO(
+              "DL-2.1 packed abort #{}: list {:08X}+{} reason {} op(kind={}, first={:04X}, "
+              "count={}, pkt={:08X})",
+              c.pack_abort_logs, ptr, count, pack_abort_reason, pack_abort_op.kind,
+              pack_abort_op.first, pack_abort_op.count, pack_abort_op.packet);
+        }
+        list.packed_words.clear();
+        list.packed_chunks.clear();
+        list.packed_draw_word_offsets.clear();
+        list.packed_end_regs.clear();
+      }
+    }
+    const int32_t current_pass = TilingPassOfSelect();
+    if (list.packed_valid &&
+        (!list.packed_writes_window_offset || (!d3d_skip_visible_ && current_pass <= 0))) {
+      if (decode_pending_scratch_) {
+        FlushPendingScratchWrites();
+      }
+      last_constant_run_batch_ = nullptr;
+      const bool patch_tiling = (current_pass != list.packed_tiling_pass);
+      const uint32_t tile = current_pass < 0 ? 0 : (current_pass == 0 ? 1 : 2);
+      const uint32_t* const packed_data = list.packed_words.data();
+      const uint32_t* const draw_offsets = list.packed_draw_word_offsets.data();
+      const D3dListCompiler::List::EndReg* const end_regs = list.packed_end_regs.data();
+      uint32_t* const shadow = decode_register_file_->values;
+      uint64_t words_copied = 0;
+      uint64_t draws_copied = 0;
+      using Chunk = D3dListCompiler::List::PackedChunk;
+      for (const Chunk& chunk : list.packed_chunks) {
+        switch (chunk.kind) {
+          case Chunk::kWords: {
+            if (d3d_skipped_loads_pending_ && chunk.draw_count) {
+              FlushSkippedShaderLoads();
+            }
+            last_constant_run_batch_ = nullptr;
+            RecordWords& dst_words = record_batch_->words;
+            uint32_t* const dst = dst_words.Alloc(chunk.word_count);
+            std::memcpy(dst, packed_data + chunk.word_offset,
+                        size_t(chunk.word_count) * sizeof(uint32_t));
+            words_copied += chunk.word_count;
+            if (patch_tiling && chunk.draw_count) {
+              for (uint32_t d = chunk.tiling_offset_begin; d < chunk.tiling_offset_end; ++d) {
+                const uint32_t rel = draw_offsets[d] - chunk.word_offset;
+                std::memcpy(
+                    reinterpret_cast<uint8_t*>(dst + rel) + offsetof(DrawRecord, tiling_pass),
+                    &current_pass, sizeof(current_pass));
+              }
+            }
+            if (chunk.draw_count) {
+              PERF_counter_add(kGpuDecodedDraws, chunk.draw_count);
+              record_batch_draws_ += chunk.draw_count;
+              draws_copied += chunk.draw_count;
+              c.stats.tile_draws[tile] += chunk.draw_count;
+            }
+            for (uint32_t e = chunk.end_reg_begin; e < chunk.end_reg_end; ++e) {
+              shadow[end_regs[e].index] = end_regs[e].value;
+            }
+            if (record_batch_draws_ >= 64 || dst_words.size() >= 65536) {
+              PublishRecordBatch();
+            }
+          } break;
+          case Chunk::kFloatConst:
+            PacketWriteRegistersHost(chunk.guest_addr, plan_values + chunk.word_offset,
+                                     chunk.dword_count);
+            break;
+          case Chunk::kPredRegs:
+            if (D3dListCompiler::Predicated(chunk.plan_op_index) &&
+                PredicatedOut(chunk.plan_op_index, (chunk.plan_op_index >> 8) & 0x7F)) {
+              break;
+            }
+            if (use_fast_regs) {
+              PacketWriteRegistersFromMemFast(chunk.guest_addr, words + chunk.word_offset,
+                                              chunk.dword_count);
+            } else {
+              PacketWriteRegistersFromMem(chunk.guest_addr, words + chunk.word_offset,
+                                          chunk.dword_count);
+            }
+            break;
+          case Chunk::kRegsMem: {
+            if (D3dListCompiler::Predicated(chunk.plan_op_index) &&
+                PredicatedOut(chunk.plan_op_index, (chunk.plan_op_index >> 8) & 0x7F)) {
+              break;
+            }
+            const uint32_t* src = memory_->TranslatePhysical<const uint32_t*>(chunk.word_offset);
+            if (use_fast_regs) {
+              PacketWriteRegistersFromMemFast(chunk.guest_addr, src, chunk.dword_count);
+            } else {
+              PacketWriteRegistersFromMem(chunk.guest_addr, src, chunk.dword_count);
+            }
+          } break;
+          case Chunk::kRegsOne:
+            last_constant_run_batch_ = nullptr;
+            for (uint32_t i = 0; i < chunk.dword_count; ++i) {
+              PacketWriteRegister(chunk.guest_addr, Swap(words[chunk.word_offset + i]));
+            }
+            break;
+          case Chunk::kBinMask: {
+            const uint64_t value = Swap(words[chunk.word_offset]);
+            if (chunk.guest_addr == PM4_SET_BIN_MASK_LO) {
+              bin_mask_ = (bin_mask_ & 0xFFFFFFFF00000000ull) | value;
+            } else if (chunk.guest_addr == PM4_SET_BIN_MASK_HI) {
+              bin_mask_ = (bin_mask_ & 0xFFFFFFFFull) | (value << 32);
+            } else {  // PM4_SET_BIN_MASK
+              bin_mask_ = (value << 32) | Swap(words[chunk.word_offset + 1]);
+            }
+          } break;
+          case Chunk::kPredDraw: {
+            ++c.stats.tile_draws[tile];
+            if (PredicatedOut(chunk.guest_addr, chunk.dword_count)) {
+              ++c.stats.tile_culled[tile];
+              break;
+            }
+            if (d3d_skipped_loads_pending_) {
+              FlushSkippedShaderLoads();
+            }
+            last_constant_run_batch_ = nullptr;
+            PERF_counter_inc(kGpuDecodedDraws);
+            DrawRecord record = list.plan_draws[chunk.plan_op_index];
+            record.tiling_pass = current_pass;
+            shadow[XE_GPU_REG_VGT_DRAW_INITIATOR] = record.initiator;
+            if (record.is_indexed) {
+              shadow[XE_GPU_REG_VGT_DMA_BASE] = record.dma_base;
+              shadow[XE_GPU_REG_VGT_DMA_SIZE] = record.dma_size;
+            }
+            RecordWords& dst_words = record_batch_->words;
+            uint32_t* const dst = dst_words.Alloc(1 + kDrawRecordWords);
+            dst[0] = kRecordDraw;
+            std::memcpy(dst + 1, &record, sizeof(record));
+            words_copied += 1 + kDrawRecordWords;
+            ++draws_copied;
+            if (++record_batch_draws_ >= 64 || dst_words.size() >= 65536) {
+              PublishRecordBatch();
+            }
+          } break;
+          case Chunk::kShaderInline:
+            last_constant_run_batch_ = nullptr;
+            d3d_skipped_load_[chunk.shader_type == uint8_t(xenos::ShaderType::kPixel)].valid =
+                false;
+            d3d_skipped_loads_pending_ = d3d_skipped_load_[0].valid || d3d_skipped_load_[1].valid;
+            RecordIdentifiedShaderPointer(xenos::ShaderType(chunk.shader_type), chunk.shader_ptr);
+            break;
+          case Chunk::kShaderGuest:
+            last_constant_run_batch_ = nullptr;
+            LoadGuestShader(xenos::ShaderType(chunk.shader_type), chunk.guest_addr,
+                            chunk.dword_count);
+            d3d_skipped_loads_pending_ = d3d_skipped_load_[0].valid || d3d_skipped_load_[1].valid;
+            break;
+          case Chunk::kWaitRegMem: {
+            last_constant_run_batch_ = nullptr;
+            if (!ExecuteWaitRegMemInline(words + chunk.word_offset + 1)) {
+              ++c.stats.generic_ops;
+              ++c.stats.packed_fallback_ops;
+              ++c.generic[D3dListCompiler::GenericKey(chunk.guest_addr)];
+              memory::RingBuffer reader(
+                  reinterpret_cast<uint8_t*>(const_cast<uint32_t*>(words + chunk.word_offset)),
+                  6 * sizeof(uint32_t));
+              reader.set_write_offset(6 * sizeof(uint32_t));
+              if (!ExecutePacket(&reader)) {
+                REXGPU_ERROR("**** INDIRECT RINGBUFFER: Failed to execute packed wait packet.");
+                return true;
+              }
+            }
+          } break;
+          case Chunk::kFallbackOp: {
+            last_constant_run_batch_ = nullptr;
+            ++c.stats.generic_ops;
+            ++c.stats.packed_fallback_ops;
+            ++c.generic[D3dListCompiler::GenericKey(chunk.guest_addr)];
+            const uint32_t size = 2 + ((chunk.guest_addr >> 16) & 0x3FFF);
+            memory::RingBuffer reader(
+                reinterpret_cast<uint8_t*>(const_cast<uint32_t*>(words + chunk.word_offset)),
+                size * sizeof(uint32_t));
+            reader.set_write_offset(size * sizeof(uint32_t));
+            if (!ExecutePacket(&reader)) {
+              REXGPU_ERROR("**** INDIRECT RINGBUFFER: Failed to execute packed packet.");
+              return true;
+            }
+          } break;
+        }
+      }
+      ++c.stats.packed_runs;
+      c.stats.packed_words_copied += words_copied;
+      c.stats.packed_draws += draws_copied;
+      return true;
+    }
+  }
+
+  for (const Op& op : ops) {
     switch (op.kind) {
       case D3dListCompiler::kOpHost:
-        WriteRegistersHost(op.first, plan_values + op.payload, op.count);
+        if (skip_mode && D3dCensusSkippableRange(op.first, op.count, skip_mode)) {
+          break;
+        }
+        PacketWriteRegistersHost(op.first, plan_values + op.payload, op.count);
+        if (op.first <= XE_GPU_REG_PA_SC_WINDOW_OFFSET &&
+            op.first + op.count > XE_GPU_REG_PA_SC_WINDOW_OFFSET) {
+          skip_mode = SkipModeFast();
+        }
         break;
       case D3dListCompiler::kOpRegs:
         if (D3dListCompiler::Predicated(op.packet) &&
             PredicatedOut(op.packet, (op.packet >> 8) & 0x7F)) {
           break;
         }
-        PacketWriteRegistersFromMem(op.first, words + op.payload, op.count);
+        if (skip_mode && D3dCensusSkippableRange(op.first, op.count, skip_mode)) {
+          break;
+        }
+        if (use_fast_regs) {
+          PacketWriteRegistersFromMemFast(op.first, words + op.payload, op.count);
+        } else {
+          PacketWriteRegistersFromMem(op.first, words + op.payload, op.count);
+        }
+        if (op.first <= XE_GPU_REG_PA_SC_WINDOW_OFFSET &&
+            op.first + op.count > XE_GPU_REG_PA_SC_WINDOW_OFFSET) {
+          skip_mode = SkipModeFast();
+        }
         break;
       case D3dListCompiler::kOpRegsMem:
         if (D3dListCompiler::Predicated(op.packet) &&
             PredicatedOut(op.packet, (op.packet >> 8) & 0x7F)) {
           break;
         }
-        PacketWriteRegistersFromMem(op.first, memory_->TranslatePhysical<uint32_t*>(op.payload),
-                                    op.count);
+        if (skip_mode && D3dCensusSkippableRange(op.first, op.count, skip_mode)) {
+          break;
+        }
+        if (use_fast_regs) {
+          PacketWriteRegistersFromMemFast(
+              op.first, memory_->TranslatePhysical<const uint32_t*>(op.payload), op.count);
+        } else {
+          PacketWriteRegistersFromMem(op.first, memory_->TranslatePhysical<const uint32_t*>(op.payload),
+                                      op.count);
+        }
+        if (op.first <= XE_GPU_REG_PA_SC_WINDOW_OFFSET &&
+            op.first + op.count > XE_GPU_REG_PA_SC_WINDOW_OFFSET) {
+          skip_mode = SkipModeFast();
+        }
         break;
       case D3dListCompiler::kOpRegsOne:
+        if (skip_mode && D3dCensusSkippableRange(op.first, 1, skip_mode)) {
+          break;
+        }
         for (uint32_t i = 0; i < op.count; ++i) {
           PacketWriteRegister(op.first, Swap(words[op.payload + i]));
         }
+        if (op.first == XE_GPU_REG_PA_SC_WINDOW_OFFSET) {
+          skip_mode = SkipModeFast();
+        }
         break;
       case D3dListCompiler::kOpShaderGuest:
-        LoadGuestShader(xenos::ShaderType(op.first), op.payload, op.count);
+        if (skip_mode && (!record_split_ || SupportsDecoderShaderIdentity())) {
+          const auto shader_type = xenos::ShaderType(op.first);
+          const bool is_ps = shader_type == xenos::ShaderType::kPixel;
+          d3d_skipped_load_[is_ps] = {
+              true, shader_type, op.payload,
+              memory_->TranslatePhysical<uint32_t*>(op.payload), op.count};
+          ++d3d_skipped_load_seq_[is_ps];
+          d3d_skipped_loads_pending_ = true;
+        } else {
+          LoadGuestShader(xenos::ShaderType(op.first), op.payload, op.count);
+        }
         break;
       case D3dListCompiler::kOpShaderInline: {
-        const uint32_t* ucode = words + op.payload;
-        LoadInlineShader(xenos::ShaderType(op.first), uint32_t(uintptr_t(ucode)), ucode,
-                         op.count);
+        if (use_fast_inline_shader && op.aux != UINT32_MAX) {
+          d3d_skipped_load_[op.first == uint32_t(xenos::ShaderType::kPixel)].valid = false;
+          RecordIdentifiedShaderPointer(xenos::ShaderType(op.first),
+                                        list.plan_inline_shaders[op.aux]);
+          d3d_skipped_loads_pending_ = d3d_skipped_load_[0].valid || d3d_skipped_load_[1].valid;
+          ++c.stats.plan_cached_inline_shaders;
+        } else {
+          const uint32_t* ucode = words + op.payload;
+          LoadInlineShader(xenos::ShaderType(op.first), uint32_t(uintptr_t(ucode)), ucode,
+                           op.count);
+          d3d_skipped_loads_pending_ = d3d_skipped_load_[0].valid || d3d_skipped_load_[1].valid;
+        }
       } break;
       case D3dListCompiler::kOpDraw: {
         // DL-2.2 statistics: replayed draws by tiling pass (-1 untiled, 0
@@ -667,6 +1943,34 @@ bool CommandProcessor::D3dListExecute(uint32_t ptr, uint32_t count) {
         ++c.stats.tile_draws[tile];
         if ((op.packet & 1) && PredicatedOut(op.packet, op.first)) {
           ++c.stats.tile_culled[tile];
+          break;
+        }
+        if (skip_mode && (decode_regs().values[XE_GPU_REG_RB_MODECONTROL] & 0x7u) != 6u) {
+          ++untile_skipped_draws_;
+          ++c.stats.tile_untile_skipped[tile];
+          break;
+        }
+        if (use_fast_draw && op.aux != UINT32_MAX) {
+          PERF_counter_inc(kGpuDecodedDraws);
+          if (d3d_skipped_loads_pending_) {
+            FlushSkippedShaderLoads();
+          }
+          DrawRecord record = list.plan_draws[op.aux];
+          record.tiling_pass = pass;
+          uint32_t* const shadow = decode_register_file_->values;
+          shadow[XE_GPU_REG_VGT_DRAW_INITIATOR] = record.initiator;
+          if (record.is_indexed) {
+            shadow[XE_GPU_REG_VGT_DMA_BASE] = record.dma_base;
+            shadow[XE_GPU_REG_VGT_DMA_SIZE] = record.dma_size;
+          }
+          RecordWords& dst_words = record_batch_->words;
+          uint32_t* const dst = dst_words.Alloc(1 + kDrawRecordWords);
+          dst[0] = kRecordDraw;
+          std::memcpy(dst + 1, &record, sizeof(record));
+          if (++record_batch_draws_ >= 64) {
+            PublishRecordBatch();
+          }
+          ++c.stats.plan_fast_draws;
           break;
         }
         const uint64_t untile_before = untile_skipped_draws_;
@@ -692,9 +1996,11 @@ bool CommandProcessor::D3dListExecute(uint32_t ptr, uint32_t count) {
             break;
           case PM4_SET_BIN_SELECT_LO:
             bin_select_ = (bin_select_ & 0xFFFFFFFF00000000ull) | value;
+            skip_mode = SkipModeFast();
             break;
           case PM4_SET_BIN_SELECT_HI:
             bin_select_ = (bin_select_ & 0xFFFFFFFFull) | (value << 32);
+            skip_mode = SkipModeFast();
             break;
           default:  // PM4_SET_BIN_MASK: high word, low word
             bin_mask_ = (value << 32) | Swap(words[op.payload + 1]);
@@ -721,6 +2027,7 @@ bool CommandProcessor::D3dListExecute(uint32_t ptr, uint32_t count) {
           ExecutePacketsFrom(words, count, op.offset + size);
           return true;
         }
+        skip_mode = SkipModeFast();
       } break;
     }
   }
@@ -819,11 +2126,15 @@ void CommandProcessor::D3dListSwap() {
   }
   d3d_list_mode_ = uint32_t(mode);
   int32_t watch = REXCVAR_GET(gpu_d3d_list_watch);
-  if (watch < 0) watch = 1;
+  if (watch < 0) watch = 2;
   int32_t host_regs = REXCVAR_GET(gpu_d3d_list_host_regs);
   if (host_regs < 0) host_regs = 1;
-  d3d_list_watch_ = mode && watch;
-  d3d_list_host_regs_ = d3d_list_watch_ && host_regs;
+  d3d_list_watch_ = mode && (watch == 1);
+  d3d_list_crc_watch_ = mode && (watch == 2);
+  d3d_list_host_regs_ = (d3d_list_watch_ || d3d_list_crc_watch_) && host_regs;
+  d3d_list_pack_ = mode && REXCVAR_GET(gpu_d3d_list_pack);
+  d3d_list_fused_draw_ = mode && REXCVAR_GET(gpu_record_fused_draw_registers);
+  trace_ib_writers_ = REXCVAR_GET(gpu_trace_ib_writers) != 0;
   if (mode && !d3d_lists_) d3d_lists_ = std::make_unique<D3dListCompiler>();
   if (!d3d_lists_) return;
   D3dListCompiler& c = *d3d_lists_;
@@ -831,16 +2142,19 @@ void CommandProcessor::D3dListSwap() {
   ++c.swaps;
   if (++c.sweep_swaps < D3dListCompiler::kSweepSwaps) return;
   c.sweep_swaps = 0;
+  bool evicted_any = false;
   for (auto it = c.lists.begin(); it != c.lists.end();) {
     it->second.changes = 0;
     it->second.dirty = 0;
     if (c.swaps - it->second.last_swap > D3dListCompiler::kSweepSwaps) {
       it = c.lists.erase(it);
       ++c.stats.evicted;
+      evicted_any = true;
     } else {
       ++it;
     }
   }
+  if (evicted_any) c.ClearFastCache();
   const auto& s = c.stats;
   if (s.runs) {
     std::string fallback;
@@ -866,14 +2180,23 @@ void CommandProcessor::D3dListSwap() {
       arm_pages = w.arm_pages;
       w.arms = w.arm_pages = 0;
     }
+    const char* watch_desc = d3d_list_crc_watch_ ? "crc32c" : (d3d_list_watch_ ? "page" : "off");
     REXGPU_INFO(
-        "DL-2.1 list validation (watch {}, plan {}): {} clean by the watch, {} checked ({} "
+        "DL-2.1 list validation (watch {}, plan {}): {} clean, {} checked ({} "
         "words), {} written since validated, {} put on checks, {} watch misses; watch: {} "
         "arms ({} pages), {} writes dropped a watch ({} pages); plan: {} runs, {} builds, {} "
-        "registers written, {} dropped",
-        d3d_list_watch_, d3d_list_host_regs_, s.clean, s.checked, s.check_words, s.dirty,
+        "registers written, {} dropped, {} fast draws, {} cached inline shaders; packed: {} runs, "
+        "{} builds, {} draws, {} words, {} fallback ops (aborts {}/{}/{}/{}/{}/{}); skip3 fast: {} "
+        "runs, {} guard fallbacks (guards {}/{}/{}/{}, aborts {}/{}/{}/{}/{}/{})",
+        watch_desc, d3d_list_host_regs_, s.clean, s.checked, s.check_words, s.dirty,
         s.watch_off, s.watch_misses, arms, arm_pages, faults, fault_pages, s.plan_runs,
-        s.plan_builds, s.plan_registers, s.plan_elided);
+        s.plan_builds, s.plan_registers, s.plan_elided, s.plan_fast_draws,
+        s.plan_cached_inline_shaders, s.packed_runs, s.packed_builds, s.packed_draws,
+        s.packed_words_copied, s.packed_fallback_ops, s.packed_aborts[0], s.packed_aborts[1],
+        s.packed_aborts[2], s.packed_aborts[3], s.packed_aborts[4], s.packed_aborts[5],
+        s.skip3_fast_runs, s.skip3_guard_fallbacks, s.skip3_guard_hits[0], s.skip3_guard_hits[1],
+        s.skip3_guard_hits[2], s.skip3_guard_hits[3], s.skip3_aborts[0], s.skip3_aborts[1],
+        s.skip3_aborts[2], s.skip3_aborts[3], s.skip3_aborts[4], s.skip3_aborts[5]);
     if (s.tile_draws[1] || s.tile_draws[2]) {
       REXGPU_INFO(
           "DL-2.2 list draws by tiling pass (replayed / culled by the bin predicate / dropped "
@@ -902,6 +2225,25 @@ void CommandProcessor::D3dListSwap() {
   }
   if (!top.empty()) REXGPU_INFO("DL-2.1 lists: generic packets by opcode:{}", top);
   c.stats = {};
+}
+
+void CommandProcessor::D3dListResetPacked() {
+  if (!d3d_lists_) return;
+  for (auto& [key, list] : d3d_lists_->lists) {
+    list.packed_valid = false;
+    list.packed_attempted = false;
+    list.packed_writes_window_offset = false;
+    list.packed_words.clear();
+    list.packed_chunks.clear();
+    list.packed_draw_word_offsets.clear();
+    list.packed_end_regs.clear();
+    list.plan_aux_built = false;
+    list.plan_draws.clear();
+    list.plan_inline_shaders.clear();
+    for (auto& op : list.plan) {
+      op.aux = UINT32_MAX;
+    }
+  }
 }
 
 }  // namespace rex::graphics

@@ -186,6 +186,8 @@ int RexSwitchSystemCoreMode(void);
 unsigned RexSwitchAppCoreMask(void);
 bool RexSwitchMoveCurrentThreadToSystemCore(int priority);  /* priority -1: unchanged. False without a system core */
 int RexSwitchEnsureForwarderNpdm(void);   /* 0 nothing to do, 1 already there, 2 written, -1 failed */
+bool RexSwitchWidenCurrentThreadIfLowPriority(void);  /* switch_system_core 3: see threading_switch.cpp */
+bool RexSwitchWidenCurrentThreadToAllCores(void);     /* explicit :all opt-in when strictly below mixer/audio priority */
 bool RexSwitchSystemCoreXma(void);
 int RexSwitchSystemCoreMixerPriority(void);
 unsigned RexSwitchSystemCoreGuestEntry(void);
@@ -206,6 +208,11 @@ int RexSwitchCurrentCore(void);
  * and walks the heap (mallinfo).
  */
 void RexSwitchDescribeThreadFailure(size_t stack_size, char* out, size_t out_len);
+/* sasrt-nx (2026-11-10; port 65, thread_event_address_wait): an event's blocked threads sleep on a 32-bit word.
+ * WaitIfEqual: svcWaitForAddress (wait while *word == value, at most ns; false when it timed out);
+ * WakeAddress: svcSignalToAddress (wake up to count threads waiting on word). */
+bool RexSwitchWaitIfEqual(volatile uint32_t* word, uint32_t value, int64_t ns);
+void RexSwitchWakeAddress(volatile uint32_t* word, int32_t count);
 
 #ifdef __cplusplus
 }

@@ -154,7 +154,7 @@ bool CommandProcessor::D3dDrawType0(memory::RingBuffer* reader, uint32_t packet)
     ++w.stats.kept_packets;
     return false;
   }
-  ++w.stats.skipped_packets;
+  ++w.stats.skipped_packets, ++d3d_draw_skipped_;
   reader->AdvanceRead(count * sizeof(uint32_t));
   return true;
 }
@@ -221,6 +221,7 @@ bool CommandProcessor::D3dDrawType3(memory::RingBuffer* reader, uint32_t packet,
       D3dDrawApplyState(w.description);
       D3dDrawIssue(w.description, packet);
       ++w.stats.drawn;
+      ++d3d_draw_drawn_;
       d3d_draw_open_ = false;
       return true;
     case PM4_IM_LOAD:
@@ -238,7 +239,7 @@ bool CommandProcessor::D3dDrawType3(memory::RingBuffer* reader, uint32_t packet,
           ++w.stats.kept_packets;
           return false;
         }
-        ++w.stats.skipped_packets;
+        ++w.stats.skipped_packets, ++d3d_draw_skipped_;
         reader->AdvanceRead(count * sizeof(uint32_t));
         return true;
       }
@@ -273,7 +274,7 @@ bool CommandProcessor::D3dDrawType3(memory::RingBuffer* reader, uint32_t packet,
         ++w.stats.kept_packets;
         return false;
       }
-      ++w.stats.skipped_packets;
+      ++w.stats.skipped_packets, ++d3d_draw_skipped_;
       reader->AdvanceRead(count * sizeof(uint32_t));
       return true;
     }
@@ -444,16 +445,15 @@ void CommandProcessor::D3dDrawIssue(const d3d_draw::Description& description, ui
     record.index_buffer_info.count = initiator.num_indices;
   }
   D3dDrawCountDraw();
+  record.tiling_pass = TilingPassOfSelect();
   if (!record_split_) {
     ExecuteDrawRecord(record);
     return;
   }
-  RecordWords& words = record_batch_->words;
-  const size_t offset = words.size();
-  words.resize(offset + 1 + kDrawRecordWords);
-  words[offset] = kRecordDraw;
-  std::memcpy(words.data() + offset + 1, &record, sizeof(record));
-  if (++record_batch_draws_ >= 32) {
+  uint32_t* dst = record_batch_->words.Alloc(1 + kDrawRecordWords);
+  dst[0] = kRecordDraw;
+  std::memcpy(dst + 1, &record, sizeof(record));
+  if (++record_batch_draws_ >= 64) {
     PublishRecordBatch();
   }
 }
@@ -481,7 +481,7 @@ void CommandProcessor::D3dSliceMarker(uint32_t offset, uint32_t id_mode) {
     }
     if (d3d_skipped_loads_pending_) FlushSkippedShaderLoads();
     D3dDrawIssue(*description, description->packet);
-    ++w.stats.slice_drawn;
+    ++w.stats.slice_drawn, ++d3d_draw_slice_drawn_;
     if (description->flags & d3d_draw::kFlagAutoIndex) ++w.stats.slice_auto_index;
     return;
   }

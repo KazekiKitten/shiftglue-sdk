@@ -30,6 +30,8 @@ REXCVAR_DEFINE_BOOL(ffmpeg_verbose, false, "Audio", "Verbose FFmpeg output (debu
 REXCVAR_DEFINE_BOOL(xma_decode_kicks_inline, false, "Audio",
                     "Decode a kicked XMA context on the thread that wrote the kick register "
                     "instead of leaving it to the decoder thread");
+REXCVAR_DEFINE_BOOL(audio_xma_kick_wake_idle_only, true, "Audio",
+                    "Skip signaling work_event_ on XMA context kick when the XMA decoder worker is already awake");
 
 // As with normal Microsoft, there are like twelve different ways to access
 // the audio APIs. Early games use XMA*() methods almost exclusively to touch
@@ -144,14 +146,23 @@ void XmaDecoder::WorkerThreadMain() {
   while (worker_running_) {
     // Okay, let's loop through XMA contexts to find ones we need to decode!
     bool did_work = false;
-    for (uint32_t n = 0; n < kContextCount && worker_running_; n++) {
-      XmaContext& context = contexts_[n];
-      bool worked = context.Work();
-      if (worked) {
-        context.SignalWorkDone();
-        PROFILE_XMA_FRAME_DECODED();
+    // Only the contexts a kick marked (XmaContext::set_is_enabled): the bit is cleared before Work(), so a kick during
+    // it sets it again and the next sweep decodes it.
+    static_assert(kContextCount <= 64 * XmaContext::kHintWords, "the enabled hint covers the contexts");
+    for (uint32_t w = 0; w * 64 < kContextCount && worker_running_; ++w) {
+      uint64_t bits = XmaContext::enabled_hint_[w].load(std::memory_order_acquire);
+      while (bits && worker_running_) {
+        const uint32_t bit = uint32_t(__builtin_ctzll(bits));
+        bits &= bits - 1;
+        XmaContext::enabled_hint_[w].fetch_and(~(uint64_t(1) << bit), std::memory_order_acq_rel);
+        XmaContext& context = contexts_[w * 64 + bit];
+        bool worked = context.Work();
+        if (worked) {
+          context.SignalWorkDone();
+          PROFILE_XMA_FRAME_DECODED();
+        }
+        did_work = did_work || worked;
       }
-      did_work = did_work || worked;
     }
 
     if (paused_) {
@@ -162,8 +173,23 @@ void XmaDecoder::WorkerThreadMain() {
     if (did_work) {
       continue;
     }
+    // Announce sleeping before re-checking enabled_hint_ (seq_cst Dekker handshake with WriteRegister
+    // so audio_xma_kick_wake_idle_only never misses a kick).
+    worker_sleeping_.store(true, std::memory_order_seq_cst);
+    bool pending = false;
+    for (uint32_t w = 0; w * 64 < kContextCount; ++w) {
+      if (XmaContext::enabled_hint_[w].load(std::memory_order_seq_cst) != 0) {
+        pending = true;
+        break;
+      }
+    }
+    if (pending || !worker_running_) {
+      worker_sleeping_.store(false, std::memory_order_relaxed);
+      continue;
+    }
     // No work done this iteration, block until signaled.
     rex::thread::Wait(work_event_.get(), false);
+    worker_sleeping_.store(false, std::memory_order_relaxed);
   }
 }
 
@@ -311,8 +337,17 @@ void XmaDecoder::WriteRegister(uint32_t addr, uint32_t value) {
         }
       }
     }
-    PERF_counter_inc(kXmaWorkEventSets);
-    work_event_->Set();
+    static const bool wake_idle_only = REXCVAR_GET(audio_xma_kick_wake_idle_only);
+    if (!wake_idle_only) {
+      PERF_counter_inc(kXmaWorkEventSets);
+      work_event_->Set();
+    } else {
+      std::atomic_thread_fence(std::memory_order_seq_cst);
+      if (worker_sleeping_.load(std::memory_order_seq_cst)) {
+        PERF_counter_inc(kXmaWorkEventSets);
+        work_event_->Set();
+      }
+    }
   } else if (r >= XmaRegister::Context0Lock && r <= XmaRegister::Context9Lock) {
     // Context lock command.
     // This requests a lock by flagging the context.

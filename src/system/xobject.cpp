@@ -9,9 +9,16 @@
  * @modified    Tom Clay, 2026 - Adapted for ReXGlue runtime
  */
 
+#include <algorithm>
+#include <chrono>
+#include <string>
+#include <string_view>
+#include <unordered_map>
 #include <vector>
 
 #include <rex/chrono/clock.h>
+#include <rex/cvar.h>
+#include <rex/logging.h>
 #include <rex/stream.h>
 #include <rex/system/kernel_state.h>
 #include <rex/system/util/string_utils.h>  // For TranslateAnsiStringAddress
@@ -28,6 +35,34 @@
 #include <rex/system/xthread.h>
 
 namespace rex::system {
+
+namespace {
+// On Horizon (Switch), MaybeYield() invokes svcSleepThread(-1) + memory barrier.
+// A wait with timeout_ms > 0 already slept in the kernel; yielding again is pure
+// overhead. For non-blocking polls (timeout == 0), yield every 8th consecutive
+// timeout so tight spin-wait loops still yield to same-core threads while single
+// non-blocking polls avoid kernel traps.
+thread_local uint32_t g_zero_timeout_streak = 0;
+
+inline void NoteWaitCompleted() {
+  g_zero_timeout_streak = 0;
+}
+
+inline void MaybeYieldOnWaitTimeout(std::chrono::milliseconds timeout_ms) {
+#if defined(__SWITCH__)
+  if (timeout_ms.count() > 0) {
+    g_zero_timeout_streak = 0;
+    return;
+  }
+  if ((++g_zero_timeout_streak & 7u) == 0u) {
+    rex::thread::MaybeYield();
+  }
+#else
+  (void)timeout_ms;
+  rex::thread::MaybeYield();
+#endif
+}
+}  // namespace
 
 XObject::XObject(Type type) : kernel_state_(nullptr), pointer_ref_count_(1), type_(type) {
   handles_.reserve(10);
@@ -190,6 +225,82 @@ uint32_t XObject::TimeoutTicksToMs(int64_t timeout_ticks) {
   }
 }
 
+// FH1-nx (2026-11-14, switch_log_waits): what each thread waits on. The game's three threads are each ~45 % idle in a
+// heavy race while nothing is at 100 %, and the stacks of recompiled code are flat, so the profiler cannot say which wait
+// it is. Per thread, per object: every 10 s the threads that waited at least 300 ms in all log the top three objects
+// (handle, guest address, type, number of waits, total and longest).
+REXCVAR_DEFINE_BOOL(switch_log_waits, false, "Switch",
+                    "Log, every 10 s, the objects the threads of switch_log_waits_threads spent their waits on "
+                    "(profiling)")
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
+REXCVAR_DEFINE_STRING(switch_log_waits_threads, "Guest 8255AE10,Guest 825A6320,GPU", "Switch",
+                      "switch_log_waits: the threads logged, by the start of their names, comma separated")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+extern "C" const char* RexThreadDiagName();  // xthread.cpp
+namespace {
+struct WaitStat {
+  uint64_t n = 0, ns = 0, max = 0;
+  uint32_t guest = 0, type = 0;
+};
+struct WaitLog {
+  std::unordered_map<uint32_t, WaitStat> by_handle;
+  std::chrono::steady_clock::time_point window{};
+  uint64_t total_ns = 0;
+};
+thread_local WaitLog t_wait_log;
+
+// Whether this thread is one of switch_log_waits_threads (decided at its first wait).
+bool LoggedThread() {
+  thread_local int logged = -1;
+  if (logged < 0) {
+    logged = 0;
+    const std::string_view name = RexThreadDiagName();
+    const std::string list = REXCVAR_GET(switch_log_waits_threads);
+    for (size_t at = 0; at < list.size();) {
+      const size_t end = std::min(list.find(',', at), list.size());
+      if (end > at && name.starts_with(std::string_view(list).substr(at, end - at))) logged = 1;
+      at = end + 1;
+    }
+  }
+  return logged == 1;
+}
+
+void NoteWait(uint32_t handle, uint32_t guest, uint32_t type, uint64_t ns) {
+  if (!LoggedThread()) return;
+  WaitLog& log = t_wait_log;
+  const auto now = std::chrono::steady_clock::now();
+  if (log.window == std::chrono::steady_clock::time_point{}) {
+    log.window = now;
+  }
+  WaitStat& st = log.by_handle[handle];
+  ++st.n;
+  st.ns += ns;
+  st.max = std::max(st.max, ns);
+  st.guest = guest;
+  st.type = type;
+  log.total_ns += ns;
+  if (now - log.window < std::chrono::seconds(10)) {
+    return;
+  }
+  if (log.total_ns >= 300ull * 1000000) {
+    std::vector<std::pair<uint32_t, WaitStat>> rows(log.by_handle.begin(), log.by_handle.end());
+    std::sort(rows.begin(), rows.end(), [](const auto& a, const auto& b) { return a.second.ns > b.second.ns; });
+    const double window_ms = std::chrono::duration<double, std::milli>(now - log.window).count();
+    std::string text;
+    for (size_t i = 0; i < rows.size() && i < 3; ++i) {
+      const WaitStat& r = rows[i].second;
+      text += fmt::format(" | handle {:X} (object {:08X}, type {}): {} waits, {:.0f} ms, longest {:.1f} ms", rows[i].first,
+                          r.guest, r.type, r.n, double(r.ns) / 1e6, double(r.max) / 1e6);
+    }
+    REXSYS_INFO("[waits] {}: {:.0f} ms of {:.0f} ms waiting{}", RexThreadDiagName(), double(log.total_ns) / 1e6,
+                window_ms, text);
+  }
+  log.by_handle.clear();
+  log.total_ns = 0;
+  log.window = now;
+}
+}  // namespace
+
 X_STATUS XObject::Wait(uint32_t wait_reason, uint32_t processor_mode, uint32_t alertable,
                        uint64_t* opt_timeout) {
   auto wait_handle = GetWaitHandle();
@@ -203,21 +314,32 @@ X_STATUS XObject::Wait(uint32_t wait_reason, uint32_t processor_mode, uint32_t a
                                 : std::chrono::milliseconds::max();
 
   XThread::CheckTitleTermination();
+  // Read at every wait (a cvar read): a wait before the toml is loaded must not decide it for the run.
+  const bool log_waits = REXCVAR_GET(switch_log_waits);
+  const auto wait_start = log_waits ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
   auto result = rex::thread::Wait(wait_handle, alertable ? true : false, timeout_ms);
+  if (log_waits) {
+    NoteWait(handle(), guest_object(), uint32_t(type()),
+             uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - wait_start)
+                          .count()));
+  }
   XThread::CheckTitleTermination();
   switch (result) {
     case rex::thread::WaitResult::kSuccess:
+      NoteWaitCompleted();
       WaitCallback();
       return X_STATUS_SUCCESS;
     case rex::thread::WaitResult::kUserCallback:
+      NoteWaitCompleted();
       // Or X_STATUS_ALERTED?
       return X_STATUS_USER_APC;
     case rex::thread::WaitResult::kTimeout:
-      rex::thread::MaybeYield();
+      MaybeYieldOnWaitTimeout(timeout_ms);
       return X_STATUS_TIMEOUT;
     default:
     case rex::thread::WaitResult::kAbandoned:
     case rex::thread::WaitResult::kFailed:
+      NoteWaitCompleted();
       return X_STATUS_ABANDONED_WAIT_0;
   }
 }
@@ -234,17 +356,20 @@ X_STATUS XObject::SignalAndWait(XObject* signal_object, XObject* wait_object, ui
                                  alertable ? true : false, timeout_ms);
   switch (result) {
     case rex::thread::WaitResult::kSuccess:
+      NoteWaitCompleted();
       wait_object->WaitCallback();
       return X_STATUS_SUCCESS;
     case rex::thread::WaitResult::kUserCallback:
+      NoteWaitCompleted();
       // Or X_STATUS_ALERTED?
       return X_STATUS_USER_APC;
     case rex::thread::WaitResult::kTimeout:
-      rex::thread::MaybeYield();
+      MaybeYieldOnWaitTimeout(timeout_ms);
       return X_STATUS_TIMEOUT;
     default:
     case rex::thread::WaitResult::kAbandoned:
     case rex::thread::WaitResult::kFailed:
+      NoteWaitCompleted();
       return X_STATUS_ABANDONED_WAIT_0;
   }
 }
@@ -269,19 +394,23 @@ X_STATUS XObject::WaitMultiple(uint32_t count, XObject** objects, uint32_t wait_
     XThread::CheckTitleTermination();
     switch (result.first) {
       case rex::thread::WaitResult::kSuccess:
+        NoteWaitCompleted();
         objects[result.second]->WaitCallback();
 
         return X_STATUS(result.second);
       case rex::thread::WaitResult::kUserCallback:
+        NoteWaitCompleted();
         // Or X_STATUS_ALERTED?
         return X_STATUS_USER_APC;
       case rex::thread::WaitResult::kTimeout:
-        rex::thread::MaybeYield();
+        MaybeYieldOnWaitTimeout(timeout_ms);
         return X_STATUS_TIMEOUT;
       default:
       case rex::thread::WaitResult::kAbandoned:
+        NoteWaitCompleted();
         return X_STATUS(X_STATUS_ABANDONED_WAIT_0 + result.second);
       case rex::thread::WaitResult::kFailed:
+        NoteWaitCompleted();
         return X_STATUS_UNSUCCESSFUL;
     }
   } else {
@@ -290,20 +419,23 @@ X_STATUS XObject::WaitMultiple(uint32_t count, XObject** objects, uint32_t wait_
     XThread::CheckTitleTermination();
     switch (result) {
       case rex::thread::WaitResult::kSuccess:
+        NoteWaitCompleted();
         for (uint32_t i = 0; i < count; i++) {
           objects[i]->WaitCallback();
         }
 
         return X_STATUS_SUCCESS;
       case rex::thread::WaitResult::kUserCallback:
+        NoteWaitCompleted();
         // Or X_STATUS_ALERTED?
         return X_STATUS_USER_APC;
       case rex::thread::WaitResult::kTimeout:
-        rex::thread::MaybeYield();
+        MaybeYieldOnWaitTimeout(timeout_ms);
         return X_STATUS_TIMEOUT;
       default:
       case rex::thread::WaitResult::kAbandoned:
       case rex::thread::WaitResult::kFailed:
+        NoteWaitCompleted();
         return X_STATUS_ABANDONED_WAIT_0;
     }
   }

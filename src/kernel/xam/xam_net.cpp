@@ -937,53 +937,57 @@ void NetDll_WSASetLastError_entry(u32 error_code) {
 }  // namespace kernel
 }  // namespace rex
 
-REX_EXPORT(__imp__NetDll_XNetStartup, rex::kernel::xam::NetDll_XNetStartup_entry)
-REX_EXPORT(__imp__NetDll_XNetCleanup, rex::kernel::xam::NetDll_XNetCleanup_entry)
+REX_EXPORT_OVERRIDABLE(__imp__NetDll_XNetStartup, rex::kernel::xam::NetDll_XNetStartup_entry)
+REX_EXPORT_OVERRIDABLE(__imp__NetDll_XNetCleanup, rex::kernel::xam::NetDll_XNetCleanup_entry)
 REX_EXPORT(__imp__NetDll_XNetGetOpt, rex::kernel::xam::NetDll_XNetGetOpt_entry)
-REX_EXPORT(__imp__NetDll_XNetRandom, rex::kernel::xam::NetDll_XNetRandom_entry)
-REX_EXPORT(__imp__NetDll_WSAStartup, rex::kernel::xam::NetDll_WSAStartup_entry)
-REX_EXPORT(__imp__NetDll_WSACleanup, rex::kernel::xam::NetDll_WSACleanup_entry)
-REX_EXPORT(__imp__NetDll_WSAGetLastError, rex::kernel::xam::NetDll_WSAGetLastError_entry)
-REX_EXPORT(__imp__NetDll_WSARecvFrom, rex::kernel::xam::NetDll_WSARecvFrom_entry)
-REX_EXPORT(__imp__NetDll_WSASendTo, rex::kernel::xam::NetDll_WSASendTo_entry)
+REX_EXPORT_OVERRIDABLE(__imp__NetDll_XNetRandom, rex::kernel::xam::NetDll_XNetRandom_entry)
+REX_EXPORT_OVERRIDABLE(__imp__NetDll_WSAStartup, rex::kernel::xam::NetDll_WSAStartup_entry)
+REX_EXPORT_OVERRIDABLE(__imp__NetDll_WSACleanup, rex::kernel::xam::NetDll_WSACleanup_entry)
+REX_EXPORT_OVERRIDABLE(__imp__NetDll_WSAGetLastError, rex::kernel::xam::NetDll_WSAGetLastError_entry)
+REX_EXPORT_OVERRIDABLE(__imp__NetDll_WSARecvFrom, rex::kernel::xam::NetDll_WSARecvFrom_entry)
+REX_EXPORT_OVERRIDABLE(__imp__NetDll_WSASendTo, rex::kernel::xam::NetDll_WSASendTo_entry)
 REX_EXPORT(__imp__NetDll_WSAWaitForMultipleEvents,
            rex::kernel::xam::NetDll_WSAWaitForMultipleEvents_entry)
 REX_EXPORT(__imp__NetDll_WSACreateEvent, rex::kernel::xam::NetDll_WSACreateEvent_entry)
 REX_EXPORT(__imp__NetDll_WSACloseEvent, rex::kernel::xam::NetDll_WSACloseEvent_entry)
 REX_EXPORT(__imp__NetDll_WSAResetEvent, rex::kernel::xam::NetDll_WSAResetEvent_entry)
 REX_EXPORT(__imp__NetDll_WSASetEvent, rex::kernel::xam::NetDll_WSASetEvent_entry)
-REX_EXPORT(__imp__NetDll_XNetGetTitleXnAddr, rex::kernel::xam::NetDll_XNetGetTitleXnAddr_entry)
+REX_EXPORT_OVERRIDABLE(__imp__NetDll_XNetGetTitleXnAddr,
+                       rex::kernel::xam::NetDll_XNetGetTitleXnAddr_entry)
 REX_EXPORT(__imp__NetDll_XNetGetDebugXnAddr, rex::kernel::xam::NetDll_XNetGetDebugXnAddr_entry)
-REX_EXPORT(__imp__NetDll_XNetXnAddrToMachineId,
-           rex::kernel::xam::NetDll_XNetXnAddrToMachineId_entry)
+REX_EXPORT_OVERRIDABLE(__imp__NetDll_XNetXnAddrToMachineId,
+                       rex::kernel::xam::NetDll_XNetXnAddrToMachineId_entry)
 REX_EXPORT(__imp__NetDll_XNetInAddrToString, rex::kernel::xam::NetDll_XNetInAddrToString_entry)
-REX_EXPORT(__imp__NetDll_XNetXnAddrToInAddr, rex::kernel::xam::NetDll_XNetXnAddrToInAddr_entry)
-REX_EXPORT(__imp__NetDll_XNetInAddrToXnAddr, rex::kernel::xam::NetDll_XNetInAddrToXnAddr_entry)
+REX_EXPORT_OVERRIDABLE(__imp__NetDll_XNetXnAddrToInAddr,
+                       rex::kernel::xam::NetDll_XNetXnAddrToInAddr_entry)
+REX_EXPORT_OVERRIDABLE(__imp__NetDll_XNetInAddrToXnAddr,
+                       rex::kernel::xam::NetDll_XNetInAddrToXnAddr_entry)
 REX_EXPORT(__imp__NetDll_XNetSetSystemLinkPort,
            rex::kernel::xam::NetDll_XNetSetSystemLinkPort_entry)
-REX_EXPORT(__imp__NetDll_XNetGetEthernetLinkStatus,
-           rex::kernel::xam::NetDll_XNetGetEthernetLinkStatus_entry)
+REX_EXPORT_OVERRIDABLE(__imp__NetDll_XNetGetEthernetLinkStatus,
+                       rex::kernel::xam::NetDll_XNetGetEthernetLinkStatus_entry)
 REX_EXPORT(__imp__NetDll_XNetDnsLookup, rex::kernel::xam::NetDll_XNetDnsLookup_entry)
 REX_EXPORT(__imp__NetDll_XNetDnsRelease, rex::kernel::xam::NetDll_XNetDnsRelease_entry)
-REX_EXPORT(__imp__NetDll_XNetQosServiceLookup, rex::kernel::xam::NetDll_XNetQosServiceLookup_entry)
-REX_EXPORT(__imp__NetDll_XNetQosRelease, rex::kernel::xam::NetDll_XNetQosRelease_entry)
-REX_EXPORT(__imp__NetDll_XNetQosListen, rex::kernel::xam::NetDll_XNetQosListen_entry)
-REX_EXPORT(__imp__NetDll_inet_addr, rex::kernel::xam::NetDll_inet_addr_entry)
-REX_EXPORT(__imp__NetDll_socket, rex::kernel::xam::NetDll_socket_entry)
-REX_EXPORT(__imp__NetDll_closesocket, rex::kernel::xam::NetDll_closesocket_entry)
-REX_EXPORT(__imp__NetDll_shutdown, rex::kernel::xam::NetDll_shutdown_entry)
-REX_EXPORT(__imp__NetDll_setsockopt, rex::kernel::xam::NetDll_setsockopt_entry)
-REX_EXPORT(__imp__NetDll_ioctlsocket, rex::kernel::xam::NetDll_ioctlsocket_entry)
-REX_EXPORT(__imp__NetDll_bind, rex::kernel::xam::NetDll_bind_entry)
-REX_EXPORT(__imp__NetDll_connect, rex::kernel::xam::NetDll_connect_entry)
-REX_EXPORT(__imp__NetDll_listen, rex::kernel::xam::NetDll_listen_entry)
-REX_EXPORT(__imp__NetDll_accept, rex::kernel::xam::NetDll_accept_entry)
-REX_EXPORT(__imp__NetDll_select, rex::kernel::xam::NetDll_select_entry)
-REX_EXPORT(__imp__NetDll_recv, rex::kernel::xam::NetDll_recv_entry)
-REX_EXPORT(__imp__NetDll_recvfrom, rex::kernel::xam::NetDll_recvfrom_entry)
-REX_EXPORT(__imp__NetDll_send, rex::kernel::xam::NetDll_send_entry)
-REX_EXPORT(__imp__NetDll_sendto, rex::kernel::xam::NetDll_sendto_entry)
-REX_EXPORT(__imp__NetDll___WSAFDIsSet, rex::kernel::xam::NetDll___WSAFDIsSet_entry)
+REX_EXPORT_OVERRIDABLE(__imp__NetDll_XNetQosServiceLookup,
+                       rex::kernel::xam::NetDll_XNetQosServiceLookup_entry)
+REX_EXPORT_OVERRIDABLE(__imp__NetDll_XNetQosRelease, rex::kernel::xam::NetDll_XNetQosRelease_entry)
+REX_EXPORT_OVERRIDABLE(__imp__NetDll_XNetQosListen, rex::kernel::xam::NetDll_XNetQosListen_entry)
+REX_EXPORT_OVERRIDABLE(__imp__NetDll_inet_addr, rex::kernel::xam::NetDll_inet_addr_entry)
+REX_EXPORT_OVERRIDABLE(__imp__NetDll_socket, rex::kernel::xam::NetDll_socket_entry)
+REX_EXPORT_OVERRIDABLE(__imp__NetDll_closesocket, rex::kernel::xam::NetDll_closesocket_entry)
+REX_EXPORT_OVERRIDABLE(__imp__NetDll_shutdown, rex::kernel::xam::NetDll_shutdown_entry)
+REX_EXPORT_OVERRIDABLE(__imp__NetDll_setsockopt, rex::kernel::xam::NetDll_setsockopt_entry)
+REX_EXPORT_OVERRIDABLE(__imp__NetDll_ioctlsocket, rex::kernel::xam::NetDll_ioctlsocket_entry)
+REX_EXPORT_OVERRIDABLE(__imp__NetDll_bind, rex::kernel::xam::NetDll_bind_entry)
+REX_EXPORT_OVERRIDABLE(__imp__NetDll_connect, rex::kernel::xam::NetDll_connect_entry)
+REX_EXPORT_OVERRIDABLE(__imp__NetDll_listen, rex::kernel::xam::NetDll_listen_entry)
+REX_EXPORT_OVERRIDABLE(__imp__NetDll_accept, rex::kernel::xam::NetDll_accept_entry)
+REX_EXPORT_OVERRIDABLE(__imp__NetDll_select, rex::kernel::xam::NetDll_select_entry)
+REX_EXPORT_OVERRIDABLE(__imp__NetDll_recv, rex::kernel::xam::NetDll_recv_entry)
+REX_EXPORT_OVERRIDABLE(__imp__NetDll_recvfrom, rex::kernel::xam::NetDll_recvfrom_entry)
+REX_EXPORT_OVERRIDABLE(__imp__NetDll_send, rex::kernel::xam::NetDll_send_entry)
+REX_EXPORT_OVERRIDABLE(__imp__NetDll_sendto, rex::kernel::xam::NetDll_sendto_entry)
+REX_EXPORT_OVERRIDABLE(__imp__NetDll___WSAFDIsSet, rex::kernel::xam::NetDll___WSAFDIsSet_entry)
 REX_EXPORT(__imp__NetDll_WSASetLastError, rex::kernel::xam::NetDll_WSASetLastError_entry)
 
 REX_EXPORT_STUB(__imp__NetDll_UpnpActionCalculateWorkBufferSize);
@@ -1000,11 +1004,11 @@ REX_EXPORT_STUB(__imp__NetDll_UpnpEventUnsubscribe);
 REX_EXPORT_STUB(__imp__NetDll_UpnpSearchCreate);
 REX_EXPORT_STUB(__imp__NetDll_UpnpSearchGetDevices);
 REX_EXPORT_STUB(__imp__NetDll_UpnpStartup);
-REX_EXPORT_STUB(__imp__NetDll_WSACancelOverlappedIO);
-REX_EXPORT_STUB(__imp__NetDll_WSAEventSelect);
-REX_EXPORT_STUB(__imp__NetDll_WSAGetOverlappedResult);
-REX_EXPORT_STUB(__imp__NetDll_WSARecv);
-REX_EXPORT_STUB(__imp__NetDll_WSASend);
+REX_EXPORT_STUB_OVERRIDABLE(__imp__NetDll_WSACancelOverlappedIO);
+REX_EXPORT_STUB_OVERRIDABLE(__imp__NetDll_WSAEventSelect);
+REX_EXPORT_STUB_OVERRIDABLE(__imp__NetDll_WSAGetOverlappedResult);
+REX_EXPORT_STUB_OVERRIDABLE(__imp__NetDll_WSARecv);
+REX_EXPORT_STUB_OVERRIDABLE(__imp__NetDll_WSASend);
 REX_EXPORT_STUB(__imp__NetDll_WSAStartupEx);
 REX_EXPORT_STUB(__imp__NetDll_XHttpCloseHandle);
 REX_EXPORT_STUB(__imp__NetDll_XHttpConnect);
@@ -1030,25 +1034,25 @@ REX_EXPORT_STUB(__imp__NetDll_XHttpSetStatusCallback);
 REX_EXPORT_STUB(__imp__NetDll_XHttpShutdown);
 REX_EXPORT_STUB(__imp__NetDll_XHttpStartup);
 REX_EXPORT_STUB(__imp__NetDll_XHttpWriteData);
-REX_EXPORT_STUB(__imp__NetDll_XNetConnect);
-REX_EXPORT_STUB(__imp__NetDll_XNetCreateKey);
+REX_EXPORT_STUB_OVERRIDABLE(__imp__NetDll_XNetConnect);
+REX_EXPORT_STUB_OVERRIDABLE(__imp__NetDll_XNetCreateKey);
 REX_EXPORT_STUB(__imp__NetDll_XNetDnsReverseLookup);
 REX_EXPORT_STUB(__imp__NetDll_XNetDnsReverseRelease);
 REX_EXPORT_STUB(__imp__NetDll_XNetGetBroadcastVersionStatus);
-REX_EXPORT_STUB(__imp__NetDll_XNetGetConnectStatus);
+REX_EXPORT_STUB_OVERRIDABLE(__imp__NetDll_XNetGetConnectStatus);
 REX_EXPORT_STUB(__imp__NetDll_XNetGetSystemLinkPort);
 REX_EXPORT_STUB(__imp__NetDll_XNetGetXnAddrPlatform);
 REX_EXPORT_STUB(__imp__NetDll_XNetInAddrToServer);
-REX_EXPORT_STUB(__imp__NetDll_XNetQosGetListenStats);
-REX_EXPORT_STUB(__imp__NetDll_XNetQosLookup);
-REX_EXPORT_STUB(__imp__NetDll_XNetRegisterKey);
+REX_EXPORT_STUB_OVERRIDABLE(__imp__NetDll_XNetQosGetListenStats);
+REX_EXPORT_STUB_OVERRIDABLE(__imp__NetDll_XNetQosLookup);
+REX_EXPORT_STUB_OVERRIDABLE(__imp__NetDll_XNetRegisterKey);
 REX_EXPORT_STUB(__imp__NetDll_XNetReplaceKey);
-REX_EXPORT_STUB(__imp__NetDll_XNetServerToInAddr);
+REX_EXPORT_STUB_OVERRIDABLE(__imp__NetDll_XNetServerToInAddr);
 REX_EXPORT_STUB(__imp__NetDll_XNetSetOpt);
 REX_EXPORT_STUB(__imp__NetDll_XNetStartupEx);
 REX_EXPORT_STUB(__imp__NetDll_XNetTsAddrToInAddr);
-REX_EXPORT_STUB(__imp__NetDll_XNetUnregisterInAddr);
-REX_EXPORT_STUB(__imp__NetDll_XNetUnregisterKey);
+REX_EXPORT_STUB_OVERRIDABLE(__imp__NetDll_XNetUnregisterInAddr);
+REX_EXPORT_STUB_OVERRIDABLE(__imp__NetDll_XNetUnregisterKey);
 REX_EXPORT_STUB(__imp__NetDll_XmlDownloadContinue);
 REX_EXPORT_STUB(__imp__NetDll_XmlDownloadGetParseTime);
 REX_EXPORT_STUB(__imp__NetDll_XmlDownloadGetReceivedDataSize);
@@ -1097,6 +1101,6 @@ REX_EXPORT_STUB(__imp__NetDll_XnpToolIpProxyInject);
 REX_EXPORT_STUB(__imp__NetDll_XnpToolSetCallbacks);
 REX_EXPORT_STUB(__imp__NetDll_XnpUnregisterKeyForCallerType);
 REX_EXPORT_STUB(__imp__NetDll_XnpUpdateConfigParams);
-REX_EXPORT_STUB(__imp__NetDll_getpeername);
-REX_EXPORT_STUB(__imp__NetDll_getsockname);
-REX_EXPORT_STUB(__imp__NetDll_getsockopt);
+REX_EXPORT_STUB_OVERRIDABLE(__imp__NetDll_getpeername);
+REX_EXPORT_STUB_OVERRIDABLE(__imp__NetDll_getsockname);
+REX_EXPORT_STUB_OVERRIDABLE(__imp__NetDll_getsockopt);

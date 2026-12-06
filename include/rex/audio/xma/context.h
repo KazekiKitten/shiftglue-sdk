@@ -180,6 +180,7 @@ enum class XmaPacketStatus : uint8_t {
   kBufferInvalid,
   kNullAddress,
   kPacketOutOfRange,
+  kBuffersExhausted,
 };
 
 struct XmaPacketHandle {
@@ -330,7 +331,14 @@ class XmaContext {
   void set_is_allocated(bool is_allocated) {
     is_allocated_.store(is_allocated, std::memory_order_release);
   }
-  void set_is_enabled(bool is_enabled) { is_enabled_.store(is_enabled, std::memory_order_release); }
+  void set_is_enabled(bool is_enabled) {
+    is_enabled_.store(is_enabled, std::memory_order_release);
+    // FH1-nx (2026-11-19): the worker's sweep visits only the contexts whose bit is set (it read every one's flag, a cache
+    // miss each: 13 % of the XMA Decoder thread on the console). A set bit may be stale; a kick always sets it.
+    if (is_enabled) enabled_hint_[id_ >> 6].fetch_or(uint64_t(1) << (id_ & 63), std::memory_order_release);
+  }
+  static constexpr uint32_t kHintWords = 8;  // 512 contexts; the decoder has 320
+  static inline std::atomic<uint64_t> enabled_hint_[kHintWords] = {};
 
   void SignalWorkDone() {
     if (work_completion_event_) {

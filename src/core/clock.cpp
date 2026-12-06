@@ -160,15 +160,101 @@ uint64_t guest_system_time_base_ = Clock::QueryHostSystemTime();
 // Computed by RecomputeGuestTickScalar.
 std::pair<uint64_t, uint64_t> guest_tick_ratio_ = std::make_pair(1, 1);
 
-// Native guest ticks. Atomic so that a contended reader can take it without the mutex.
-std::atomic<uint64_t> last_guest_tick_count_{0};
-// Last sampled host tick count.
-uint64_t last_host_tick_count_ = Clock::QueryHostTickCount();
-// Mutex to ensure last_host_tick_count_ and last_guest_tick_count_ are in sync
+// Serializes rare epoch transitions (scalar/frequency/pause changes). Readers never take this mutex.
 std::mutex tick_mutex_;
+
 // FH1-nx (ShiftGlue's Clock::set_guest_time_paused, which its app calls while the window is in the background): while
 // set, UpdateGuestClock advances no guest ticks.
 std::atomic<bool> guest_time_paused_{false};
+
+inline uint64_t ScaleTicks(uint64_t delta, uint64_t num, uint64_t den, uint64_t max_safe_delta) noexcept {
+  if (num == den) {
+    return delta;
+  }
+  if (delta <= max_safe_delta) [[likely]] {
+    return (delta * num) / den;
+  }
+#if defined(__SIZEOF_INT128__)
+  return static_cast<uint64_t>((static_cast<unsigned __int128>(delta) * num) / den);
+#else
+  return (delta / den) * num + ((delta % den) * num) / den;
+#endif
+}
+
+// Lock-free seqlock epoch: stays read-only (Shared in L1 across all cores) during gameplay,
+// eliminating mutex contention and cache-line bouncing on UpdateGuestClock (40k+ calls/sec).
+// Atomic relaxed fields avoid C++ data-race UB while compiling to plain loads/stores on AArch64/x86-64.
+struct alignas(64) GuestClockEpoch {
+  std::atomic<uint64_t> seq{0};  // even = stable, odd = writer in progress
+  std::atomic<uint64_t> host_base{0};
+  std::atomic<uint64_t> guest_base{0};
+  std::atomic<uint64_t> ratio_num{1};
+  std::atomic<uint64_t> ratio_den{1};
+  std::atomic<uint64_t> max_safe_delta{std::numeric_limits<uint64_t>::max()};
+  std::atomic<uint64_t> paused{0};
+  std::atomic<uint64_t> sys_num{1};
+  std::atomic<uint64_t> sys_den{1};
+  std::atomic<uint64_t> sys_max_safe{std::numeric_limits<uint64_t>::max()};
+
+  GuestClockEpoch() {
+    host_base.store(Clock::QueryHostTickCount(), std::memory_order_relaxed);
+    uint64_t sn = 10000000;
+    uint64_t sd = guest_tick_frequency_;
+    if (sd == 0) {
+      sd = 1;
+    }
+    reduce_fraction(sn, sd);
+    sys_num.store(sn, std::memory_order_relaxed);
+    sys_den.store(sd, std::memory_order_relaxed);
+    sys_max_safe.store(sn ? std::numeric_limits<uint64_t>::max() / sn : std::numeric_limits<uint64_t>::max(),
+                       std::memory_order_relaxed);
+  }
+};
+
+GuestClockEpoch guest_clock_epoch_;
+
+// Caller must hold tick_mutex_.
+void PublishGuestClockEpochLocked(uint64_t new_num, uint64_t new_den, bool new_paused, uint64_t new_guest_freq) {
+  if (new_den == 0) {
+    new_den = 1;
+  }
+  uint64_t sn = 10000000;
+  uint64_t sd = new_guest_freq ? new_guest_freq : 1;
+  reduce_fraction(sn, sd);
+
+  const uint64_t s = guest_clock_epoch_.seq.load(std::memory_order_relaxed);
+  // Publish odd sequence BEFORE reading host tick count so any reader completing on the old epoch
+  // sampled host_now <= now, preserving global monotonicity across epoch transitions.
+  guest_clock_epoch_.seq.store(s + 1, std::memory_order_relaxed);
+  std::atomic_thread_fence(std::memory_order_release);
+
+  const uint64_t now = Clock::QueryHostTickCount();
+  const uint64_t old_host = guest_clock_epoch_.host_base.load(std::memory_order_relaxed);
+  const uint64_t old_guest = guest_clock_epoch_.guest_base.load(std::memory_order_relaxed);
+  const uint64_t old_num = guest_clock_epoch_.ratio_num.load(std::memory_order_relaxed);
+  const uint64_t old_den = guest_clock_epoch_.ratio_den.load(std::memory_order_relaxed);
+  const uint64_t old_max = guest_clock_epoch_.max_safe_delta.load(std::memory_order_relaxed);
+  const bool old_paused = guest_clock_epoch_.paused.load(std::memory_order_relaxed) != 0;
+
+  const uint64_t delta = now > old_host ? now - old_host : 0;
+  const uint64_t new_guest = old_paused ? old_guest : old_guest + ScaleTicks(delta, old_num, old_den, old_max);
+
+  guest_clock_epoch_.host_base.store(now, std::memory_order_relaxed);
+  guest_clock_epoch_.guest_base.store(new_guest, std::memory_order_relaxed);
+  guest_clock_epoch_.ratio_num.store(new_num, std::memory_order_relaxed);
+  guest_clock_epoch_.ratio_den.store(new_den, std::memory_order_relaxed);
+  guest_clock_epoch_.max_safe_delta.store(
+      new_num ? std::numeric_limits<uint64_t>::max() / new_num : std::numeric_limits<uint64_t>::max(),
+      std::memory_order_relaxed);
+  guest_clock_epoch_.paused.store(new_paused ? 1u : 0u, std::memory_order_relaxed);
+  guest_clock_epoch_.sys_num.store(sn, std::memory_order_relaxed);
+  guest_clock_epoch_.sys_den.store(sd, std::memory_order_relaxed);
+  guest_clock_epoch_.sys_max_safe.store(
+      sn ? std::numeric_limits<uint64_t>::max() / sn : std::numeric_limits<uint64_t>::max(),
+      std::memory_order_relaxed);
+
+  guest_clock_epoch_.seq.store(s + 2, std::memory_order_release);
+}
 
 void RecomputeGuestTickScalar() {
   // Create a rational number with numerator (first) and denominator (second)
@@ -187,59 +273,73 @@ void RecomputeGuestTickScalar() {
 
   std::lock_guard<std::mutex> lock(tick_mutex_);
   guest_tick_ratio_ = frac;
+  PublishGuestClockEpochLocked(frac.first, frac.second, guest_time_paused_.load(std::memory_order_relaxed),
+                               guest_tick_frequency_);
 }
 
-// Update the guest timer for all threads.
-// Return a copy of the value so locking is reduced.
+// Update the guest timer for all threads (lock-free seqlock read).
 uint64_t UpdateGuestClock() {
-  uint64_t host_tick_count = Clock::QueryHostTickCount();
-
-  if (REXCVAR_GET(clock_no_scaling)) {
-    // Nothing to update, calculate on the fly
+  if (REXCVAR_GET(clock_no_scaling)) [[unlikely]] {
+    const uint64_t host_tick_count = Clock::QueryHostTickCount();
     return host_tick_count * guest_tick_ratio_.first / guest_tick_ratio_.second;
   }
 
   REX_SYS_COUNT(rex::syscount::kClockCall, 1);
-  std::unique_lock<std::mutex> lock(tick_mutex_, std::defer_lock);
-  if (lock.try_lock()) {
-    // Translate host tick count to guest tick count.
-    uint64_t host_tick_delta =
-        host_tick_count > last_host_tick_count_ ? host_tick_count - last_host_tick_count_ : 0;
-    last_host_tick_count_ = host_tick_count;
-    uint64_t guest_tick_delta =
-        guest_time_paused_.load(std::memory_order_relaxed)
-            ? 0
-            : host_tick_delta * guest_tick_ratio_.first / guest_tick_ratio_.second;
-    const uint64_t guest_tick_count =
-        last_guest_tick_count_.load(std::memory_order_relaxed) + guest_tick_delta;
-    last_guest_tick_count_.store(guest_tick_count, std::memory_order_release);
-    return guest_tick_count;
-  } else {
-    REX_SYS_COUNT(rex::syscount::kClockBlocked, 1);
-    if (REXCVAR_GET(clock_nonblocking)) {
-      // Another thread is inside the update (a few instructions): its count is the one it is about to
-      // publish and that is what waiting for the lock used to return.
-      return last_guest_tick_count_.load(std::memory_order_acquire);
+  for (;;) {
+    const uint64_t s1 = guest_clock_epoch_.seq.load(std::memory_order_acquire);
+    if (s1 & 1u) [[unlikely]] {
+      continue;
     }
-    // Wait until another thread has finished updating the clock.
-    lock.lock();
-    return last_guest_tick_count_.load(std::memory_order_acquire);
+    const uint64_t host_base = guest_clock_epoch_.host_base.load(std::memory_order_relaxed);
+    const uint64_t guest_base = guest_clock_epoch_.guest_base.load(std::memory_order_relaxed);
+    const uint64_t ratio_num = guest_clock_epoch_.ratio_num.load(std::memory_order_relaxed);
+    const uint64_t ratio_den = guest_clock_epoch_.ratio_den.load(std::memory_order_relaxed);
+    const uint64_t max_safe = guest_clock_epoch_.max_safe_delta.load(std::memory_order_relaxed);
+    const uint64_t paused = guest_clock_epoch_.paused.load(std::memory_order_relaxed);
+    const uint64_t host_now = paused ? host_base : Clock::QueryHostTickCount();
+    std::atomic_thread_fence(std::memory_order_acquire);
+    const uint64_t s2 = guest_clock_epoch_.seq.load(std::memory_order_relaxed);
+    if (s1 == s2) [[likely]] {
+      if (paused || host_now <= host_base) {
+        return guest_base;
+      }
+      return guest_base + ScaleTicks(host_now - host_base, ratio_num, ratio_den, max_safe);
+    }
   }
 }
 
 // Offset of the current guest system file time relative to the guest base time.
 inline uint64_t QueryGuestSystemTimeOffset() {
-  if (REXCVAR_GET(clock_no_scaling)) {
+  if (REXCVAR_GET(clock_no_scaling)) [[unlikely]] {
     return Clock::QueryHostSystemTime() - guest_system_time_base_;
   }
 
-  auto guest_tick_count = UpdateGuestClock();
-
-  uint64_t numerator = 10000000;  // 100ns/10MHz resolution
-  uint64_t denominator = guest_tick_frequency_;
-  reduce_fraction(numerator, denominator);
-
-  return guest_tick_count * numerator / denominator;
+  REX_SYS_COUNT(rex::syscount::kClockCall, 1);
+  for (;;) {
+    const uint64_t s1 = guest_clock_epoch_.seq.load(std::memory_order_acquire);
+    if (s1 & 1u) [[unlikely]] {
+      continue;
+    }
+    const uint64_t host_base = guest_clock_epoch_.host_base.load(std::memory_order_relaxed);
+    const uint64_t guest_base = guest_clock_epoch_.guest_base.load(std::memory_order_relaxed);
+    const uint64_t ratio_num = guest_clock_epoch_.ratio_num.load(std::memory_order_relaxed);
+    const uint64_t ratio_den = guest_clock_epoch_.ratio_den.load(std::memory_order_relaxed);
+    const uint64_t max_safe = guest_clock_epoch_.max_safe_delta.load(std::memory_order_relaxed);
+    const uint64_t paused = guest_clock_epoch_.paused.load(std::memory_order_relaxed);
+    const uint64_t sys_num = guest_clock_epoch_.sys_num.load(std::memory_order_relaxed);
+    const uint64_t sys_den = guest_clock_epoch_.sys_den.load(std::memory_order_relaxed);
+    const uint64_t sys_max = guest_clock_epoch_.sys_max_safe.load(std::memory_order_relaxed);
+    const uint64_t host_now = paused ? host_base : Clock::QueryHostTickCount();
+    std::atomic_thread_fence(std::memory_order_acquire);
+    const uint64_t s2 = guest_clock_epoch_.seq.load(std::memory_order_relaxed);
+    if (s1 == s2) [[likely]] {
+      const uint64_t guest_tick_count =
+          (paused || host_now <= host_base)
+              ? guest_base
+              : guest_base + ScaleTicks(host_now - host_base, ratio_num, ratio_den, max_safe);
+      return ScaleTicks(guest_tick_count, sys_num, sys_den, sys_max);
+    }
+  }
 }
 
 uint64_t Clock::QueryHostTickFrequency() {
@@ -276,12 +376,9 @@ void Clock::set_guest_time_paused(bool paused) {
   if (REXCVAR_GET(clock_no_scaling)) {
     return;
   }
-  // Brings the guest count up to now under the old state, then restarts the host base so the change takes effect
-  // from this moment.
-  UpdateGuestClock();
-  std::lock_guard lock(tick_mutex_);
-  last_host_tick_count_ = Clock::QueryHostTickCount();
+  std::lock_guard<std::mutex> lock(tick_mutex_);
   guest_time_paused_.store(paused, std::memory_order_relaxed);
+  PublishGuestClockEpochLocked(guest_tick_ratio_.first, guest_tick_ratio_.second, paused, guest_tick_frequency_);
 }
 
 bool Clock::guest_time_paused() {

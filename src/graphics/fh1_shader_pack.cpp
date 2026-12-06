@@ -16,10 +16,16 @@
 #include <Windows.h>
 #include <bcrypt.h>
 #else
+#if defined(__SWITCH__)
+// Static library on Switch: sha256::SHA256 is already linked into the executable,
+// so compiling sha256.cpp again here triggers an LTO ODR duplicate-definition error.
+#include "thirdparty/crypto/sha256.h"
+#else
 // The plugin has hidden visibility, so its own copy does not clash with the
 // runtime's (xboxkrnl_crypt.cpp compiles the same file).
 #include "thirdparty/crypto/sha256.cpp"
 #include "thirdparty/crypto/sha256.h"
+#endif
 #endif
 
 namespace rex::graphics {

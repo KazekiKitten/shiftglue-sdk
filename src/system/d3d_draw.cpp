@@ -1,6 +1,7 @@
+#include <rex/chrono/clock.h>
 #include <rex/system/d3d_draw.h>
 
-#include <chrono>
+#include <algorithm>
 #include <cstring>
 #include <memory>
 #include <mutex>
@@ -60,11 +61,29 @@ bool Fetch(uint32_t id, Description* out) {
   // A marker can reach the decoder before its call returns when the device
   // kicks a segment inside the call: wait briefly for the publish.
   if (int32_t(id - g_published.load(std::memory_order_acquire)) > 0) {
-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(2);
-    while (int32_t(id - g_published.load(std::memory_order_acquire)) > 0 &&
-           slot.id.load(std::memory_order_acquire) != id) {
-      if (std::chrono::steady_clock::now() > deadline) return false;
-      std::this_thread::yield();
+    // Brief CPU-only pause first: Publish is a ~40-byte copy on another core and usually finishes
+    // in <200 ns, avoiding both clock_gettime and svcSleepThread syscalls.
+    for (uint32_t spin = 0; spin < 16; ++spin) {
+      if (int32_t(id - g_published.load(std::memory_order_acquire)) <= 0 ||
+          slot.id.load(std::memory_order_acquire) == id) {
+        break;
+      }
+#if defined(__aarch64__) || defined(_M_ARM64)
+      __asm__ __volatile__("yield" ::: "memory");
+#elif defined(__x86_64__) || defined(_M_X64)
+      __builtin_ia32_pause();
+#endif
+    }
+    if (int32_t(id - g_published.load(std::memory_order_acquire)) > 0 &&
+        slot.id.load(std::memory_order_acquire) != id) {
+      static const uint64_t kWaitTicks =
+          std::max<uint64_t>(1, (rex::chrono::Clock::QueryHostTickFrequency() * 2ull) / 1000ull);
+      const uint64_t start = rex::chrono::Clock::QueryHostTickCount();
+      while (int32_t(id - g_published.load(std::memory_order_acquire)) > 0 &&
+             slot.id.load(std::memory_order_acquire) != id) {
+        if (rex::chrono::Clock::QueryHostTickCount() - start >= kWaitTicks) return false;
+        std::this_thread::yield();
+      }
     }
   }
   if (slot.id.load(std::memory_order_acquire) != id) return false;

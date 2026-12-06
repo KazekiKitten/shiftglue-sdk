@@ -20,6 +20,12 @@
 #include <sys/types.h>
 #include <unistd.h>
 
+#if defined(__SWITCH__)
+#include <errno.h>
+#include <mutex>
+#include <unordered_map>
+#endif
+
 #if defined(__APPLE__)
 #include <mach-o/dyld.h>
 #endif
@@ -245,6 +251,136 @@ bool CreateEmptyFile(const std::filesystem::path& path) {
   return false;
 }
 
+namespace {
+
+#if defined(__SWITCH__)
+// Horizon OS (libnx fsdev) rejects a second open() or stat() on any file that is
+// already open with FsOpenMode_Write (ResultFsTargetLocked -> EIO), and rejects
+// FsOpenMode_Write while any FsOpenMode_Read handle is open. FH1's online journal
+// opens ForzaProfile/journal simultaneously with a writer handle (sub_828902B8)
+// and a reader handle (sub_828901F0). Share a single ref-counted OS fd per
+// writable/shared path on Switch, serialized by a per-fd mutex (all FileHandle
+// reads/writes use explicit-offset pread/pwrite).
+struct SharedSwitchFd {
+  std::string key;
+  std::mutex io_mu;
+  int fd = -1;
+  bool writable = false;
+  size_t open_refs = 0;
+
+  SharedSwitchFd(std::string k, int f, bool w)
+      : key(std::move(k)), fd(f), writable(w), open_refs(1) {}
+  ~SharedSwitchFd() {
+    if (fd >= 0) {
+      close(fd);
+      fd = -1;
+    }
+  }
+};
+
+std::mutex& SwitchOpenFdsMutex() {
+  static std::mutex mu;
+  return mu;
+}
+
+std::unordered_map<std::string, std::shared_ptr<SharedSwitchFd>>& SwitchOpenFds() {
+  static std::unordered_map<std::string, std::shared_ptr<SharedSwitchFd>> map;
+  return map;
+}
+
+std::string SwitchFdKey(const std::filesystem::path& path) {
+  return path.lexically_normal().string();
+}
+
+std::shared_ptr<SharedSwitchFd> FindSharedSwitchFd(const std::string& key) {
+  std::lock_guard<std::mutex> lock(SwitchOpenFdsMutex());
+  auto& map = SwitchOpenFds();
+  auto it = map.find(key);
+  return (it != map.end()) ? it->second : nullptr;
+}
+
+void ReleaseSharedSwitchFd(std::shared_ptr<SharedSwitchFd>& shared) {
+  if (!shared) {
+    return;
+  }
+  {
+    std::lock_guard<std::mutex> map_lock(SwitchOpenFdsMutex());
+    if (shared->open_refs > 0) {
+      --shared->open_refs;
+    }
+    if (shared->open_refs == 0) {
+      auto& map = SwitchOpenFds();
+      auto it = map.find(shared->key);
+      if (it != map.end() && it->second == shared) {
+        map.erase(it);
+      }
+      std::lock_guard<std::mutex> io_lock(shared->io_mu);
+      if (shared->fd >= 0) {
+        close(shared->fd);
+        shared->fd = -1;
+      }
+    }
+  }
+  shared.reset();
+}
+
+class SharedSwitchFileHandle : public FileHandle {
+ public:
+  SharedSwitchFileHandle(std::filesystem::path path, std::shared_ptr<SharedSwitchFd> shared)
+      : FileHandle(std::move(path)), shared_(std::move(shared)) {}
+  ~SharedSwitchFileHandle() override { ReleaseSharedSwitchFd(shared_); }
+
+  bool Read(size_t file_offset, void* buffer, size_t buffer_length,
+            size_t* out_bytes_read) override {
+    std::lock_guard<std::mutex> lock(shared_->io_mu);
+    if (shared_->fd < 0) {
+      *out_bytes_read = 0;
+      return false;
+    }
+    ssize_t out = pread(shared_->fd, buffer, buffer_length, file_offset);
+    if (out < 0) {
+      *out_bytes_read = 0;
+      return false;
+    }
+    *out_bytes_read = static_cast<size_t>(out);
+    return true;
+  }
+
+  bool Write(size_t file_offset, const void* buffer, size_t buffer_length,
+             size_t* out_bytes_written) override {
+    std::lock_guard<std::mutex> lock(shared_->io_mu);
+    if (shared_->fd < 0) {
+      *out_bytes_written = 0;
+      return false;
+    }
+    ssize_t out = pwrite(shared_->fd, buffer, buffer_length, file_offset);
+    if (out < 0) {
+      *out_bytes_written = 0;
+      return false;
+    }
+    *out_bytes_written = static_cast<size_t>(out);
+    return true;
+  }
+
+  bool SetLength(size_t length) override {
+    std::lock_guard<std::mutex> lock(shared_->io_mu);
+    return shared_->fd >= 0 && ftruncate(shared_->fd, length) >= 0;
+  }
+
+  void Flush() override {
+    std::lock_guard<std::mutex> lock(shared_->io_mu);
+    if (shared_->fd >= 0) {
+      fsync(shared_->fd);
+    }
+  }
+
+ private:
+  std::shared_ptr<SharedSwitchFd> shared_;
+};
+#endif
+
+}  // namespace
+
 class PosixFileHandle : public FileHandle {
  public:
   PosixFileHandle(std::filesystem::path path, int handle)
@@ -280,9 +416,34 @@ class PosixFileHandle : public FileHandle {
   int handle_ = -1;
 };
 
+#if defined(__SWITCH__)
+bool TruncateIfOpenSwitchFile(const std::filesystem::path& path, size_t length) {
+  auto shared = FindSharedSwitchFd(SwitchFdKey(path));
+  if (!shared) {
+    return false;
+  }
+  std::lock_guard<std::mutex> lock(shared->io_mu);
+  if (shared->fd < 0) {
+    return false;
+  }
+  if (!shared->writable) {
+    int old_fd = shared->fd;
+    close(old_fd);
+    int new_fd = open(path.c_str(), O_RDWR);
+    if (new_fd < 0) {
+      shared->fd = open(path.c_str(), O_RDONLY);
+      return false;
+    }
+    shared->fd = new_fd;
+    shared->writable = true;
+  }
+  return ftruncate(shared->fd, length) >= 0;
+}
+#endif
+
 std::unique_ptr<FileHandle> FileHandle::OpenExisting(const std::filesystem::path& path,
                                                      uint32_t desired_access,
-                                                     bool /*allow_share_delete*/) {
+                                                     bool allow_share_delete) {
   // POSIX allows unlinking/replacing an open file, so there is no share-delete
   // analog to thread through here.
   // O_RDONLY/O_WRONLY/O_RDWR are an enumeration in the O_ACCMODE bits, not
@@ -303,6 +464,62 @@ std::unique_ptr<FileHandle> FileHandle::OpenExisting(const std::filesystem::path
     open_access = O_WRONLY;
   }
 
+#if defined(__SWITCH__)
+  // On Switch Horizon OS, keep read-only game assets (allow_share_delete == false && !want_write)
+  // on independent O_RDONLY fds for full parallel I/O, unless the path is already tracked open
+  // for write. All writable or share-delete (save/content) handles share one ref-counted OS fd
+  // so Horizon never rejects a concurrent reader/writer with ResultFsTargetLocked (EIO).
+  const std::string key = SwitchFdKey(path);
+  {
+    std::lock_guard<std::mutex> map_lock(SwitchOpenFdsMutex());
+    auto& map = SwitchOpenFds();
+    auto it = map.find(key);
+    if (it != map.end() && it->second) {
+      auto existing = it->second;
+      if (want_write && !existing->writable) {
+        std::lock_guard<std::mutex> io_lock(existing->io_mu);
+        if (existing->fd >= 0) {
+          close(existing->fd);
+        }
+        int new_fd = open(path.c_str(), O_RDWR);
+        if (new_fd < 0 && !want_read) {
+          new_fd = open(path.c_str(), O_WRONLY);
+        }
+        if (new_fd < 0) {
+          existing->fd = open(path.c_str(), O_RDONLY);
+          return nullptr;
+        }
+        existing->fd = new_fd;
+        existing->writable = true;
+      }
+      ++existing->open_refs;
+      return std::make_unique<SharedSwitchFileHandle>(path, std::move(existing));
+    }
+    if (want_write || allow_share_delete) {
+      int handle = -1;
+      bool opened_writable = false;
+      if (want_write) {
+        // Prefer O_RDWR so a subsequent reader handle sharing this fd can pread().
+        handle = open(path.c_str(), O_RDWR);
+        if (handle < 0 && !want_read) {
+          handle = open(path.c_str(), O_WRONLY);
+        }
+        opened_writable = (handle >= 0);
+      } else {
+        handle = open(path.c_str(), O_RDONLY);
+      }
+      if (handle < 0) {
+        return nullptr;
+      }
+      auto shared = std::make_shared<SharedSwitchFd>(key, handle, opened_writable);
+      map[key] = shared;
+      return std::make_unique<SharedSwitchFileHandle>(path, std::move(shared));
+    }
+  }
+#else
+  (void)allow_share_delete;
+#endif
+
   // No O_APPEND for kFileAppendData: writes go through pwrite with an explicit
   // offset, which O_APPEND would override.
   int handle = open(path.c_str(), open_access);
@@ -315,7 +532,18 @@ std::unique_ptr<FileHandle> FileHandle::OpenExisting(const std::filesystem::path
 
 bool GetInfo(const std::filesystem::path& path, FileInfo* out_info) {
   struct stat st;
-  if (stat(path.c_str(), &st) == 0) {
+  bool ok = (stat(path.c_str(), &st) == 0);
+#if defined(__SWITCH__)
+  if (!ok) {
+    if (auto shared = FindSharedSwitchFd(SwitchFdKey(path))) {
+      std::lock_guard<std::mutex> lock(shared->io_mu);
+      if (shared->fd >= 0 && fstat(shared->fd, &st) == 0) {
+        ok = true;
+      }
+    }
+  }
+#endif
+  if (ok) {
     if (S_ISDIR(st.st_mode)) {
       out_info->type = FileInfo::Type::kDirectory;
       out_info->total_size = 0;

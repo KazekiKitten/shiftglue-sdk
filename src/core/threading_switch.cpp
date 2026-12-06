@@ -41,8 +41,16 @@
 REXCVAR_DEFINE_INT32(switch_system_core, 1, "Switch",
                      "When the process is granted all four cores (a forwarder whose NPDM allows CPU 0-3): 0 = leave "
                      "core 3 to the system, 1 = audio and the FMOD mixer pinned to core 3, every other thread on "
-                     "cores 0-2, 2 = as 1 and the other threads allowed on core 3 too. No effect with three cores")
-    .range(0, 2)
+                     "cores 0-2, 2 = as 1 and the other threads allowed on core 3 too, 3 = as 1, and the threads of a Horizon "
+                     "priority below the mixer's (0x3A/0x3B game workers) may use core 3 as well: the mixer and the audio "
+                     "threads preempt them there, the main, command and recorder threads never go there (FH1-nx, 2026-11-19, "
+                     "after blur-nx's +6 % from game threads on core 3). No effect with three cores")
+    .range(0, 3)
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+REXCVAR_DEFINE_INT32(switch_profile_stacks_ms, 1, "Switch",
+                     "With switch_profile_stacks: the milliseconds between two stack samples (each pauses a thread, reads its "
+                     "context and stack and resumes it; blur-nx ships 5). 1 is the old rate; 5-10 keeps a usable profile")
+    .range(1, 100)
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 REXCVAR_DEFINE_BOOL(switch_system_core_xma, false, "Switch",
                     "Four-core mode: the XMA Decoder on the system core too (renut-nx found core 3 full with it)")
@@ -62,6 +70,14 @@ REXCVAR_DEFINE_BOOL(switch_forwarder_npdm, true, "Switch",
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 REXCVAR_DEFINE_STRING(switch_forwarder_program_id, "", "Switch",
                       "Program id (16 hex digits) of a forwarder made by something other than Sphaira")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+REXCVAR_DEFINE_BOOL(switch_async_present, true, "Switch",
+                    "Offload nwindowQueueBuffer and pre-dequeue of the next buffer onto a helper thread on Cores 0/2 "
+                    "(port 145 from renut_nx_ultimate_base), saving ~1.6-1.9 ms/frame on GPU Recorder")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+REXCVAR_DEFINE_INT32(switch_nv_map_retry_ms, 500, "Switch",
+                     "Total retry budget in ms for transient nvservices timeout/busy errors in nvMapCreate/MapBufferEx")
+    .range(0, 5000)
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 
 
@@ -459,6 +475,7 @@ std::atomic<unsigned> g_process_mask{0x7};
 std::atomic<int> g_system_core{-1};     // 3 when granted and switch_system_core >= 1
 std::atomic<int> g_system_mode{0};
 std::atomic<unsigned> g_strip_mask{0};  // bits taken out of multi-core masks
+std::atomic<bool> g_widen_low{false};   // switch_system_core 3: low-priority threads get the system core back
 std::mutex g_sys_mutex;
 
 void ReadSystemCore(bool with_cvar) {
@@ -474,7 +491,8 @@ void ReadSystemCore(bool with_cvar) {
   g_process_mask.store(unsigned(mask), std::memory_order_relaxed);
   g_system_mode.store(mode, std::memory_order_relaxed);
   g_system_core.store(mode >= 1 ? top : -1, std::memory_order_relaxed);
-  g_strip_mask.store((top >= 0 && mode <= 1) ? (1u << top) : 0u, std::memory_order_relaxed);
+  g_strip_mask.store((top >= 0 && (mode <= 1 || mode == 3)) ? (1u << top) : 0u, std::memory_order_relaxed);
+  g_widen_low.store(top >= 0 && mode == 3, std::memory_order_relaxed);
   g_sys_state.store(1, std::memory_order_release);
 }
 
@@ -643,8 +661,51 @@ int RexSwitchEnsureForwarderNpdm(void) {
   return ok ? 2 : -1;
 }
 
+// switch_system_core 3: a thread that ended up with a priority below the mixer's (numerically above it) and whose mask is
+// the game cores only gets the system core as well. Called by a thread once its priority is final. Returns true if widened.
+bool RexSwitchWidenCurrentThreadIfLowPriority(void) {
+  EnsureSystemCore();
+  if (!g_widen_low.load(std::memory_order_relaxed)) return false;
+  const unsigned strip = g_strip_mask.load(std::memory_order_relaxed);
+  const unsigned full = g_process_mask.load(std::memory_order_relaxed);
+  s32 priority = 0;
+  if (R_FAILED(svcGetThreadPriority(&priority, CUR_THREAD_HANDLE))) return false;
+  const int mixer = REXCVAR_GET(switch_system_core_mixer_priority);
+  const int limit = mixer >= 0 ? (mixer > 0x2D ? mixer : 0x2D) : 0x3A;
+  if (priority <= limit) return false;
+  s32 preferred = 0;
+  u64 mask = 0;
+  if (R_FAILED(svcGetThreadCoreMask(&preferred, &mask, CUR_THREAD_HANDLE))) return false;
+  if (mask != u64(full & ~strip)) return false;  // pinned or narrowed on purpose: left alone
+  return R_SUCCEEDED(__real_svcSetThreadCoreMask(CUR_THREAD_HANDLE, -1, full));
+}
+
+// Explicit opt-in widening (e.g. switch_guest_priority_entries "825A6320:2E:all"): allows a priority-raised guest
+// thread to overflow onto the system core when all app cores are simultaneously busy, while keeping its preferred
+// core on the app cores (-1) and strictly refusing any priority <= max(mixer, 0x2D) so guest threads can never
+// preempt realtime audio (0x2A/0x2B) or Horizon OS system services on core 3.
+bool RexSwitchWidenCurrentThreadToAllCores(void) {
+  EnsureSystemCore();
+  const unsigned strip = g_strip_mask.load(std::memory_order_relaxed);
+  const unsigned full = g_process_mask.load(std::memory_order_relaxed);
+  if (__builtin_popcount(full) < 4) return false;
+  s32 priority = 0;
+  if (R_FAILED(svcGetThreadPriority(&priority, CUR_THREAD_HANDLE))) return false;
+  const int mixer = RexSwitchSystemCoreMixerPriority();
+  const int limit = mixer >= 0 ? (mixer > 0x2D ? mixer : 0x2D) : 0x2D;
+  if (priority <= limit) return false;  // audio/mixer/OS protection: never preempt realtime audio or OS services on core 3
+  if (strip == 0) return true;          // switch_system_core 2: threads already have full core mask
+  return R_SUCCEEDED(__real_svcSetThreadCoreMask(CUR_THREAD_HANDLE, -1, full));
+}
+
 bool RexSwitchSystemCoreXma(void) { return RexSwitchSystemCore() >= 0 && REXCVAR_GET(switch_system_core_xma); }
-int RexSwitchSystemCoreMixerPriority(void) { return REXCVAR_GET(switch_system_core_mixer_priority); }
+int RexSwitchSystemCoreMixerPriority(void) {
+  const int p = REXCVAR_GET(switch_system_core_mixer_priority);
+  // Guest threads on Core 3 must stay strictly below Audio Worker / XMA Decoder (0x2B) and Horizon OS
+  // system services (0x2C+): priority 0x2B on Core 3 causes FIFO livelock and freezes the entire Switch.
+  if (p >= 0 && p < 0x2D) return 0x2D;
+  return p;
+}
 
 void RexSwitchSystemCoreDescribe(char* out, size_t out_len) {
   if (!out || !out_len) return;
@@ -665,6 +726,16 @@ bool RexSwitchCoreIdleSample(int core, unsigned long long* idle_ticks, unsigned 
 }
 
 unsigned RexSwitchSystemCoreGuestEntry(void) { return REXCVAR_GET(switch_system_core_guest_entry); }
+
+// sasrt-nx (2026-11-10; port 65, thread_event_address_wait): threading_posix.cpp's events wait on an address
+// (address_event_core.h); these keep libnx's names out of that file.
+bool RexSwitchWaitIfEqual(volatile uint32_t* word, uint32_t value, int64_t ns) {
+  const Result rc = svcWaitForAddress((void*)word, ArbitrationType_WaitIfEqual, (s64)(s32)value, ns);
+  return R_VALUE(rc) != KERNELRESULT(TimedOut);
+}
+void RexSwitchWakeAddress(volatile uint32_t* word, int32_t count) {
+  svcSignalToAddress((void*)word, SignalType_Signal, 0, count);
+}
 
 }  // extern "C"
 

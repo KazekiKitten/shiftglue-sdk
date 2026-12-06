@@ -11,6 +11,7 @@
 
 #pragma once
 
+#include <algorithm>
 #include <cstdint>
 #include <string>
 #include <type_traits>
@@ -139,6 +140,41 @@ inline uint32_t RingBuffer::ReadAndSwap<uint32_t>() {
   read_offset_ = next_read_offs;
   uint32_t ring_value = *(uint32_t*)(buffer_ + read_offs);
   return rex::byte_swap(ring_value);
+}
+
+// The command processor reads every packet through these: inline (FH1-nx, 2026-11-05: BeginRead, EndRead and
+// AdvanceRead were 1.8 % of the command thread as calls).
+inline void RingBuffer::AdvanceRead(size_t count) {
+  ring_size_t cnt = static_cast<ring_size_t>(count);
+  if (read_offset_ + cnt < capacity_) [[likely]] {
+    read_offset_ += cnt;
+  } else {
+    ring_size_t left_half = capacity_ - read_offset_;
+    ring_size_t right_half = cnt - left_half;
+    read_offset_ = right_half;
+  }
+}
+
+inline RingBuffer::ReadRange RingBuffer::BeginRead(size_t count) {
+  ring_size_t cnt = static_cast<ring_size_t>(std::min(count, static_cast<size_t>(capacity_)));
+  if (!cnt) [[unlikely]] {
+    return {nullptr, nullptr, 0, 0};
+  }
+  if (read_offset_ + cnt < capacity_) [[likely]] {
+    return {buffer_ + read_offset_, nullptr, cnt, 0};
+  } else {
+    ring_size_t left_half = capacity_ - read_offset_;
+    ring_size_t right_half = cnt - left_half;
+    return {buffer_ + read_offset_, buffer_, left_half, right_half};
+  }
+}
+
+inline void RingBuffer::EndRead(ReadRange read_range) {
+  if (read_range.second) [[unlikely]] {
+    read_offset_ = read_range.second_length;
+  } else {
+    read_offset_ += read_range.first_length;
+  }
 }
 
 }  // namespace rex::memory
