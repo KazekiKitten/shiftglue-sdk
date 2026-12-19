@@ -295,19 +295,56 @@ void CommandProcessor::D3dDrawAbort(uint32_t reason) {
   d3d_draw_open_ = false;
 }
 
-void CommandProcessor::D3dDrawApplyState(const d3d_draw::Description& description) {
-  ForEachEntry(description, [this](const Entry& entry) {
+void CommandProcessor::D3dDrawApplyState(const d3d_draw::Description& description,
+                                         int32_t skip_mode) {
+  const bool defer_im = skip_mode != 0 && SupportsDecoderShaderIdentity();
+  ForEachEntry(description, [this, skip_mode, defer_im](const Entry& entry) {
     switch (entry.kind) {
       case d3d_draw::kEntryRegisters:
-        PacketWriteRegistersFromMem(entry.first, entry.payload, entry.count);
+        if (skip_mode && D3dCensusSkippableRange(entry.first, entry.count, skip_mode)) {
+          break;
+        }
+        if (record_split_ && entry.first >= 0x2000 &&
+            uint64_t(entry.first) + entry.count <= RegisterFile::kRegisterCount &&
+            (entry.first + entry.count <= XE_GPU_REG_VGT_EVENT_INITIATOR ||
+             entry.first > XE_GPU_REG_VGT_DRAW_INITIATOR)) {
+          PacketWriteRegistersFromMemFast(entry.first, entry.payload, entry.count);
+        } else {
+          PacketWriteRegistersFromMem(entry.first, entry.payload, entry.count);
+        }
         break;
       case d3d_draw::kEntryRegistersFromMemory:
-        PacketWriteRegistersFromMem(
-            entry.first, memory_->TranslatePhysical<const uint32_t*>(entry.payload[0] & 0x3FFFFFFF),
-            entry.count);
+        if (skip_mode && D3dCensusSkippableRange(entry.first, entry.count, skip_mode)) {
+          break;
+        }
+        {
+          const uint32_t* src =
+              memory_->TranslatePhysical<const uint32_t*>(entry.payload[0] & 0x3FFFFFFF);
+          if (record_split_ && entry.first >= 0x2000 &&
+              uint64_t(entry.first) + entry.count <= RegisterFile::kRegisterCount &&
+              (entry.first + entry.count <= XE_GPU_REG_VGT_EVENT_INITIATOR ||
+               entry.first > XE_GPU_REG_VGT_DRAW_INITIATOR)) {
+            PacketWriteRegistersFromMemFast(entry.first, src, entry.count);
+          } else {
+            PacketWriteRegistersFromMem(entry.first, src, entry.count);
+          }
+        }
         break;
       case d3d_draw::kEntryShader: {
         const auto type = xenos::ShaderType(entry.first);
+        if (defer_im) {
+          const bool is_ps = type == xenos::ShaderType::kPixel;
+          if (entry.count > 2) {
+            d3d_skipped_load_[is_ps] = {true, type, 0u, entry.payload + 2, entry.payload[1], true};
+          } else {
+            d3d_skipped_load_[is_ps] = {true, type, entry.payload[0],
+                                        memory_->TranslatePhysical<uint32_t*>(entry.payload[0]),
+                                        entry.payload[1], false};
+          }
+          ++d3d_skipped_load_seq_[is_ps];
+          d3d_skipped_loads_pending_ = true;
+          break;
+        }
         if (entry.count > 2) {
           LoadInlineShader(type, entry.payload[0], entry.payload + 2, entry.payload[1]);
         } else {
@@ -415,34 +452,46 @@ void CommandProcessor::D3dDrawVerify(const memory::RingBuffer& reader, uint32_t 
 void CommandProcessor::D3dDrawIssue(const d3d_draw::Description& description, uint32_t packet) {
   reg::VGT_DRAW_INITIATOR initiator;
   initiator.value = description.draw[1];
-  DrawRecord record;
+  DrawRecord record{};
   record.packet = packet;
   record.initiator = initiator.value;
-  record.fused_registers = 0;
   record.opcode_name = "D3D_DRAW";
-  PacketWriteRegister(XE_GPU_REG_VGT_DRAW_INITIATOR, initiator.value);
+  record.list_ptr = trace_ib_ptr_;
   if (description.flags & d3d_draw::kFlagAutoIndex) {
     // As PM4_DRAW_INDX with kAutoIndex: only the initiator is written.
-    record.is_indexed = false;
     record.dma_base = 0;
     record.dma_size = 0;
-    record.index_buffer_info.guest_base = 0;
-    record.index_buffer_info.length = 0;
+    record.index_guest_base = 0;
+    record.index_count = 0;
+    record.index_length = 0;
+    if (record_split_) {
+      record.set_flags(false, 1, xenos::IndexFormat::kInt16, xenos::Endian::kNone);
+      decode_register_file_->values[XE_GPU_REG_VGT_DRAW_INITIATOR] = initiator.value;
+    } else {
+      record.set_flags(false, 0, xenos::IndexFormat::kInt16, xenos::Endian::kNone);
+      PacketWriteRegister(XE_GPU_REG_VGT_DRAW_INITIATOR, initiator.value);
+    }
   } else {
     reg::VGT_DMA_SIZE dma_size;
     dma_size.value = description.draw[3];
-    PacketWriteRegister(XE_GPU_REG_VGT_DMA_BASE, description.draw[2]);
-    PacketWriteRegister(XE_GPU_REG_VGT_DMA_SIZE, dma_size.value);
+    if (record_split_) {
+      record.set_flags(true, 3, initiator.index_size, dma_size.swap_mode);
+      decode_register_file_->values[XE_GPU_REG_VGT_DRAW_INITIATOR] = initiator.value;
+      decode_register_file_->values[XE_GPU_REG_VGT_DMA_BASE] = description.draw[2];
+      decode_register_file_->values[XE_GPU_REG_VGT_DMA_SIZE] = dma_size.value;
+    } else {
+      record.set_flags(true, 0, initiator.index_size, dma_size.swap_mode);
+      PacketWriteRegister(XE_GPU_REG_VGT_DRAW_INITIATOR, initiator.value);
+      PacketWriteRegister(XE_GPU_REG_VGT_DMA_BASE, description.draw[2]);
+      PacketWriteRegister(XE_GPU_REG_VGT_DMA_SIZE, dma_size.value);
+    }
     const uint32_t index_size =
         initiator.index_size == xenos::IndexFormat::kInt16 ? sizeof(uint16_t) : sizeof(uint32_t);
-    record.is_indexed = true;
     record.dma_base = description.draw[2];
     record.dma_size = dma_size.value;
-    record.index_buffer_info.guest_base = description.draw[2] & ~(index_size - 1);
-    record.index_buffer_info.endianness = dma_size.swap_mode;
-    record.index_buffer_info.format = initiator.index_size;
-    record.index_buffer_info.length = dma_size.num_words * index_size;
-    record.index_buffer_info.count = initiator.num_indices;
+    record.index_guest_base = description.draw[2] & ~(index_size - 1);
+    record.index_length = dma_size.num_words * index_size;
+    record.index_count = initiator.num_indices;
   }
   D3dDrawCountDraw();
   record.tiling_pass = TilingPassOfSelect();
@@ -450,12 +499,7 @@ void CommandProcessor::D3dDrawIssue(const d3d_draw::Description& description, ui
     ExecuteDrawRecord(record);
     return;
   }
-  uint32_t* dst = record_batch_->words.Alloc(1 + kDrawRecordWords);
-  dst[0] = kRecordDraw;
-  std::memcpy(dst + 1, &record, sizeof(record));
-  if (++record_batch_draws_ >= 64) {
-    PublishRecordBatch();
-  }
+  RecordDraw(record);
 }
 
 void CommandProcessor::D3dSliceMarker(uint32_t offset, uint32_t id_mode) {
@@ -473,10 +517,16 @@ void CommandProcessor::D3dSliceMarker(uint32_t offset, uint32_t id_mode) {
     return;
   }
   if (mode == d3d_draw::kSliceOn) {
-    // The replaced call: its state flush, then its predicated draw.
-    D3dDrawApplyState(*description);
+    // The replaced call: its state flush (filtered on later tiles), then its predicated draw.
+    const int32_t skip = SkipModeFast();
+    D3dDrawApplyState(*description, skip);
     if (PredicatedOut(description->packet, PM4_DRAW_INDX)) {
       ++w.stats.slice_predicated_out;
+      return;
+    }
+    if (skip && (decode_regs().values[XE_GPU_REG_RB_MODECONTROL] & 0x7u) != 6u) {
+      D3dDrawCountDraw();
+      ++untile_skipped_draws_;
       return;
     }
     if (d3d_skipped_loads_pending_) FlushSkippedShaderLoads();

@@ -83,11 +83,18 @@ struct CommandProcessor::D3dListCompiler {
     uint64_t content_hash = 0;
     bool has_content_hash = false;
     bool hash_clean = false;
+    uint32_t last_clean_swap = UINT32_MAX;
+    uint32_t last_clean_mem_epoch = 0;
+    uint32_t stable_runs = 0;
+    bool has_phase_hashes = false;
+    uint64_t phase_hashes[8] = {};
 
     // Pre-packed zero-copy RecordBatch stream for validated Tile-0 / untiled lists.
     // Non-float-constant state registers and unpredicated draws are packed into kWords chunks;
-    // float constants (0x4000..0x47FF) emit kFloatConst chunks that still call
-    // PacketWriteRegistersHost so elide_unchanged_registers_ is preserved for GPU Recorder.
+    // pure float constants (0x4000..0x47FF) emit kFloatConst chunks handled by
+    // PacketWriteFloatConstantsHost, while other host-chunk registers (side-effect / extended)
+    // emit kHostRegs chunks handled by PacketWriteRegistersHost. Both preserve
+    // elide_unchanged_registers_ for GPU Recorder.
     struct PackedChunk {
       enum Kind : uint8_t {
         kWords = 0,
@@ -101,9 +108,11 @@ struct CommandProcessor::D3dListCompiler {
         kRegsMem = 8,
         kRegsOne = 9,
         kWaitRegMem = 10,
+        kHostRegs = 11,
       };
       Kind kind = kWords;
       uint8_t shader_type = 0;
+      uint8_t shader_load_mask = 0;  // bit 0 = VS loaded inline in kWords, bit 1 = PS loaded inline in kWords
       uint32_t word_offset = 0;
       uint32_t word_count = 0;
       uint32_t draw_count = 0;
@@ -115,6 +124,7 @@ struct CommandProcessor::D3dListCompiler {
       uint32_t dword_count = 0;
       uint32_t plan_op_index = 0;
       Shader* shader_ptr = nullptr;
+      Shader* last_ps_shader = nullptr;  // for kWords with shader_load_mask bit 1 (shader_ptr holds last VS)
     };
     struct EndReg {
       uint32_t index;
@@ -169,6 +179,10 @@ struct CommandProcessor::D3dListCompiler {
     bool skip3_pure_skippable = false;
     uint32_t skip3_last_vs_op = UINT32_MAX;
     uint32_t skip3_last_ps_op = UINT32_MAX;
+    Shader* skip3_last_vs_shader = nullptr;
+    Shader* skip3_last_ps_shader = nullptr;
+    uint32_t skip3_shader_swap = UINT32_MAX;
+    uint64_t skip3_shader_mem_epoch = 0;
   };
 
   struct FastSlot {

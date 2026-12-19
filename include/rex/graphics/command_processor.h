@@ -102,6 +102,10 @@ class CommandProcessor {
 
   uint32_t counter() const { return counter_; }
   void increment_counter() { counter_++; }
+  // Called after the guest's vblank interrupt handler has run.
+  void OnVblankDispatched() {
+    if (vblank_event_) vblank_event_->Set();
+  }
 
   Shader* active_vertex_shader() const { return active_vertex_shader_; }
   Shader* active_pixel_shader() const { return active_pixel_shader_; }
@@ -431,6 +435,10 @@ class CommandProcessor {
   virtual void OnIdentifiedShaderLoaded(xenos::ShaderType shader_type, Shader* shader) {
     (void)shader_type; (void)shader;
   }
+  // When true (split record thread + decode-time callbacks on deko3d), the decoder drops
+  // registers the recorder never reads (0x21F9 VGT_EVENT_INITIATOR, 0x5000..0x5002 fetch flushes,
+  // and non-DC_LUT < 0x2000 registers whose side effects already ran on the decoder).
+  virtual bool SkipsDeadRecordRegisters() const { return false; }
   // Recorder-ordered occlusion queries (PM4_EVENT_WRITE_ZPD): when true, ReplayEventWriteZpd
   // enqueues a plain-data kRecordEventWriteZpd record (with record_split_) or invokes
   // ExecuteEventWriteZpd directly so the backend brackets draws with host GPU counters on the
@@ -457,6 +465,8 @@ class CommandProcessor {
     uint32_t address = 0;
     const uint32_t* ucode = nullptr;
     uint32_t dword_count = 0;
+    bool is_inline = false;
+    Shader* pre_identified = nullptr;
   };
   const SkippedShaderLoad& skipped_shader_load(bool is_ps) const { return d3d_skipped_load_[is_ps]; }
   uint64_t skipped_shader_load_seq(bool is_ps) const { return d3d_skipped_load_seq_[is_ps]; }
@@ -473,6 +483,7 @@ class CommandProcessor {
   // The tiling pass of the draw being issued (IssueDraw, IssueCopy): the decoder's at the draw's packet.
   int32_t DrawTilingPass() const { return draw_tiling_pass_; }
   bool record_split() const { return record_split_; }
+  bool decode_time_callbacks() const { return decode_time_callbacks_; }
   uint32_t trace_ib_depth() const { return trace_ib_depth_; }
   // Inline fast-path for SkipMode(): avoids an out-of-line call on every packet (~90k/frame) when not skipping.
   int32_t SkipModeFast() const {
@@ -522,6 +533,9 @@ class CommandProcessor {
   // `base` is already in host (little-endian) byte order; avoids double byte-swap on cached replays.
   void PacketWriteRegistersHost(uint32_t start_index, const uint32_t* base,
                                 uint32_t num_registers);
+  // Fast path for float constant chunks (0x4000..0x47FF, host byte order, record_split_ + elision only).
+  [[gnu::hot]] void PacketWriteFloatConstantsHost(uint32_t start_index, const uint32_t* base,
+                                                  uint32_t num_registers);
   // Fast path when record_split_ && elide_unchanged_registers_ && !hooks && !record_cost_enabled_.
   void PacketWriteRegistersFromMemFast(uint32_t start_index, const uint32_t* base,
                                        uint32_t num_registers);
@@ -633,6 +647,9 @@ class CommandProcessor {
   uint32_t read_ptr_writeback_ptr_ = 0;
 
   std::unique_ptr<rex::thread::Event> write_ptr_index_event_;
+  // Set after each guest vblank interrupt: WAIT_REG_MEM sleeps on it, so a value
+  // the interrupt handler changes (swap/flip waits) ends the wait at once.
+  std::unique_ptr<rex::thread::Event> vblank_event_;
   std::atomic<uint32_t> write_ptr_index_;
   std::atomic<bool> write_ptr_waiting_{false};
   // Torchlight : réinitialisation de l'anneau demandée par le thread du jeu (InitializeRingBuffer), appliquée par le
@@ -702,8 +719,12 @@ class CommandProcessor {
  protected:
   static constexpr uint32_t kRecordRun = 0;
   static constexpr uint32_t kRecordOne = 1;
-  // Optional fast path for backends to process consecutive kRecordRun / kRecordOne register ops
-  // inline without per-op virtual dispatch. Returns number of words consumed, or 0 to fall back.
+  static constexpr uint32_t kRecordLoadShader = 4;
+  static constexpr size_t kLoadShaderRecordWords = 7;
+  static constexpr uint32_t kIdentifiedLoad = 0xFFFFFFFFu;
+  // Optional fast path for backends to process consecutive kRecordRun / kRecordOne /
+  // kRecordLoadShader(kIdentifiedLoad) ops inline without per-op virtual dispatch.
+  // Returns number of words consumed, or 0 to fall back.
   virtual size_t ExecuteRecordRegisterRun(const uint32_t* words, size_t count) {
     (void)words;
     (void)count;
@@ -778,30 +799,63 @@ class CommandProcessor {
     std::vector<std::function<void()>> fns;
   };
   static constexpr uint32_t kRecordCall = 2;
+  // Compact 48-byte (12-word) draw record, down from 64 bytes (16 words): the
+  // index buffer fields are stored inline instead of as a 24-byte IndexBufferInfo
+  // (whose size_t length padded the struct), and the small flags share one word.
+  // ExecuteDrawRecord reconstructs IndexBufferInfo for the backend only when the
+  // draw is indexed. This cuts the per-draw record copy and the batch buffer by 25%.
   struct DrawRecord {
     uint32_t packet;
     uint32_t initiator;
-    uint32_t is_indexed;
-    // PD-1.1: the draw packet's register writes the record carries instead of
-    // single-register entries: 0 (written as entries), 1 (VGT_DRAW_INITIATOR)
-    // or 3 (and VGT_DMA_BASE and VGT_DMA_SIZE).
-    uint32_t fused_registers;
     uint32_t dma_base;
     uint32_t dma_size;
-    IndexBufferInfo index_buffer_info;
+    uint32_t index_guest_base;
+    uint32_t index_count;
+    uint32_t index_length;
+    // bit 0: indexed; bits 1-2: fused_registers (0, 1 or 3); bit 3: index format
+    // (0 = Int16, 1 = Int32); bits 4-5: index endianness (xenos::Endian).
+    uint32_t flags;
     const char* opcode_name;
     // The tiling pass of the bin select when the packet was decoded (TilingPassOfSelect): with gpu_record_thread
     // the recorder cannot read bin_select_, which the decoder has moved on.
     int32_t tiling_pass;
     // The innermost indirect buffer the draw packet was in (decoder side),
     // for censuses that group draws by command buffer.
-    uint32_t list_ptr = 0;
+    uint32_t list_ptr;
+
+    [[gnu::always_inline]] bool is_indexed() const { return (flags & 1u) != 0; }
+    [[gnu::always_inline]] uint32_t fused_registers() const { return (flags >> 1) & 3u; }
+    [[gnu::always_inline]] xenos::IndexFormat index_format() const {
+      return xenos::IndexFormat((flags >> 3) & 1u);
+    }
+    [[gnu::always_inline]] xenos::Endian index_endianness() const {
+      return xenos::Endian((flags >> 4) & 3u);
+    }
+    [[gnu::always_inline]] void set_flags(bool indexed, uint32_t fused, xenos::IndexFormat format,
+                                          xenos::Endian endianness) {
+      flags = (indexed ? 1u : 0u) | ((fused & 3u) << 1) | ((uint32_t(format) & 1u) << 3) |
+              ((uint32_t(endianness) & 3u) << 4);
+    }
   };
+  static_assert(sizeof(DrawRecord) == 48, "DrawRecord must stay 12 words");
   static constexpr uint32_t kRecordDraw = 3;
+  // Draws per record batch. 32 keeps the recorder close behind the decoder (half
+  // the latency of 64 to the recorder and to the fence/swap that publishes it)
+  // while keeping batch dispatch amortized; the probe and call paths use 32 too.
+  static constexpr uint32_t kRecordBatchDraws = 32;
+  // Single hot emission path for all draw record producers (decoder, D3D draw
+  // path, display-list replay): one allocation, one 48-byte copy, one threshold test.
+  [[gnu::always_inline]] void RecordDraw(const DrawRecord& record) {
+    RecordWords& words = record_batch_->words;
+    uint32_t* dst = words.Alloc(1 + kDrawRecordWords);
+    dst[0] = kRecordDraw;
+    std::memcpy(dst + 1, &record, sizeof(record));
+    if (++record_batch_draws_ >= kRecordBatchDraws || words.size() >= 65536) {
+      PublishRecordBatch();
+    }
+  }
   // PD-1.2: an IM_LOAD as data (type, guest address, dword count, microcode
   // pointer and hash, 64 bits each) instead of a closure.
-  static constexpr uint32_t kRecordLoadShader = 4;
-  static constexpr size_t kLoadShaderRecordWords = 7;
   void ExecuteLoadShaderRecord(const uint32_t* words);
   // Plain-data records for EVENT_WRITE_SHD and XE_SWAP so fences and swaps never heap-allocate a std::function.
   static constexpr uint32_t kRecordEventWriteShd = 5;
@@ -810,11 +864,16 @@ class CommandProcessor {
   static constexpr size_t kXeSwapRecordWords = 3;         // frontbuffer_ptr, width, height
   static constexpr uint32_t kRecordEventWriteZpd = 7;
   static constexpr size_t kEventWriteZpdRecordWords = 2;  // sample_count_addr, later_tile (0/1)
+  // Zero-copy reference to an immutable compiled packed_words slice (ptr_lo, ptr_hi, word_count, tiling_override).
+  static constexpr uint32_t kRecordRef = 8;
+  static constexpr size_t kRecordRefWords = 4;
+  static constexpr int32_t kTilingPassNoOverride = INT32_MIN;
+  void RetirePackedWords(std::vector<uint32_t>&& words);
+  void ReclaimRetiredPackedWords();
   void ExecuteEventWriteShdRecord(const uint32_t* words);
   void ExecuteXeSwapRecord(uint32_t frontbuffer_ptr, uint32_t frontbuffer_width, uint32_t frontbuffer_height);
   // A load the backend identified on the decoder (IdentifyShaderOnDecoder): its record's dword count is this mark and
   // its pointer is the Shader. false: not identified, the load takes the hashed path.
-  static constexpr uint32_t kIdentifiedLoad = 0xFFFFFFFFu;
   bool RecordIdentifiedShaderLoad(xenos::ShaderType shader_type, uint32_t addr, const uint32_t* ucode,
                                   uint32_t size_dwords);
   // The decoder's last recorded hashed load by shader type (vertex, pixel):
@@ -858,11 +917,13 @@ class CommandProcessor {
     // Fast paths: above highest kept range (0x4806) or strictly between 0x2330 and 0x4800.
     if (first >= 0x4806) return true;
     if (first >= 0x2330 && last < 0x4800) return true;
-    // Mode 3 kept ranges: fences, events, render targets, windows, copies, resolves, fetch 0.
+    // Mode 3 kept ranges: fences, events, render targets, windows, PA_SU_VTX_CNTL (0x2302,
+    // read by RB_COPY resolve-rect half-pixel offset), copies, resolves, fetch 0.
     if (first < 0x2010) return false;
     if (first < 0x2090 && last >= 0x2080) return false;
     if (first < 0x21FA && last >= 0x21F9) return false;
     if (first < 0x2210 && last >= 0x2200) return false;
+    if (first <= 0x2302 && last >= 0x2302) return false;
     if (first < 0x2330 && last >= 0x2310) return false;
     if (first < 0x4806 && last >= 0x4800) return false;
     return true;
@@ -878,7 +939,16 @@ class CommandProcessor {
   static bool ConstantPacketRange(const memory::RingBuffer& reader, uint32_t opcode,
                                   uint32_t count, uint32_t* first, uint32_t* registers);
   // A predicated type-3 packet that the bin mask and select drop.
-  bool PredicatedOut(uint32_t packet, uint32_t opcode) const;
+  [[gnu::always_inline]] bool PredicatedOut(uint32_t packet, uint32_t opcode) const {
+    if (!(packet & 1)) return false;
+    // Fast path: select is always a superset of bin_select_, so if (bin_select_ & bin_mask_) != 0
+    // and opcode != PM4_XE_SWAP (0x64), any_pass is guaranteed true without computing tile_state.
+    if ((bin_select_ & bin_mask_) != 0 && opcode != 0x64u) [[likely]] {
+      return false;
+    }
+    return PredicatedOutSlow(opcode);
+  }
+  bool PredicatedOutSlow(uint32_t opcode) const;
 
   // DL-1.2 D3D-level draws (rex/system/d3d_draw.h): a marker opens a window
   // over the packets of one guest draw call, which ends at its draw packet.
@@ -895,7 +965,7 @@ class CommandProcessor {
                     uint32_t count);
   // Closes the window; in draw mode applies the skipped state first.
   void D3dDrawAbort(uint32_t reason);
-  void D3dDrawApplyState(const system::d3d_draw::Description& description);
+  void D3dDrawApplyState(const system::d3d_draw::Description& description, int32_t skip_mode = 0);
   void D3dDrawVerify(const memory::RingBuffer& reader, uint32_t packet, uint32_t opcode,
                      uint32_t count);
   // Draws the description's draw packet (indexed, or auto-index with
@@ -927,6 +997,111 @@ class CommandProcessor {
   bool d3d_list_fused_draw_ = false;
   bool trace_ib_writers_ = false;
   bool d3d_list_already_tried_ = false;
+  // Bumped on PM4_MEM_WRITE / PM4_COND_WRITE / PM4_REG_TO_MEM only when writing a guest physical
+  // page touched by a compiled DL-2.1 list or Depth-1 tile tape (16 KB bitset over 512 MB RAM).
+  uint32_t mem_write_epoch_ = 0;
+  std::array<uint64_t, 2048> compiled_list_pages_{};
+  [[gnu::always_inline]] void MarkCompiledListPages(uint32_t phys_addr, uint32_t dword_count) noexcept {
+    if (!dword_count) return;
+    const uint32_t base = phys_addr & 0x1FFFFFFFu;
+    const uint32_t first_page = base >> 12;
+    const uint32_t last_page = std::min<uint32_t>((base + dword_count * 4u - 1u) >> 12, 131071u);
+    for (uint32_t p = first_page; p <= last_page; ++p) {
+      compiled_list_pages_[p >> 6] |= (uint64_t(1) << (p & 63u));
+    }
+  }
+  [[gnu::always_inline]] void NoteGpuMemoryWrite(uint32_t phys_addr, uint32_t bytes) noexcept {
+    if (!bytes) return;
+    const uint32_t base = phys_addr & 0x1FFFFFFFu;
+    const uint32_t first_page = base >> 12;
+    const uint32_t last_page = std::min<uint32_t>((base + bytes - 1u) >> 12, 131071u);
+    for (uint32_t p = first_page; p <= last_page; ++p) {
+      if (compiled_list_pages_[p >> 6] & (uint64_t(1) << (p & 63u))) [[unlikely]] {
+        ++mem_write_epoch_;
+        return;
+      }
+    }
+  }
+
+  // Per-frame Depth-1 later-tile fast-skip tape: records the compact non-skippable ops
+  // of a Depth-1 tiling IB during Tile 0 (or Tile 1) so Tile 1 & Tile 2 replay only kept
+  // state/nested-IB ops without re-walking hundreds of thousands of skippable dwords.
+  struct Depth1TapeOp {
+    enum Kind : uint8_t {
+      kType0 = 0,
+      kBinMaskLo = 1,
+      kBinMaskHi = 2,
+      kBinMask = 3,
+      kNestedIb = 4,
+      kEventWrite = 5,
+      kWaitRegMem = 6,
+      kImLoad = 7,
+      kType3At = 8,
+      kImLoadImmediate = 9,
+      kSliceMarker = 10,
+    };
+    Kind kind = kType0;
+    uint8_t predicated = 0;
+    uint8_t opcode = 0;
+    uint32_t offset = 0;
+    uint32_t raw_header = 0;
+  };
+  struct Depth1TapeCheck {
+    uint32_t offset = 0;
+    uint32_t raw = 0;
+  };
+  // Pre-replay guard verifying every active PA_SC_WINDOW_OFFSET (0x2080) write in the taped IB
+  // keeps window_y != 0 on the replayed tile (ported from D3dListCompiler::Skip3Guard).
+  struct Depth1WindowGuard {
+    enum Kind : uint8_t {
+      kBinMaskLo = 0,
+      kBinMaskHi = 1,
+      kBinMask = 2,
+      kInlineWindow = 3,
+      kIndirectWindow = 4,
+    };
+    Kind kind = kBinMaskLo;
+    uint8_t predicated = 0;
+    uint32_t offset = 0;
+    uint32_t delta = 0;
+  };
+  struct Depth1TileTapeEntry {
+    uint64_t key = 0;
+    uint32_t swap_id = UINT32_MAX;
+    uint32_t mem_epoch = 0;
+    uint32_t self_mem_writes = 0;
+    uint32_t skipped_draws = 0;
+    uint32_t skipped_const_packets = 0;
+    uint32_t last_vs_im_offset = UINT32_MAX;
+    uint32_t last_vs_im_raw = 0;
+    uint32_t last_ps_im_offset = UINT32_MAX;
+    uint32_t last_ps_im_raw = 0;
+    bool last_vs_im_inline = false;
+    bool last_ps_im_inline = false;
+    Shader* last_vs_im_shader = nullptr;
+    Shader* last_ps_im_shader = nullptr;
+    bool valid = false;
+    bool aborted = false;
+    bool requires_non_copy_entry = false;
+    std::vector<Depth1TapeOp> ops;
+    std::vector<Depth1TapeCheck> sample_checks;
+    std::vector<Depth1WindowGuard> window_guards;
+  };
+  static constexpr size_t kMaxDepth1Tapes = 32;
+  std::array<Depth1TileTapeEntry, kMaxDepth1Tapes> depth1_tapes_{};
+  uint32_t depth1_tape_next_ = 0;
+  uint64_t depth1_tape_replays_ = 0;
+  uint64_t depth1_tape_recorded_ = 0;
+  uint64_t depth1_tape_aborted_ = 0;
+  uint64_t depth1_tape_abort_bin_select_ = 0;
+  uint64_t depth1_tape_abort_marker_ = 0;
+  uint64_t depth1_tape_abort_window_ = 0;
+  uint64_t depth1_tape_abort_cap_ = 0;
+  uint64_t depth1_tape_abort_epoch_ = 0;
+  uint64_t depth1_tape_abort_other_ = 0;
+  uint64_t depth1_tape_dwords_skipped_ = 0;
+  bool ReplayDepth1TileTape(Depth1TileTapeEntry& entry, const uint32_t* ib_words,
+                            uint32_t count, memory::RingBuffer& reader);
   // Fast inline PM4_WAIT_REG_MEM for unpredicated 5-word packets; returns false when polling/waiting is needed.
   bool ExecuteWaitRegMemInline(const uint32_t* payload);
   // Write watch on guest physical pages (d3d_shader_cache.cpp), shared by the
@@ -982,6 +1157,8 @@ class CommandProcessor {
   void StopRecordThread();
   void RecordThreadMain();
   void ExecuteRecordBatch(RecordBatch& batch);
+  void ExecuteRecordWordSlice(RecordBatch& batch, const uint32_t* words, size_t count,
+                              int32_t tiling_override);
   void ExecuteRecordBatchTimed(RecordBatch& batch);
   bool record_split_ = false;
   int32_t draw_tiling_pass_ = -1;
@@ -1036,19 +1213,25 @@ class CommandProcessor {
   const RecordBatch* last_constant_run_batch_ = nullptr;
   size_t last_constant_run_offset_ = 0;
   size_t last_constant_run_end_ = 0;
+  // Lock-free SPSC rings for RecordBatch handoff (GPU Commands <-> GPU Recorder) + return ring.
+  static constexpr uint32_t kRecordRingSize = 256;
+  static constexpr uint32_t kRecordRingMask = kRecordRingSize - 1;
+  RecordBatch* record_ring_[kRecordRingSize] = {};
+  alignas(64) std::atomic<uint32_t> record_ring_head_{0};
+  alignas(64) std::atomic<uint32_t> record_ring_tail_{0};
+  alignas(64) std::atomic<uint32_t> record_recorder_sleeping_{0};
+  RecordBatch* record_return_ring_[kRecordRingSize] = {};
+  alignas(64) std::atomic<uint32_t> record_return_head_{0};
+  alignas(64) std::atomic<uint32_t> record_return_tail_{0};
   std::mutex record_mutex_;
   std::condition_variable record_ready_;
   std::condition_variable record_done_;
-  std::deque<std::unique_ptr<RecordBatch>> record_queue_;
-  std::vector<std::unique_ptr<RecordBatch>> record_free_;
-  uint64_t record_published_ = 0;
-  std::atomic<uint64_t> record_completed_{0};
-  // PD-1.5, under record_mutex_: whether the recorder sleeps on record_ready_
-  // and how many RecordSync callers wait on record_done_, so each side
-  // notifies only when someone waits.
-  bool record_recorder_waiting_ = false;
-  uint32_t record_sync_waiters_ = 0;
-  bool record_stop_ = false;
+  alignas(64) uint64_t record_published_ = 0;
+  alignas(64) std::atomic<uint64_t> record_completed_{0};
+  alignas(64) std::atomic<uint32_t> record_sync_waiters_atomic_{0};
+  alignas(64) std::atomic<bool> record_stop_atomic_{false};
+  // Decoder-owned retired packed_words buffers kept alive until record_completed_ passes their sequence.
+  std::deque<std::pair<uint64_t, std::vector<uint32_t>>> retired_packed_words_;
   system::object_ref<system::XHostThread> record_thread_;
 
   reg::DC_LUT_30_COLOR gamma_ramp_256_entry_table_[256] = {};

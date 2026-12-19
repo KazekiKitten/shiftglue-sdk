@@ -190,6 +190,48 @@ inline uint64_t HashWordsCrc32c(const uint32_t* words, uint32_t count) {
 #endif
 }
 
+// 8-phase line-sampled CRC32C for proven-immutable Tile-0 display lists (count > 64):
+// hashes head 16 words + tail 16 words + every 8th 64-byte line for `phase` (0..7).
+inline uint64_t HashWordsPhaseCrc32c(const uint32_t* words, uint32_t count, uint32_t phase) {
+  const uint8_t* p = reinterpret_cast<const uint8_t*>(words);
+#if defined(__ARM_FEATURE_CRC32)
+  uint32_t a = ~0u ^ phase;
+  uint32_t b = 0x6A09E667u ^ count;
+  uint32_t c = 0xBB67AE85u ^ count;
+  uint32_t d = 0x3C6EF372u ^ count;
+  auto mix64 = [&](const uint8_t* q) {
+    uint64_t v0, v1, v2, v3, v4, v5, v6, v7;
+    std::memcpy(&v0, q + 0, 8);
+    std::memcpy(&v1, q + 8, 8);
+    std::memcpy(&v2, q + 16, 8);
+    std::memcpy(&v3, q + 24, 8);
+    a = __crc32cd(a, v0);
+    b = __crc32cd(b, v1);
+    c = __crc32cd(c, v2);
+    d = __crc32cd(d, v3);
+    std::memcpy(&v4, q + 32, 8);
+    std::memcpy(&v5, q + 40, 8);
+    std::memcpy(&v6, q + 48, 8);
+    std::memcpy(&v7, q + 56, 8);
+    a = __crc32cd(a, v4);
+    b = __crc32cd(b, v5);
+    c = __crc32cd(c, v6);
+    d = __crc32cd(d, v7);
+  };
+  mix64(p);
+  mix64(p + size_t(count - 16u) * 4u);
+  const uint32_t mid_end = count - 16u;
+  for (uint32_t w = 16u + phase * 16u; w + 16u <= mid_end; w += 128u) {
+    mix64(p + size_t(w) * 4u);
+  }
+  a = __crc32cw(a, c);
+  b = __crc32cw(b, d);
+  return (uint64_t(a) << 32) | b;
+#else
+  return HashWordsCrc32c(words, count);
+#endif
+}
+
 constexpr uint32_t kConstantBase[] = {0x4000, 0x4800, 0x4900, 0x4908, 0x2000};
 
 // Generic packets the verify model can step over: they write no compared
@@ -543,20 +585,17 @@ bool DecodePlanDrawRecord(const Op& op, const uint32_t* words, DrawRec& out) {
     const uint32_t index_size_bytes =
         vgt_draw_initiator.index_size == xenos::IndexFormat::kInt16 ? sizeof(uint16_t)
                                                                     : sizeof(uint32_t);
-    record.is_indexed = 1;
-    record.fused_registers = 3;
     record.dma_base = dma_base;
     record.dma_size = vgt_dma_size.value;
-    record.index_buffer_info.guest_base = dma_base & ~(index_size_bytes - 1);
-    record.index_buffer_info.endianness = vgt_dma_size.swap_mode;
-    record.index_buffer_info.format = vgt_draw_initiator.index_size;
-    record.index_buffer_info.length = vgt_dma_size.num_words * index_size_bytes;
-    record.index_buffer_info.count = vgt_draw_initiator.num_indices;
+    record.index_guest_base = dma_base & ~(index_size_bytes - 1);
+    record.index_length = vgt_dma_size.num_words * index_size_bytes;
+    record.index_count = vgt_draw_initiator.num_indices;
+    record.set_flags(true, 3, vgt_draw_initiator.index_size, vgt_dma_size.swap_mode);
   } else if (vgt_draw_initiator.source_select == xenos::SourceSelect::kAutoIndex) {
-    record.is_indexed = 0;
-    record.fused_registers = 1;
-    record.index_buffer_info.guest_base = 0;
-    record.index_buffer_info.length = 0;
+    record.index_guest_base = 0;
+    record.index_count = 0;
+    record.index_length = 0;
+    record.set_flags(false, 1, xenos::IndexFormat::kInt16, xenos::Endian::kNone);
   } else {
     return false;
   }
@@ -566,7 +605,7 @@ bool DecodePlanDrawRecord(const Op& op, const uint32_t* words, DrawRec& out) {
 
 }  // namespace
 
-bool CommandProcessor::D3dListExecute(uint32_t ptr, uint32_t count) {
+[[gnu::hot]] bool CommandProcessor::D3dListExecute(uint32_t ptr, uint32_t count) {
   D3dListCompiler& c = *d3d_lists_;  // made at the swap that set the mode
   using Op = D3dListCompiler::Op;
   ++c.stats.runs;
@@ -596,22 +635,37 @@ bool CommandProcessor::D3dListExecute(uint32_t ptr, uint32_t count) {
       entry_skip_mode >= 3 && !decoder_capture_hook_ && !record_cost_enabled_ && !d3d_draw_open_ &&
       (decode_regs().values[XE_GPU_REG_RB_MODECONTROL] & 0x7u) != 6u) {
     ++c.stats.checked;
-    c.stats.check_words += list.checks.size() + list.skip3_guards.size();
+    bool skip3_same_swap_clean = false;
     {
       const D3dListCompiler::Check* ck = list.checks.data();
       const size_t n_ck = list.checks.size();
       uint32_t diff = 0;
-      size_t i = 0;
-      for (; i + 4 <= n_ck; i += 4) {
-        diff |= (words[ck[i].offset] ^ ck[i].raw) |
-                (words[ck[i + 1].offset] ^ ck[i + 1].raw) |
-                (words[ck[i + 2].offset] ^ ck[i + 2].raw) |
-                (words[ck[i + 3].offset] ^ ck[i + 3].raw);
-      }
-      for (; i < n_ck; ++i) {
-        diff |= words[ck[i].offset] ^ ck[i].raw;
+      const bool same_swap_clean =
+          list.last_clean_swap == c.swaps && list.last_clean_mem_epoch == mem_write_epoch_ &&
+          list.dirty == 0 && list.changes == 0 && n_ck >= 2;
+      skip3_same_swap_clean = same_swap_clean;
+      if (same_swap_clean) [[likely]] {
+        c.stats.check_words += 2 + list.skip3_guards.size();
+        diff = (words[ck[0].offset] ^ ck[0].raw) |
+               (words[ck[n_ck - 1].offset] ^ ck[n_ck - 1].raw);
+      } else {
+        c.stats.check_words += n_ck + list.skip3_guards.size();
+        size_t i = 0;
+        for (; i + 4 <= n_ck; i += 4) {
+          if (i + 8 < n_ck) {
+            __builtin_prefetch(words + ck[i + 8].offset);
+          }
+          diff |= (words[ck[i].offset] ^ ck[i].raw) |
+                  (words[ck[i + 1].offset] ^ ck[i + 1].raw) |
+                  (words[ck[i + 2].offset] ^ ck[i + 2].raw) |
+                  (words[ck[i + 3].offset] ^ ck[i + 3].raw);
+        }
+        for (; i < n_ck; ++i) {
+          diff |= words[ck[i].offset] ^ ck[i].raw;
+        }
       }
       if (diff != 0) [[unlikely]] {
+        list.last_clean_swap = UINT32_MAX;
         list.compiled = false;
         list.skip3_pure_skippable = false;
         list.skip3_steps.clear();
@@ -619,6 +673,9 @@ bool CommandProcessor::D3dListExecute(uint32_t ptr, uint32_t count) {
         list.watched = false;
         list.plan_valid = false;
         list.plan_aux_built = false;
+        list.skip3_last_vs_shader = nullptr;
+        list.skip3_last_ps_shader = nullptr;
+        list.skip3_shader_swap = UINT32_MAX;
         list.packed_valid = false;
         list.packed_attempted = false;
         list.packed_writes_window_offset = false;
@@ -691,16 +748,34 @@ bool CommandProcessor::D3dListExecute(uint32_t ptr, uint32_t count) {
         c.stats.tile_untile_skipped[tile] += list.draws;
       }
       using Step = D3dListCompiler::List::Skip3Step;
+      uint32_t* const skip3_shadow = record_split_ ? decode_register_file_->values : nullptr;
       for (const Step& step : list.skip3_steps) {
         switch (step.kind) {
           case Step::kRegLive: {
             if (step.predicated && PredicatedOut(1u, step.opcode)) break;
             const uint32_t val = Swap(words[step.word_or_addr]);
-            if (step.reg_or_first >= 0x2000 &&
-                step.reg_or_first != XE_GPU_REG_VGT_EVENT_INITIATOR) {
-              PacketWriteRegistersHost(step.reg_or_first, &val, 1);
+            const uint32_t reg = step.reg_or_first;
+            if (skip3_shadow && reg >= 0x2000 && reg < RegisterFile::kRegisterCount &&
+                (reg < XE_GPU_REG_VGT_EVENT_INITIATOR || reg > XE_GPU_REG_VGT_DRAW_INITIATOR) &&
+                (reg < XE_GPU_REG_SHADER_CONSTANT_000_X ||
+                 reg > XE_GPU_REG_SHADER_CONSTANT_511_W)) [[likely]] {
+              uint32_t& slot = skip3_shadow[reg];
+              if (!elide_unchanged_registers_ || slot != val) {
+                slot = val;
+                last_constant_run_batch_ = nullptr;
+                RecordWords& dst_w = record_batch_->words;
+                uint32_t* dst = dst_w.Alloc(3);
+                dst[0] = kRecordOne;
+                dst[1] = reg;
+                dst[2] = val;
+                if (dst_w.size() >= 65536) {
+                  PublishRecordBatch();
+                }
+              }
+            } else if (reg >= 0x2000 && reg != XE_GPU_REG_VGT_EVENT_INITIATOR) {
+              PacketWriteRegistersHost(reg, &val, 1);
             } else {
-              PacketWriteRegister(step.reg_or_first, val);
+              PacketWriteRegister(reg, val);
             }
           } break;
           case Step::kBinMask: {
@@ -719,8 +794,10 @@ bool CommandProcessor::D3dListExecute(uint32_t ptr, uint32_t count) {
             PacketWriteRegistersFromMem(step.reg_or_first, src, step.count_or_pkt);
           } break;
           case Step::kEventWrite:
-            PacketWriteRegister(XE_GPU_REG_VGT_EVENT_INITIATOR,
-                                Swap(words[step.word_or_addr]) & 0x3Fu);
+            if (!SkipsDeadRecordRegisters()) {
+              PacketWriteRegister(XE_GPU_REG_VGT_EVENT_INITIATOR,
+                                  Swap(words[step.word_or_addr]) & 0x3Fu);
+            }
             break;
           case Step::kWaitRegMem: {
             if (!ExecuteWaitRegMemInline(words + step.word_or_addr + 1)) {
@@ -759,7 +836,7 @@ bool CommandProcessor::D3dListExecute(uint32_t ptr, uint32_t count) {
           const bool is_ps = shader_type == xenos::ShaderType::kPixel;
           d3d_skipped_load_[is_ps] = {
               true, shader_type, sop.payload,
-              memory_->TranslatePhysical<uint32_t*>(sop.payload), sop.count};
+              memory_->TranslatePhysical<uint32_t*>(sop.payload), sop.count, false};
           ++d3d_skipped_load_seq_[is_ps];
           d3d_skipped_loads_pending_ = true;
         } else {
@@ -767,8 +844,30 @@ bool CommandProcessor::D3dListExecute(uint32_t ptr, uint32_t count) {
         }
       } else {
         const uint32_t* ucode = words + sop.payload;
-        LoadInlineShader(shader_type, uint32_t(uintptr_t(ucode)), ucode, sop.count);
-        d3d_skipped_loads_pending_ = d3d_skipped_load_[0].valid || d3d_skipped_load_[1].valid;
+        if (!record_split_ || SupportsDecoderShaderIdentity()) {
+          const bool is_ps = shader_type == xenos::ShaderType::kPixel;
+          Shader* identified = nullptr;
+          if (record_split_ && SupportsDecoderShaderIdentity() && skip3_same_swap_clean) {
+            if (list.skip3_shader_swap != c.swaps ||
+                list.skip3_shader_mem_epoch != mem_write_epoch_) {
+              list.skip3_last_vs_shader = nullptr;
+              list.skip3_last_ps_shader = nullptr;
+              list.skip3_shader_swap = c.swaps;
+              list.skip3_shader_mem_epoch = mem_write_epoch_;
+            }
+            Shader*& slot = is_ps ? list.skip3_last_ps_shader : list.skip3_last_vs_shader;
+            if (!slot) {
+              slot = IdentifyShaderOnDecoder(shader_type, 0u, ucode, sop.count);
+            }
+            identified = slot;
+          }
+          d3d_skipped_load_[is_ps] = {true, shader_type, 0u, ucode, sop.count, true, identified};
+          ++d3d_skipped_load_seq_[is_ps];
+          d3d_skipped_loads_pending_ = true;
+        } else {
+          LoadInlineShader(shader_type, uint32_t(uintptr_t(ucode)), ucode, sop.count);
+          d3d_skipped_loads_pending_ = d3d_skipped_load_[0].valid || d3d_skipped_load_[1].valid;
+        }
       }
     };
     const uint32_t vs_idx = list.skip3_last_vs_op;
@@ -816,24 +915,92 @@ bool CommandProcessor::D3dListExecute(uint32_t ptr, uint32_t count) {
   list.hash_clean = false;
   if (list.compiled) {
     if (crc_watchable && list.has_content_hash) {
-      const uint64_t hash = HashWordsCrc32c(words, count);
-      if (hash == list.content_hash) {
+      bool fast_clean = false;
+      // Only skip full CRC32C hash on same-swap later-tile replays (entry_skip_mode >= 3); never
+      // apply the 2-word shortcut to non-tiled dynamic command lists (e.g. Scaleform HUD buffers).
+      if (entry_skip_mode >= 3 && list.last_clean_swap == c.swaps &&
+          list.last_clean_mem_epoch == mem_write_epoch_ && list.dirty == 0 && list.changes == 0 &&
+          list.checks.size() >= 2) {
+        const auto& ck0 = list.checks.front();
+        const auto& ckn = list.checks.back();
+        if (words[ck0.offset] == ck0.raw && words[ckn.offset] == ckn.raw) [[likely]] {
+          fast_clean = true;
+        }
+      }
+      if (fast_clean) {
         clean = true;
         list.hash_clean = true;
-      } else {
-        ++c.stats.dirty;
-        list.plan_valid = false;
-        list.plan_aux_built = false;
-        list.packed_valid = false;
-        list.packed_attempted = false;
-        if (++list.dirty >= D3dListCompiler::kVolatileDirty) {
-          // Payload patched repeatedly: stop full-buffer hashing and use check words only.
-          list.watch_off_until = c.swaps + D3dListCompiler::kWatchOffSwaps;
-          list.has_content_hash = false;
-          ++c.stats.watch_off;
+      } else if (list.has_phase_hashes && list.dirty == 0 && list.changes == 0 && count > 64 &&
+                 list.last_clean_swap != c.swaps &&
+                 list.last_clean_mem_epoch == mem_write_epoch_) {
+        const uint32_t phase = c.swaps & 7u;
+        if (HashWordsPhaseCrc32c(words, count, phase) == list.phase_hashes[phase]) [[likely]] {
+          clean = true;
+          list.hash_clean = true;
+          list.last_clean_swap = c.swaps;
+          list.last_clean_mem_epoch = mem_write_epoch_;
         } else {
-          // Record the new content hash; if it stabilizes on the next run, plan rebuilds then.
-          list.content_hash = hash;
+          list.stable_runs = 0;
+          list.has_phase_hashes = false;
+          list.last_clean_swap = UINT32_MAX;
+          ++c.stats.dirty;
+          list.plan_valid = false;
+          list.plan_aux_built = false;
+          list.skip3_last_vs_shader = nullptr;
+          list.skip3_last_ps_shader = nullptr;
+          list.skip3_shader_swap = UINT32_MAX;
+          list.packed_valid = false;
+          list.packed_attempted = false;
+          const uint64_t full_hash = HashWordsCrc32c(words, count);
+          if (++list.dirty >= D3dListCompiler::kVolatileDirty) {
+            list.watch_off_until = c.swaps + D3dListCompiler::kWatchOffSwaps;
+            list.has_content_hash = false;
+            ++c.stats.watch_off;
+          } else {
+            list.content_hash = full_hash;
+          }
+        }
+      } else {
+        const uint64_t hash = HashWordsCrc32c(words, count);
+        if (hash == list.content_hash) {
+          clean = true;
+          list.hash_clean = true;
+          const bool once_per_swap = (list.last_clean_swap != c.swaps);
+          list.last_clean_swap = c.swaps;
+          list.last_clean_mem_epoch = mem_write_epoch_;
+          if (once_per_swap && list.dirty == 0 && list.changes == 0 && count > 64 &&
+              !list.has_phase_hashes) {
+            if (++list.stable_runs >= 16u) {
+              for (uint32_t ph = 0; ph < 8u; ++ph) {
+                list.phase_hashes[ph] = HashWordsPhaseCrc32c(words, count, ph);
+              }
+              list.has_phase_hashes = true;
+            }
+          } else if (!once_per_swap) {
+            list.stable_runs = 0;
+            list.has_phase_hashes = false;
+          }
+        } else {
+          list.stable_runs = 0;
+          list.has_phase_hashes = false;
+          list.last_clean_swap = UINT32_MAX;
+          ++c.stats.dirty;
+          list.plan_valid = false;
+          list.plan_aux_built = false;
+          list.skip3_last_vs_shader = nullptr;
+          list.skip3_last_ps_shader = nullptr;
+          list.skip3_shader_swap = UINT32_MAX;
+          list.packed_valid = false;
+          list.packed_attempted = false;
+          if (++list.dirty >= D3dListCompiler::kVolatileDirty) {
+            // Payload patched repeatedly: stop full-buffer hashing and use check words only.
+            list.watch_off_until = c.swaps + D3dListCompiler::kWatchOffSwaps;
+            list.has_content_hash = false;
+            ++c.stats.watch_off;
+          } else {
+            // Record the new content hash; if it stabilizes on the next run, plan rebuilds then.
+            list.content_hash = hash;
+          }
         }
       }
     } else if (list.watched && d3d_list_watch_) {
@@ -874,6 +1041,9 @@ bool CommandProcessor::D3dListExecute(uint32_t ptr, uint32_t count) {
       list.watched = false;
       list.plan_valid = false;
       list.plan_aux_built = false;
+      list.skip3_last_vs_shader = nullptr;
+      list.skip3_last_ps_shader = nullptr;
+      list.skip3_shader_swap = UINT32_MAX;
       list.packed_valid = false;
       list.packed_attempted = false;
       list.packed_writes_window_offset = false;
@@ -917,6 +1087,9 @@ bool CommandProcessor::D3dListExecute(uint32_t ptr, uint32_t count) {
     list.skip3_guards.clear();
     list.skip3_last_vs_op = UINT32_MAX;
     list.skip3_last_ps_op = UINT32_MAX;
+    list.skip3_last_vs_shader = nullptr;
+    list.skip3_last_ps_shader = nullptr;
+    list.skip3_shader_swap = UINT32_MAX;
     if (watchable) snapshot_and_arm();
     ++c.stats.compiles;
     if (!CompileList<D3dListCompiler::List, Op>(words, count, list)) {
@@ -926,7 +1099,10 @@ bool CommandProcessor::D3dListExecute(uint32_t ptr, uint32_t count) {
       return fallback(D3dListCompiler::kUncompilable);
     }
     list.compiled = true;
+    list.stable_runs = 0;
+    list.has_phase_hashes = false;
     list.watched = watchable;
+    MarkCompiledListPages(ptr, count);
     bool pure_skip3 = true;
     uint32_t skip3_abort_reason = 5;
     Op skip3_abort_op{};
@@ -1177,6 +1353,8 @@ bool CommandProcessor::D3dListExecute(uint32_t ptr, uint32_t count) {
       list.skip3_guards = std::move(skip3_guards);
       list.skip3_last_vs_op = last_vs_op;
       list.skip3_last_ps_op = last_ps_op;
+      list.skip3_last_vs_shader = nullptr;
+      list.skip3_last_ps_shader = nullptr;
     } else {
       ++c.stats.skip3_aborts[skip3_abort_reason];
       if (c.skip3_abort_logs < 8) {
@@ -1362,6 +1540,7 @@ bool CommandProcessor::D3dListExecute(uint32_t ptr, uint32_t count) {
       list.packed_attempted = true;
       list.packed_valid = false;
       list.packed_writes_window_offset = false;
+      RetirePackedWords(std::move(list.packed_words));
       list.packed_words.clear();
       list.packed_chunks.clear();
       list.packed_draw_word_offsets.clear();
@@ -1397,22 +1576,37 @@ bool CommandProcessor::D3dListExecute(uint32_t ptr, uint32_t count) {
       Op pack_abort_op{};
       Chunk cur_chunk{};
       uint32_t words_chunk_count = 0;
-      auto flush_words_chunk = [&]() {
-        if (!chunk_open) return;
-        cur_chunk.word_count = uint32_t(list.packed_words.size()) - cur_chunk.word_offset;
-        if (cur_chunk.word_count) {
-          cur_chunk.tiling_offset_end = uint32_t(list.packed_draw_word_offsets.size());
-          cur_chunk.end_reg_begin = uint32_t(list.packed_end_regs.size());
-          for (uint32_t reg_idx : touched_regs) {
-            list.packed_end_regs.push_back({reg_idx, c.plan_known[reg_idx]});
-          }
-          cur_chunk.end_reg_end = uint32_t(list.packed_end_regs.size());
-          list.packed_chunks.push_back(cur_chunk);
-          ++words_chunk_count;
+      size_t last_words_chunk_idx = SIZE_MAX;
+      auto flush_deferred_shadow = [&]() {
+        if (touched_regs.empty() || last_words_chunk_idx == SIZE_MAX) {
+          touched_regs.clear();
+          advance_epoch();
+          return;
         }
+        Chunk& target = list.packed_chunks[last_words_chunk_idx];
+        target.end_reg_begin = uint32_t(list.packed_end_regs.size());
+        for (uint32_t reg_idx : touched_regs) {
+          list.packed_end_regs.push_back({reg_idx, c.plan_known[reg_idx]});
+        }
+        target.end_reg_end = uint32_t(list.packed_end_regs.size());
+        last_words_chunk_idx = SIZE_MAX;
         touched_regs.clear();
         advance_epoch();
-        chunk_open = false;
+      };
+      auto flush_words_chunk = [&](bool sync_shadow = true) {
+        if (chunk_open) {
+          cur_chunk.word_count = uint32_t(list.packed_words.size()) - cur_chunk.word_offset;
+          if (cur_chunk.word_count) {
+            cur_chunk.tiling_offset_end = uint32_t(list.packed_draw_word_offsets.size());
+            last_words_chunk_idx = list.packed_chunks.size();
+            list.packed_chunks.push_back(cur_chunk);
+            ++words_chunk_count;
+          }
+          chunk_open = false;
+        }
+        if (sync_shadow) {
+          flush_deferred_shadow();
+        }
       };
       auto ensure_words_chunk = [&]() {
         if (!chunk_open) {
@@ -1433,6 +1627,11 @@ bool CommandProcessor::D3dListExecute(uint32_t ptr, uint32_t count) {
         switch (op.kind) {
           case D3dListCompiler::kOpHost: {
             if (!op.count) break;
+            if (SkipsDeadRecordRegisters() &&
+                ((op.first == XE_GPU_REG_VGT_EVENT_INITIATOR && op.count == 1) ||
+                 (op.first >= 0x5000 && uint64_t(op.first) + op.count <= 0x5003))) {
+              break;
+            }
             if (touches_window_offset(op.first, op.count)) {
               writes_window_offset = true;
             }
@@ -1446,9 +1645,17 @@ bool CommandProcessor::D3dListExecute(uint32_t ptr, uint32_t count) {
                 (op.first <= XE_GPU_REG_SHADER_CONSTANT_511_W &&
                  uint64_t(op.first) + op.count > XE_GPU_REG_SHADER_CONSTANT_000_X);
             if (use_host_chunk) {
-              flush_words_chunk();
+              // Strictly float-constant runs (0x4000..0x47FF) use the constants fast path; other
+              // host chunks (side-effect / extended registers) keep PacketWriteRegistersHost.
+              // Pure float-constant runs are disjoint from touched_regs (non-float-constant
+              // state/fetch registers), so keep shadow end_regs coalesced across consecutive
+              // kWords/kFloatConst pairs.
+              const bool pure_float_const =
+                  op.first >= XE_GPU_REG_SHADER_CONSTANT_000_X &&
+                  uint64_t(op.first) + op.count <= XE_GPU_REG_SHADER_CONSTANT_511_W + 1u;
+              flush_words_chunk(!pure_float_const);
               Chunk fc{};
-              fc.kind = Chunk::kFloatConst;
+              fc.kind = pure_float_const ? Chunk::kFloatConst : Chunk::kHostRegs;
               fc.guest_addr = op.first;
               fc.dword_count = op.count;
               fc.word_offset = op.payload;
@@ -1471,7 +1678,7 @@ bool CommandProcessor::D3dListExecute(uint32_t ptr, uint32_t count) {
               list.packed_words.insert(list.packed_words.end(), vals, vals + op.count);
             }
             if (list.packed_words.size() - cur_chunk.word_offset >= 32768) {
-              flush_words_chunk();
+              flush_words_chunk(false);
             }
           } break;
           case D3dListCompiler::kOpRegs: {
@@ -1521,15 +1728,33 @@ bool CommandProcessor::D3dListExecute(uint32_t ptr, uint32_t count) {
               pack_aborted = true;
               break;
             }
-            flush_words_chunk();
-            Chunk sc{};
-            sc.kind = Chunk::kShaderInline;
-            sc.shader_type = uint8_t(op.first);
-            sc.shader_ptr = list.plan_inline_shaders[op.aux];
-            list.packed_chunks.push_back(sc);
+            Shader* const sh = list.plan_inline_shaders[op.aux];
+            const bool is_ps = op.first == uint32_t(xenos::ShaderType::kPixel);
+            ensure_words_chunk();
+            const uint8_t sh_bit = uint8_t(is_ps ? 2u : 1u);
+            Shader*& cur_sh = is_ps ? cur_chunk.last_ps_shader : cur_chunk.shader_ptr;
+            // Pack kRecordLoadShader(kIdentifiedLoad) directly inside kWords so shader loads
+            // never break zero-copy kRecordRef slices or ExecuteRecordRegisterRun loops; skip
+            // redundant consecutive loads of the exact same Shader* within the same kWords chunk.
+            if (!(cur_chunk.shader_load_mask & sh_bit) || cur_sh != sh) {
+              cur_sh = sh;
+              cur_chunk.shader_load_mask |= sh_bit;
+              const uint64_t pointer = uint64_t(reinterpret_cast<uintptr_t>(sh));
+              const size_t base_off = list.packed_words.size();
+              list.packed_words.resize(base_off + 1 + kLoadShaderRecordWords, 0u);
+              uint32_t* const dst = list.packed_words.data() + base_off;
+              dst[0] = kRecordLoadShader;
+              dst[1] = op.first;
+              dst[2] = 0u;
+              dst[3] = kIdentifiedLoad;
+              std::memcpy(dst + 4, &pointer, sizeof(pointer));
+              if (list.packed_words.size() - cur_chunk.word_offset >= 32768) {
+                flush_words_chunk(false);
+              }
+            }
           } break;
           case D3dListCompiler::kOpShaderGuest: {
-            flush_words_chunk();
+            flush_words_chunk(false);
             Chunk sc{};
             sc.kind = Chunk::kShaderGuest;
             sc.shader_type = uint8_t(op.first);
@@ -1540,7 +1765,7 @@ bool CommandProcessor::D3dListExecute(uint32_t ptr, uint32_t count) {
           case D3dListCompiler::kOpBin: {
             if (op.first == PM4_SET_BIN_MASK_LO || op.first == PM4_SET_BIN_MASK_HI ||
                 op.first == PM4_SET_BIN_MASK) {
-              flush_words_chunk();
+              flush_words_chunk(false);
               Chunk bc{};
               bc.kind = Chunk::kBinMask;
               bc.guest_addr = op.first;
@@ -1572,7 +1797,7 @@ bool CommandProcessor::D3dListExecute(uint32_t ptr, uint32_t count) {
             DrawRecord record = list.plan_draws[op.aux];
             record.tiling_pass = build_tiling_pass;
             touch_end_reg(XE_GPU_REG_VGT_DRAW_INITIATOR, record.initiator);
-            if (record.is_indexed) {
+            if (record.is_indexed()) {
               touch_end_reg(XE_GPU_REG_VGT_DMA_BASE, record.dma_base);
               touch_end_reg(XE_GPU_REG_VGT_DMA_SIZE, record.dma_size);
             }
@@ -1586,7 +1811,7 @@ bool CommandProcessor::D3dListExecute(uint32_t ptr, uint32_t count) {
             ++total_draws;
             if (cur_chunk.draw_count >= 32 ||
                 list.packed_words.size() - cur_chunk.word_offset >= 32768) {
-              flush_words_chunk();
+              flush_words_chunk(false);
             }
           } break;
           case D3dListCompiler::kOpPacket: {
@@ -1608,14 +1833,16 @@ bool CommandProcessor::D3dListExecute(uint32_t ptr, uint32_t count) {
                 }
               }
             } else if (opc == PM4_EVENT_WRITE && !pkt_pred && pkt_cnt == 1) {
-              const uint32_t event_val = Swap(words[op.offset + 1]) & 0x3Fu;
-              touch_end_reg(XE_GPU_REG_VGT_EVENT_INITIATOR, event_val);
-              ensure_words_chunk();
-              list.packed_words.push_back(kRecordOne);
-              list.packed_words.push_back(XE_GPU_REG_VGT_EVENT_INITIATOR);
-              list.packed_words.push_back(event_val);
-              if (list.packed_words.size() - cur_chunk.word_offset >= 32768) {
-                flush_words_chunk();
+              if (!SkipsDeadRecordRegisters()) {
+                const uint32_t event_val = Swap(words[op.offset + 1]) & 0x3Fu;
+                touch_end_reg(XE_GPU_REG_VGT_EVENT_INITIATOR, event_val);
+                ensure_words_chunk();
+                list.packed_words.push_back(kRecordOne);
+                list.packed_words.push_back(XE_GPU_REG_VGT_EVENT_INITIATOR);
+                list.packed_words.push_back(event_val);
+                if (list.packed_words.size() - cur_chunk.word_offset >= 32768) {
+                  flush_words_chunk(false);
+                }
               }
             } else if (opc == PM4_WAIT_REG_MEM && !pkt_pred && pkt_cnt == 5) {
               flush_words_chunk();
@@ -1695,17 +1922,46 @@ bool CommandProcessor::D3dListExecute(uint32_t ptr, uint32_t count) {
             }
             last_constant_run_batch_ = nullptr;
             RecordWords& dst_words = record_batch_->words;
-            uint32_t* const dst = dst_words.Alloc(chunk.word_count);
-            std::memcpy(dst, packed_data + chunk.word_offset,
-                        size_t(chunk.word_count) * sizeof(uint32_t));
-            words_copied += chunk.word_count;
-            if (patch_tiling && chunk.draw_count) {
-              for (uint32_t d = chunk.tiling_offset_begin; d < chunk.tiling_offset_end; ++d) {
-                const uint32_t rel = draw_offsets[d] - chunk.word_offset;
-                std::memcpy(
-                    reinterpret_cast<uint8_t*>(dst + rel) + offsetof(DrawRecord, tiling_pass),
-                    &current_pass, sizeof(current_pass));
+            if (!decoder_capture_hook_ && !record_cost_enabled_ && chunk.word_count >= 16) [[likely]] {
+              // Zero-copy reference into immutable list.packed_words (retired safely via RetirePackedWords).
+              const uint64_t ref_addr =
+                  uint64_t(reinterpret_cast<uintptr_t>(packed_data + chunk.word_offset));
+              uint32_t* const dst = dst_words.Alloc(1 + kRecordRefWords);
+              dst[0] = kRecordRef;
+              dst[1] = uint32_t(ref_addr);
+              dst[2] = uint32_t(ref_addr >> 32);
+              dst[3] = chunk.word_count;
+              dst[4] = uint32_t(patch_tiling ? current_pass : kTilingPassNoOverride);
+              words_copied += chunk.word_count;
+            } else {
+              uint32_t* const dst = dst_words.Alloc(chunk.word_count);
+              std::memcpy(dst, packed_data + chunk.word_offset,
+                          size_t(chunk.word_count) * sizeof(uint32_t));
+              words_copied += chunk.word_count;
+              if (patch_tiling && chunk.draw_count) {
+                for (uint32_t d = chunk.tiling_offset_begin; d < chunk.tiling_offset_end; ++d) {
+                  const uint32_t rel = draw_offsets[d] - chunk.word_offset;
+                  std::memcpy(
+                      reinterpret_cast<uint8_t*>(dst + rel) + offsetof(DrawRecord, tiling_pass),
+                      &current_pass, sizeof(current_pass));
+                }
               }
+            }
+            if (chunk.shader_load_mask) {
+              if (chunk.shader_load_mask & 1u) {
+                d3d_skipped_load_[0].valid = false;
+                decode_last_shader_load_[0] = {
+                    true, uint64_t(reinterpret_cast<uintptr_t>(chunk.shader_ptr)),
+                    kIdentifiedLoad};
+              }
+              if (chunk.shader_load_mask & 2u) {
+                d3d_skipped_load_[1].valid = false;
+                decode_last_shader_load_[1] = {
+                    true, uint64_t(reinterpret_cast<uintptr_t>(chunk.last_ps_shader)),
+                    kIdentifiedLoad};
+              }
+              d3d_skipped_loads_pending_ =
+                  d3d_skipped_load_[0].valid || d3d_skipped_load_[1].valid;
             }
             if (chunk.draw_count) {
               PERF_counter_add(kGpuDecodedDraws, chunk.draw_count);
@@ -1716,11 +1972,15 @@ bool CommandProcessor::D3dListExecute(uint32_t ptr, uint32_t count) {
             for (uint32_t e = chunk.end_reg_begin; e < chunk.end_reg_end; ++e) {
               shadow[end_regs[e].index] = end_regs[e].value;
             }
-            if (record_batch_draws_ >= 64 || dst_words.size() >= 65536) {
+            if (record_batch_draws_ >= kRecordBatchDraws || dst_words.size() >= 65536) {
               PublishRecordBatch();
             }
           } break;
           case Chunk::kFloatConst:
+            PacketWriteFloatConstantsHost(chunk.guest_addr, plan_values + chunk.word_offset,
+                                          chunk.dword_count);
+            break;
+          case Chunk::kHostRegs:
             PacketWriteRegistersHost(chunk.guest_addr, plan_values + chunk.word_offset,
                                      chunk.dword_count);
             break;
@@ -1779,19 +2039,13 @@ bool CommandProcessor::D3dListExecute(uint32_t ptr, uint32_t count) {
             DrawRecord record = list.plan_draws[chunk.plan_op_index];
             record.tiling_pass = current_pass;
             shadow[XE_GPU_REG_VGT_DRAW_INITIATOR] = record.initiator;
-            if (record.is_indexed) {
+            if (record.is_indexed()) {
               shadow[XE_GPU_REG_VGT_DMA_BASE] = record.dma_base;
               shadow[XE_GPU_REG_VGT_DMA_SIZE] = record.dma_size;
             }
-            RecordWords& dst_words = record_batch_->words;
-            uint32_t* const dst = dst_words.Alloc(1 + kDrawRecordWords);
-            dst[0] = kRecordDraw;
-            std::memcpy(dst + 1, &record, sizeof(record));
+            RecordDraw(record);
             words_copied += 1 + kDrawRecordWords;
             ++draws_copied;
-            if (++record_batch_draws_ >= 64 || dst_words.size() >= 65536) {
-              PublishRecordBatch();
-            }
           } break;
           case Chunk::kShaderInline:
             last_constant_run_batch_ = nullptr;
@@ -1959,17 +2213,11 @@ bool CommandProcessor::D3dListExecute(uint32_t ptr, uint32_t count) {
           record.tiling_pass = pass;
           uint32_t* const shadow = decode_register_file_->values;
           shadow[XE_GPU_REG_VGT_DRAW_INITIATOR] = record.initiator;
-          if (record.is_indexed) {
+          if (record.is_indexed()) {
             shadow[XE_GPU_REG_VGT_DMA_BASE] = record.dma_base;
             shadow[XE_GPU_REG_VGT_DMA_SIZE] = record.dma_size;
           }
-          RecordWords& dst_words = record_batch_->words;
-          uint32_t* const dst = dst_words.Alloc(1 + kDrawRecordWords);
-          dst[0] = kRecordDraw;
-          std::memcpy(dst + 1, &record, sizeof(record));
-          if (++record_batch_draws_ >= 64) {
-            PublishRecordBatch();
-          }
+          RecordDraw(record);
           ++c.stats.plan_fast_draws;
           break;
         }
@@ -2140,6 +2388,7 @@ void CommandProcessor::D3dListSwap() {
   D3dListCompiler& c = *d3d_lists_;
   if (d3d_list_watch_) D3dPageWatchGet();
   ++c.swaps;
+  ReclaimRetiredPackedWords();
   if (++c.sweep_swaps < D3dListCompiler::kSweepSwaps) return;
   c.sweep_swaps = 0;
   bool evicted_any = false;
@@ -2147,6 +2396,7 @@ void CommandProcessor::D3dListSwap() {
     it->second.changes = 0;
     it->second.dirty = 0;
     if (c.swaps - it->second.last_swap > D3dListCompiler::kSweepSwaps) {
+      RetirePackedWords(std::move(it->second.packed_words));
       it = c.lists.erase(it);
       ++c.stats.evicted;
       evicted_any = true;
@@ -2233,6 +2483,7 @@ void CommandProcessor::D3dListResetPacked() {
     list.packed_valid = false;
     list.packed_attempted = false;
     list.packed_writes_window_offset = false;
+    RetirePackedWords(std::move(list.packed_words));
     list.packed_words.clear();
     list.packed_chunks.clear();
     list.packed_draw_word_offsets.clear();
@@ -2240,6 +2491,9 @@ void CommandProcessor::D3dListResetPacked() {
     list.plan_aux_built = false;
     list.plan_draws.clear();
     list.plan_inline_shaders.clear();
+    list.skip3_last_vs_shader = nullptr;
+    list.skip3_last_ps_shader = nullptr;
+    list.skip3_shader_swap = UINT32_MAX;
     for (auto& op : list.plan) {
       op.aux = UINT32_MAX;
     }
