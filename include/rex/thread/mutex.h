@@ -103,21 +103,19 @@ class global_critical_region {
   // is the next GuestLeave this thread makes, since the section holds no
   // call or nested section.
   static void GuestEnterReservation() {
-    if (guest_hold_log_ms_ < 0) {
-      GuestHoldLogInit();  // also reads the cvar
-    }
-    if (!reservation_sections_unlocked_.load(std::memory_order_relaxed)) {
+    // False until the first section, which reads the cvar (GuestHoldLogInit).
+    if (!reservation_sections_unlocked_.load(std::memory_order_relaxed)) [[unlikely]] {
       GuestEnterFrom(LockSource::kGuestReservation);
       return;
     }
     ++unlocked_depth_;
-    ++guest_depth_;
-    CountReservationSection();
+    if (census_enabled_.load(std::memory_order_relaxed)) [[unlikely]] {
+      CountReservationSection();
+    }
   }
   static void GuestLeave() {
     if (unlocked_depth_) {
       --unlocked_depth_;
-      --guest_depth_;
       return;
     }
     if (--guest_depth_ == 0 && guest_hold_log_ms_ > 0) {
@@ -125,7 +123,7 @@ class global_critical_region {
     }
     mutex().unlock();
   }
-  static uint64_t GuestCheck() { return guest_depth_ ? 0 : 0x8000; }
+  static uint64_t GuestCheck() { return (guest_depth_ | unlocked_depth_) ? 0 : 0x8000; }
 
   // Acquires a lock on the global critical section.
   // Use this when keeping an instance is not possible. Otherwise, prefer
