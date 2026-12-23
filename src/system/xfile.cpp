@@ -206,17 +206,19 @@ X_STATUS XFile::ReadInternal(uint32_t buffer_guest_address, uint32_t buffer_leng
   }
 
   if (notify_completion) {
-    XIOCompletion::IONotification notify;
-    notify.apc_context = apc_context;
-    notify.num_bytes = uint32_t(bytes_read);
-    notify.status = result;
-
-    NotifyIOCompletionPorts(notify);
-
-    async_event_->Set();
+    CompleteIo(apc_context, uint32_t(bytes_read), result);
   }
 
   return result;
+}
+
+void XFile::CompleteIo(uint32_t apc_context, uint32_t num_bytes, X_STATUS status) {
+  XIOCompletion::IONotification notify;
+  notify.apc_context = apc_context;
+  notify.num_bytes = num_bytes;
+  notify.status = status;
+  NotifyIOCompletionPorts(notify);
+  async_event_->Set();
 }
 
 X_STATUS XFile::ReadScatter(uint32_t segments_guest_address, uint32_t length, uint64_t byte_offset,

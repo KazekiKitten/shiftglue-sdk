@@ -296,12 +296,14 @@ u32 NtReadFile_entry(u32 file_handle, u32 event_handle, mapped_void apc_routine_
       if (!file->is_synchronous()) PERF_counter_inc(kFileReadsAsync);
       result = file->Read(buffer.guest_address(), buffer_length,
                           byte_offset_ptr ? static_cast<uint64_t>(*byte_offset_ptr) : -1,
-                          &bytes_read, apc_context.guest_address());
+                          &bytes_read, apc_context.guest_address(), /*notify_completion=*/false);
       PERF_counter_add(kFileReadBytes, bytes_read);
       if (io_status_block) {
         io_status_block->status = result;
         io_status_block->information = bytes_read;
       }
+      // After the status block, as NT: a thread woken by the port or the file reads it (ncaa14-nx, renut port 898).
+      file->CompleteIo(apc_context.guest_address(), bytes_read, result);
 
       // Queue the APC callback. It must be delivered via the APC mechanism even
       // though were are completing immediately.
