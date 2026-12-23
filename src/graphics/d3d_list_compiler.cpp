@@ -2618,7 +2618,6 @@ bool DecodePlanDrawRecord(const Op& op, const uint32_t* words, DrawRec& out) {
       const bool patch_tiling = (current_pass != list.packed_tiling_pass);
       const uint32_t tile = current_pass < 0 ? 0 : (current_pass == 0 ? 1 : 2);
       const uint32_t* const packed_data = list.packed_words.data();
-      const uint32_t* const draw_offsets = list.packed_draw_word_offsets.data();
       const D3dListCompiler::List::EndReg* const end_regs = list.packed_end_regs.data();
       uint32_t* const shadow = decode_register_file_->values;
       uint64_t words_copied = 0;
@@ -2765,7 +2764,7 @@ bool DecodePlanDrawRecord(const Op& op, const uint32_t* words, DrawRec& out) {
               words_copied += chunk.word_count;
               if (patch_tiling && chunk.draw_count) {
                 for (uint32_t d = chunk.tiling_offset_begin; d < chunk.tiling_offset_end; ++d) {
-                  const uint32_t rel = draw_offsets[d] - chunk.word_offset;
+                  const uint32_t rel = list.packed_draw_word_offsets[d] - chunk.word_offset;
                   std::memcpy(
                       reinterpret_cast<uint8_t*>(dst + rel) + offsetof(DrawRecord, tiling_pass),
                       &current_pass, sizeof(current_pass));

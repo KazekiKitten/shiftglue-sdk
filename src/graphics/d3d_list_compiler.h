@@ -49,7 +49,7 @@ struct CommandProcessor::D3dListCompiler {
     uint32_t raw;  // the word as stored (big-endian)
   };
   // About 1,600 runs a frame over 1,000-1,600 lists: every line a run reads here is a miss, so what each run reads
-  // comes first (6 lines), and PrefetchNext asks for the next list's while this one runs.
+  // comes first (7 lines), and PrefetchNext asks for the next list's while this one runs.
   struct alignas(64) List {
     // Pre-packed zero-copy RecordBatch stream for validated Tile-0 / untiled lists.
     // Non-float-constant state registers and unpredicated draws are packed into kWords chunks;
@@ -209,28 +209,28 @@ struct CommandProcessor::D3dListCompiler {
     int32_t packed_tiling_pass = 0;
     uint32_t packed_draws = 0;
     std::vector<PackedChunk> packed_chunks;
-    std::vector<Op> ops;
+    // Host plan (gpu_d3d_list_host_regs), valid while watched: the ops with
+    // register runs precomputed in host order, split by register class, and
+    // the writes that repeat a value the list itself wrote earlier dropped.
+    std::vector<Op> plan;
     std::vector<DirtyMaskWord> packed_dirty_words;
     std::vector<EndReg> packed_end_regs;
     std::vector<uint32_t> packed_words;
-    std::vector<uint32_t> packed_draw_word_offsets;  // word offset of DrawRecord start in packed_words
     std::vector<uint32_t> plan_values;               // the plan's register values, in host order
+    std::vector<PackedGuestShader> packed_guest_shaders;
     uint64_t skip3_shader_bucket_sum = 0;
-    // Line 5: the skip3 replay (later tiles).
+    // Lines 5 and 6: the skip3 replay (later tiles).
     std::vector<Skip3Step> skip3_steps;
     std::vector<Skip3Guard> skip3_guards;
     uint32_t skip3_last_vs_op = UINT32_MAX;
     uint32_t skip3_last_ps_op = UINT32_MAX;
     uint32_t skip3_shader_swap = UINT32_MAX;
+    std::vector<Op> ops;
     Shader* skip3_last_vs_shader = nullptr;
     Shader* skip3_last_ps_shader = nullptr;
     uint64_t skip3_shader_mem_epoch = 0;
     // The rest.
-    std::vector<PackedGuestShader> packed_guest_shaders;
-    // Host plan (gpu_d3d_list_host_regs), valid while watched: the ops with
-    // register runs precomputed in host order, split by register class, and
-    // the writes that repeat a value the list itself wrote earlier dropped.
-    std::vector<Op> plan;
+    std::vector<uint32_t> packed_draw_word_offsets;  // word offset of DrawRecord start in packed_words
     std::vector<DrawRecord> plan_draws;
     std::vector<Shader*> plan_inline_shaders;
     uint64_t phase_hashes[8] = {};
@@ -279,6 +279,7 @@ struct CommandProcessor::D3dListCompiler {
       __builtin_prefetch(n.packed_dirty_words.data());
       __builtin_prefetch(n.packed_dirty_words.data() + 4);
       __builtin_prefetch(n.packed_end_regs.data());
+      __builtin_prefetch(n.packed_guest_shaders.data());
     }
     if (n.next && n.next_epoch == table_epoch) {
       const char* const nn = reinterpret_cast<const char*>(n.next);
@@ -286,6 +287,7 @@ struct CommandProcessor::D3dListCompiler {
       __builtin_prefetch(nn + 64, 1);
       if (later_tile) {
         __builtin_prefetch(nn + 320);
+        __builtin_prefetch(nn + 384);
       } else {
         __builtin_prefetch(nn + 128);
         __builtin_prefetch(nn + 192);
