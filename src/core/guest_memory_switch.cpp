@@ -779,6 +779,12 @@ bool RexGmIsMapped(uint64_t window_address) {
     return s.view_mapped.count({vi, c->offset}) != 0;
 }
 
+bool RexGmIsCommitted(uint64_t window_address) {
+    State& s = S();
+    std::lock_guard<std::mutex> lock(s.mutex);
+    return s.base && IsCommittedWindowAddress(s, window_address);
+}
+
 bool RexGmQueryProtect(uint8_t* address, size_t* length, RexGmAccess* out_access) {
     State& s = S();
     std::lock_guard<std::mutex> lock(s.mutex);

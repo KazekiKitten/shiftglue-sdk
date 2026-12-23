@@ -874,7 +874,9 @@ bool SkipSpeculativeLoad(ThreadExceptionDump* ctx) {
      * with the 360's five views are about 640 mappings (1 MB chunks gave about 2,500); with 64 KB pages
      * it would be 40,000 and the kernel runs out of blocks. The same instruction is retried, without touching the PC.
      */
-    if (!has_permission) {
+    // RexGmQueryProtect answers an uncommitted page of the window as found with no access, so has_permission alone never
+    // let this step run and the first touch was fatal (renut-ultimate port 960). A committed page is left alone.
+    if (!has_permission || (access == REX_GM_NONE && !RexGmIsCommitted(far))) {
       constexpr size_t kPhysicalIni = 0x100000000ull;
       constexpr size_t kPhysicalEnd = 0x120000000ull;
       constexpr size_t kChunk = 0x400000;  // 4 MB: fewer chunks and fewer mappings
