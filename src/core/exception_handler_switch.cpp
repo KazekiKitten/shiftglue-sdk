@@ -157,7 +157,12 @@ static_assert(REX_EXC_SLOTS == 8, "the assembly compares against 8 by hand");
  * the frame and the live registers to __nx_exceptiondump, and return from the kernel to
  * RexExceptionReturnEntry on the exception stack with x0 pointing to the dump.
  */
-__asm__(".text\n"
+/*
+ * renut-ultimate port 738: keep __libnx_exception_entry in .text.unlikely.rex_exception_entry
+ * right after crt0 so crt0's plain `b` never needs an x16-clobbering long-branch veneer in
+ * >128 MiB binaries, and exit via inline `svc 0x28` instead of `bl svcReturnFromException`.
+ */
+__asm__(".pushsection .text.unlikely.rex_exception_entry, \"ax\", %progbits\n"
         ".balign 4\n"
         ".global __libnx_exception_entry\n"
         ".type __libnx_exception_entry, %function\n"
@@ -406,7 +411,7 @@ __asm__(".text\n"
         ".Lrex_exc_abort:\n"
         "    mov  w0, #0xf801\n"
         ".Lrex_exc_end:\n"
-        "    bl   svcReturnFromException\n"
+        "    svc  0x28\n"  /* svcReturnFromException, inline: a bl to it could need an x16 veneer */
         "    b    .\n"
         ".size __libnx_exception_entry, .-__libnx_exception_entry\n"
         "\n"
@@ -419,7 +424,8 @@ __asm__(".text\n"
         "    mov  x2, #0\n"
         "    bl   svcBreak\n"
         "    b    .\n"
-        ".size RexExceptionReturnEntry, .-RexExceptionReturnEntry\n");
+        ".size RexExceptionReturnEntry, .-RexExceptionReturnEntry\n"
+        ".popsection\n");
 
 /*
  * A first boot went back to the HOME menu right after creating the GPU threads: no error on
@@ -434,6 +440,8 @@ __asm__(".text\n"
  * are no registers, only the stack from 'stack'.
  */
 extern "C" void _start(void);
+extern "C" __attribute__((weak, visibility("hidden"))) const int32_t __start_rex_spec_load[];
+extern "C" __attribute__((weak, visibility("hidden"))) const int32_t __stop_rex_spec_load[];
 
 namespace {
 
@@ -765,6 +773,43 @@ void WriteBack(const Exception& ex, const HostThreadContext& tc, ThreadException
   ctx->pstate = static_cast<u32>(tc.pstate);
 }
 
+// renut-ultimate (Port 756, game-code ideas 174-177): speculative look-ahead loads (tools/prefetch_ahead.py,
+// rex_pf_peek_) register their PC in section rex_spec_load. A faulting guess maps an already-committed page once
+// (RexGmFaultIn) or zeroes the destination GPR and skips the load without committing memory.
+struct SpecFaults {
+  std::atomic<uint32_t> skipped{0}, mapped{0};
+  uint32_t last = 0, before = 0;
+};
+SpecFaults g_spec_faults[256];
+
+bool SkipSpeculativeLoad(ThreadExceptionDump* ctx) {
+  const int32_t* const first = __start_rex_spec_load;
+  const int32_t* const last = __stop_rex_spec_load;
+  if (!first) return false;
+  for (const int32_t* e = first; e < last; ++e) {
+    if (reinterpret_cast<uint64_t>(e) + uint64_t(int64_t(*e)) != ctx->pc.x) continue;
+    SpecFaults& n = g_spec_faults[std::min<ptrdiff_t>(e - first, 255)];
+    n.before = n.last;
+    n.last = uint32_t(ctx->far.x - reinterpret_cast<uint64_t>(RexGmBase()));
+    if (InGuestWindow(ctx->far.x) && RexGmFaultIn(ctx->far.x)) {
+      n.mapped.fetch_add(1, std::memory_order_relaxed);
+      return true;
+    }
+    n.skipped.fetch_add(1, std::memory_order_relaxed);
+    const uint32_t insn = *reinterpret_cast<const uint32_t*>(ctx->pc.x);
+    if (const uint32_t t = insn & 31; t < 29) {
+      ctx->cpu_gprs[t].x = 0;
+    } else if (t == 29) {
+      ctx->fp.x = 0;
+    } else if (t == 30) {
+      ctx->lr.x = 0;
+    }
+    ctx->pc.x += 4;
+    return true;
+  }
+  return false;
+}
+
 [[noreturn]] void HandleSwitchException(ThreadExceptionDump* ctx) {
   const uint64_t pc = ctx->pc.x;
   const uint64_t far = ctx->far.x;
@@ -794,6 +839,10 @@ void WriteBack(const Exception& ex, const HostThreadContext& tc, ThreadException
    * Now it asks once, at the top, and the common case (reading from a watched page) is resolved right
    * there with the shadow. Two remain: the query and the shadow.
    */
+  if (data_abort && !is_write && SkipSpeculativeLoad(ctx)) {
+    RexResumeFromException(ctx);
+  }
+
   if (data_abort && in_window) {
     size_t long_value = 0x1000;
     RexGmAccess access = REX_GM_NONE;
@@ -921,6 +970,49 @@ void WriteBack(const Exception& ex, const HostThreadContext& tc, ThreadException
 }
 
 }  // namespace
+
+// Report speculative look-ahead faults since the previous profile interval (logs/rex/rex_profile.log).
+extern "C" void RexSpecLoadReport(FILE* f) {
+  static uint32_t seen[256][2];
+  const int32_t* const first = __start_rex_spec_load;
+  if (!first) return;
+  const size_t n = std::min<size_t>(size_t(__stop_rex_spec_load - first), 256);
+  uint32_t all = 0, mapped = 0, now[256][2];
+  for (size_t i = 0; i < n; ++i) {
+    const uint32_t s = g_spec_faults[i].skipped.load(std::memory_order_relaxed);
+    const uint32_t m = g_spec_faults[i].mapped.load(std::memory_order_relaxed);
+    now[i][0] = s - seen[i][0];
+    now[i][1] = m - seen[i][1];
+    seen[i][0] = s;
+    seen[i][1] = m;
+    all += now[i][0];
+    mapped += now[i][1];
+  }
+  std::fprintf(f, "     look-aheads' reads (%zu in the program): %u could not be made, %u mapped a page\n", n, all,
+               mapped);
+  for (int k = 0; k < 6; ++k) {
+    size_t top = 0;
+    for (size_t i = 1; i < n; ++i) {
+      if (now[i][0] > now[top][0]) top = i;
+    }
+    if (!now[top][0]) break;
+    std::fprintf(f, "       pc image+0x%llx: %u, at guest %08X, %08X\n",
+                 (unsigned long long)(reinterpret_cast<uint64_t>(first + top) + uint64_t(int64_t(first[top])) -
+                                      reinterpret_cast<uint64_t>(&_start)),
+                 now[top][0], g_spec_faults[top].last, g_spec_faults[top].before);
+    now[top][0] = 0;
+  }
+}
+
+extern "C" uint32_t RexSpecLoadSelfTest(void) {
+  if (!RexGmBase()) return 0xFFFFFFFFu;
+  uint32_t v = 0xFFFFFFFFu;
+  __asm__ __volatile__(
+      "1:\tldr %w0, [%1]\n\t.pushsection rex_spec_load, \"a\", %%progbits\n\t.balign 4\n\t.word 1b - .\n\t.popsection"
+      : "=r"(v)
+      : "r"(reinterpret_cast<const uint8_t*>(RexGmBase()) + 0xFFE00000u));
+  return v;
+}
 
 void ExceptionHandler::Install(Handler fn, void* data) {
   // There is nothing to install in the system: __libnx_exception_handler exists

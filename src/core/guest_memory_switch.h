@@ -144,6 +144,9 @@ bool RexGmFaultIn(uint64_t window_address);
  */
 bool RexGmProtect(uint8_t* address, size_t length, RexGmAccess access, RexGmAccess* out_old);
 
+/* Returns true if window_address is currently backed and mapped into its view. */
+bool RexGmIsMapped(uint64_t window_address);
+
 /* Queries the logical permissions. length receives the size of the uniform range. */
 bool RexGmQueryProtect(uint8_t* address, size_t* length, RexGmAccess* out_access);
 

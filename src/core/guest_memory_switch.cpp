@@ -25,6 +25,13 @@ constexpr size_t kPageSize  = 0x1000;
  * page table.
  */
 constexpr size_t kBlockSize = 0x200000;
+/*
+ * Cap each committed chunk at 16 MB so faulting a single page in an alias view (e.g.
+ * 0xE0000000 view 7) does not try to svcMapProcessMemory an entire 300+ MB heap at once
+ * and fail with 0xD401 (horizon alias/virtual-map ceiling). 512 MB / 16 MB = 32 chunks,
+ * keeping kernel memory block counts tiny while keeping per-view mapped totals low.
+ */
+constexpr size_t kMaxChunkSize = 0x1000000;
 
 constexpr size_t AlignDown(size_t v, size_t a) { return v & ~(a - 1); }
 constexpr size_t AlignUp(size_t v, size_t a) { return (v + a - 1) & ~(a - 1); }
@@ -537,7 +544,7 @@ bool RexGmCommit(size_t offset, size_t length, RexGmAccess access) {
         if (sig != s.chunks.end() && sig->second.offset < gap_end)
             gap_end = sig->second.offset;
 
-        const size_t sz = gap_end - cur;
+        const size_t sz = std::min(gap_end - cur, kMaxChunkSize);
         const size_t align = (sz >= kBlockSize && (cur & (kBlockSize - 1)) == 0)
                                  ? kBlockSize : kPageSize;
 
@@ -593,7 +600,7 @@ bool RexGmCommit(size_t offset, size_t length, RexGmAccess access) {
             }
         }
 
-        cur = gap_end;
+        cur += sz;
     }
     return true;
 }
@@ -756,6 +763,20 @@ bool RexGmProtect(uint8_t* address, size_t length, RexGmAccess access, RexGmAcce
         else s.protection[p] = access;
     }
     return true;
+}
+
+bool RexGmIsMapped(uint64_t window_address) {
+    State& s = S();
+    std::lock_guard<std::mutex> lock(s.mutex);
+    if (!s.base) return false;
+    size_t vi = 0;
+    if (!ViewIndexFor(s, window_address, &vi)) return false;
+    const size_t off = s.views[vi].offset +
+                       static_cast<size_t>(window_address -
+                                           reinterpret_cast<uint64_t>(s.views[vi].base));
+    const Chunk* c = ChunkAt(s, off);
+    if (!c) return false;
+    return s.view_mapped.count({vi, c->offset}) != 0;
 }
 
 bool RexGmQueryProtect(uint8_t* address, size_t* length, RexGmAccess* out_access) {

@@ -2,7 +2,7 @@
  * @file        rex/ppc/memcalls.h
  * @brief       The pure parts of the inline constant-size memcpy / memset (from sasrt-nx, 2026-10-14; banjo-nx's copy)
  *
- * tools/inline_memcalls.py writes the C runtime's memcpy / memset calls whose size is a constant of 1-64 bytes as
+ * tools/inline_memcalls.py writes the C runtime's memcpy / memset calls whose size is a constant of 1-256 bytes as
  * REX_MEMCPY_CONST / REX_MEMSET_CONST (sa2-nx's idea 6, sonic-unleashed-nx's SWITCH_INLINE_MEMCPY). The helpers that
  * touch guest memory live in the generated pch (they need its address macros); what they decide with lives here, so
  * sdk/tests/memcalls_test.cpp tests the same code.
@@ -22,7 +22,7 @@ namespace rex::ppc {
 /// guest addresses can be the same memory), and not wrapping around 4 GB. Anything else runs the original routine.
 template <uint32_t N>
 [[gnu::always_inline]] inline bool PlainRange(uint32_t x) noexcept {
-  static_assert(N >= 1 && N <= 64);
+  static_assert(N >= 1 && N <= 256);  // game-code idea 64: up to 256 bytes
   const uint32_t e = x + (N - 1);
   if (e < x) return false;
   if (x < 0x7F000000u) return e < 0x7F000000u;
@@ -43,12 +43,22 @@ template <uint32_t N>
   return uint64_t(uint32_t(slot + 7u - dst)) < uint64_t(N) + 7u;
 }
 
-/// N bytes, 1 <= N <= 64, every load before every store (two to eight loads and as many stores, overlapping where N
-/// is not a power of two).
+/// N bytes, 1 <= N <= 256, every load before every store (two to sixteen loads and as many stores, overlapping where
+/// N is not a power of two).
+/// renut-ultimate (2026-12-09, game-code idea 64): 65-256 bytes too: every 16-byte chunk loaded, then every one stored
+/// (sixteen at most, the last overlapping the one before when N is not a multiple of 16), so a destination below an
+/// overlapping source still gets what the forward copy gives, as for the smaller sizes.
 template <uint32_t N>
 [[gnu::always_inline]] inline void CopyConst(uint8_t* d, const uint8_t* s) noexcept {
-  static_assert(N >= 1 && N <= 64);
-  if constexpr (N > 32) {
+  static_assert(N >= 1 && N <= 256);
+  if constexpr (N > 64) {
+    constexpr uint32_t k = (N + 15) / 16;
+    uint8_t c[k][16];
+    for (uint32_t i = 0; i + 1 < k; ++i) __builtin_memcpy(c[i], s + 16 * i, 16);
+    __builtin_memcpy(c[k - 1], s + N - 16, 16);
+    for (uint32_t i = 0; i + 1 < k; ++i) __builtin_memcpy(d + 16 * i, c[i], 16);
+    __builtin_memcpy(d + N - 16, c[k - 1], 16);
+  } else if constexpr (N > 32) {
     uint8_t a[16], b[16], c[16], e[16];
     __builtin_memcpy(a, s, 16);
     __builtin_memcpy(b, s + 16, 16);
