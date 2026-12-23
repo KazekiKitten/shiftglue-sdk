@@ -790,6 +790,8 @@ bool DecodePlanDrawRecord(const Op& op, const uint32_t* words, DrawRec& out) {
   D3dListCompiler::List& list = existing ? *existing : c.FindOrCreateList(key);
   list.last_swap = c.swaps;
   ++list.runs;
+  const int32_t entry_skip_mode = SkipModeFast();
+  c.PrefetchNext(list, entry_skip_mode >= 3, memory_->TranslatePhysical<const uint32_t*>(0));
   auto fallback = [&](uint32_t reason) {
     ++c.stats.fallback[reason];
     c.stats.fallback_draws[reason] += list.draws;
@@ -836,7 +838,6 @@ bool DecodePlanDrawRecord(const Op& op, const uint32_t* words, DrawRec& out) {
     return fallback(D3dListCompiler::kUncompilable);
   }
 
-  const int32_t entry_skip_mode = SkipModeFast();
   // O(1) later-tile fast path (skip_mode >= 3): a compiled list whose ops are all safe under
   // mode 3 needs only its header/control check words validated — zero full-buffer CRC32C hash
   // and zero skippable op loop. Only the compact non-skippable steps (kept registers >= 0x2000,
@@ -2617,7 +2618,6 @@ bool DecodePlanDrawRecord(const Op& op, const uint32_t* words, DrawRec& out) {
       const bool patch_tiling = (current_pass != list.packed_tiling_pass);
       const uint32_t tile = current_pass < 0 ? 0 : (current_pass == 0 ? 1 : 2);
       const uint32_t* const packed_data = list.packed_words.data();
-      const uint32_t* const draw_offsets = list.packed_draw_word_offsets.data();
       const D3dListCompiler::List::EndReg* const end_regs = list.packed_end_regs.data();
       uint32_t* const shadow = decode_register_file_->values;
       uint64_t words_copied = 0;
@@ -2764,7 +2764,7 @@ bool DecodePlanDrawRecord(const Op& op, const uint32_t* words, DrawRec& out) {
               words_copied += chunk.word_count;
               if (patch_tiling && chunk.draw_count) {
                 for (uint32_t d = chunk.tiling_offset_begin; d < chunk.tiling_offset_end; ++d) {
-                  const uint32_t rel = draw_offsets[d] - chunk.word_offset;
+                  const uint32_t rel = list.packed_draw_word_offsets[d] - chunk.word_offset;
                   std::memcpy(
                       reinterpret_cast<uint8_t*>(dst + rel) + offsetof(DrawRecord, tiling_pass),
                       &current_pass, sizeof(current_pass));
