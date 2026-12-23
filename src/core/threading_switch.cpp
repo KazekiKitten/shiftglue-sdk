@@ -354,14 +354,10 @@ bool RexSwitchSetCurrentThreadCore(int core) {
   if (core >= 0 && (mask & (u64(1) << core)) == 0) {
     return false;  // that core is not this process's: do not force it
   }
-  // The system core as *preferred* over a multi-core mask is the one explicit placement the strip wrap in
-  // __wrap_svcSetThreadCoreMask would silently undo (it removes the system-core bit and the preference with
-  // it: the vinte72/74 pref3 offload of 82BAF5C8 ended up mask 0x7/preferred -1 in rex_profile despite the
-  // creation log). Go through the real syscall, like RexSwitchWidenCurrentThreadToAllCores does.
-  if (core == RexSwitchSystemCore()) {
-    return R_SUCCEEDED(__real_svcSetThreadCoreMask(h, core, u32(mask)));
-  }
-  return R_SUCCEEDED(svcSetThreadCoreMask(h, core, mask));
+  // The real syscall: __wrap_svcSetThreadCoreMask takes the system core out of any multi-core mask, and this mask is
+  // the thread's own (RexSwitchWidenCurrentThreadToAllCores may just have added that core). Through the wrap,
+  // 82BAF5C8:all:pref3 (vinte72/74) and 825A6320:all:pref2 (W7b, W8) ran on mask 0x7 despite the creation log.
+  return R_SUCCEEDED(__real_svcSetThreadCoreMask(h, core, u32(mask)));
 }
 
 bool RexSwitchSetThreadMaskOf(void* native_handle, int preferred, unsigned long long mask) {
