@@ -790,6 +790,8 @@ bool DecodePlanDrawRecord(const Op& op, const uint32_t* words, DrawRec& out) {
   D3dListCompiler::List& list = existing ? *existing : c.FindOrCreateList(key);
   list.last_swap = c.swaps;
   ++list.runs;
+  const int32_t entry_skip_mode = SkipModeFast();
+  c.PrefetchNext(list, entry_skip_mode >= 3, memory_->TranslatePhysical<const uint32_t*>(0));
   auto fallback = [&](uint32_t reason) {
     ++c.stats.fallback[reason];
     c.stats.fallback_draws[reason] += list.draws;
@@ -836,7 +838,6 @@ bool DecodePlanDrawRecord(const Op& op, const uint32_t* words, DrawRec& out) {
     return fallback(D3dListCompiler::kUncompilable);
   }
 
-  const int32_t entry_skip_mode = SkipModeFast();
   // O(1) later-tile fast path (skip_mode >= 3): a compiled list whose ops are all safe under
   // mode 3 needs only its header/control check words validated — zero full-buffer CRC32C hash
   // and zero skippable op loop. Only the compact non-skippable steps (kept registers >= 0x2000,

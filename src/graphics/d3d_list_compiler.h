@@ -48,59 +48,16 @@ struct CommandProcessor::D3dListCompiler {
     uint32_t offset;
     uint32_t raw;  // the word as stored (big-endian)
   };
-  struct List {
-    std::vector<Op> ops;
-    std::vector<Check> checks;
-    uint32_t runs = 0;
-    uint32_t last_swap = 0;
-    uint32_t changes = 0;          // structure changes since the last sweep
-    uint32_t backoff_until = 0;    // swap; decoded until then
-    uint32_t draws = 0;
-    bool compiled = false;
-    bool uncompilable = false;
-    bool depth1_rejected = false;
-    // Attempt 2, page watch: the list's pages and their generations when it
-    // was last validated (compiled or checked). While they hold, no guest
-    // write reached the list, so neither its structure nor its values moved.
-    uint32_t page_first = 0;
-    uint32_t page_count = 0;
-    std::vector<uint32_t> page_gens;
-    bool watched = false;
-    uint32_t dirty = 0;             // watched runs found written, this sweep
-    uint32_t watch_off_until = 0;   // swap; checked every run until then
-    // Host plan (gpu_d3d_list_host_regs), valid while watched: the ops with
-    // register runs precomputed in host order, split by register class, and
-    // the writes that repeat a value the list itself wrote earlier dropped.
-    std::vector<Op> plan;
-    std::vector<uint32_t> plan_values;
-    std::vector<DrawRecord> plan_draws;
-    std::vector<Shader*> plan_inline_shaders;
-    uint32_t plan_written = 0;  // registers the plan writes
-    uint32_t plan_elided = 0;   // register writes it drops
-    bool plan_valid = false;
-    bool plan_aux_built = false;
-    // CRC32C content-hash validation (gpu_d3d_list_watch = 2): memory-safe
-    // full-buffer validation with zero page faults, compatible with gpu_record_thread.
-    uint64_t content_hash = 0;
-    uint32_t mid_payload_word = 0;
-    bool has_content_hash = false;
-    bool hash_clean = false;
-    uint32_t last_clean_swap = UINT32_MAX;
-    uint32_t last_clean_mem_epoch = 0;
-    PageBucketRange page_bucket_range{};
-    uint64_t last_clean_bucket_sum = 0;
-    bool last_clean_was_crc = false;
-    uint32_t stable_runs = 0;
-    bool has_phase_hashes = false;
-    uint64_t phase_hashes[8] = {};
-
+  // About 1,600 runs a frame over 1,000-1,600 lists: every line a run reads here is a miss, so what each run reads
+  // comes first (6 lines), and PrefetchNext asks for the next list's while this one runs.
+  struct alignas(64) List {
     // Pre-packed zero-copy RecordBatch stream for validated Tile-0 / untiled lists.
     // Non-float-constant state registers and unpredicated draws are packed into kWords chunks;
     // pure float constants (0x4000..0x47FF) emit kFloatConst chunks handled by
     // PacketWriteFloatConstantsHost, while other host-chunk registers (side-effect / extended)
     // emit kHostRegs chunks handled by PacketWriteRegistersHost. Both preserve
     // elide_unchanged_registers_ for GPU Recorder.
-    struct PackedChunk {
+    struct alignas(64) PackedChunk {
       enum Kind : uint8_t {
         kWords = 0,
         kShaderInline = 1,
@@ -115,29 +72,31 @@ struct CommandProcessor::D3dListCompiler {
         kWaitRegMem = 10,
         kHostRegs = 11,
       };
+      // First line: all a kWords chunk (nearly every one) reads.
       Kind kind = kWords;
       uint8_t shader_type = 0;
       uint8_t shader_load_mask = 0;  // bit 0 = VS loaded inline in kWords, bit 1 = PS loaded inline in kWords
+      bool has_predicated = false;
       uint32_t word_offset = 0;
       uint32_t word_count = 0;
       uint32_t draw_count = 0;
-      uint32_t tiling_offset_begin = 0;
-      uint32_t tiling_offset_end = 0;
       uint32_t end_reg_begin = 0;
       uint32_t end_reg_end = 0;
-      uint32_t guest_addr = 0;
-      uint32_t dword_count = 0;
-      uint32_t plan_op_index = 0;
-      uint32_t plan_op_begin = 0;
-      uint32_t plan_op_end = 0;
-      uint32_t guest_shader_begin = 0;
-      uint32_t guest_shader_end = 0;
-      bool has_predicated = false;
-      Shader* shader_ptr = nullptr;
-      Shader* last_ps_shader = nullptr;  // for kWords with shader_load_mask bit 1 (shader_ptr holds last VS)
       // D2/D3: compact range into List::packed_dirty_words (exact 1-bit-per-reg masks over 0x2000..0x4FFF).
       uint32_t dirty_word_begin = 0;
       uint32_t dirty_word_end = 0;
+      uint32_t guest_shader_begin = 0;
+      uint32_t guest_shader_end = 0;
+      uint32_t guest_addr = 0;
+      uint32_t dword_count = 0;
+      uint32_t plan_op_index = 0;
+      Shader* shader_ptr = nullptr;
+      // Second line.
+      Shader* last_ps_shader = nullptr;  // for kWords with shader_load_mask bit 1 (shader_ptr holds last VS)
+      uint32_t tiling_offset_begin = 0;
+      uint32_t tiling_offset_end = 0;
+      uint32_t plan_op_begin = 0;
+      uint32_t plan_op_end = 0;
       // D4: cached guest shader validation for Chunk::kShaderGuest (IM_LOAD).
       // PS uses page-bucket epoch + 3-word probe; VS uses full HW-CRC32C to catch in-place CPU vfetch patches.
       uint64_t guest_shader_crc = 0;
@@ -173,17 +132,6 @@ struct CommandProcessor::D3dListCompiler {
       uint16_t patch_offsets[kMaxVsPatchTriplets] = {};
       uint32_t patch_words[kMaxVsPatchTriplets * 3] = {};
     };
-    std::vector<uint32_t> packed_words;
-    std::vector<PackedChunk> packed_chunks;
-    std::vector<PackedGuestShader> packed_guest_shaders;
-    std::vector<uint32_t> packed_draw_word_offsets;  // word offset of DrawRecord start in packed_words
-    std::vector<EndReg> packed_end_regs;
-    std::vector<DirtyMaskWord> packed_dirty_words;
-    int32_t packed_tiling_pass = 0;
-    uint32_t packed_draws = 0;
-    bool packed_attempted = false;
-    bool packed_valid = false;
-    bool packed_writes_window_offset = false;
     // Precomputed at CompileList time: compact list of only the non-skippable steps under
     // skip_mode >= 3 (kept register writes, bin mask updates, rare non-skippable
     // LOAD_ALU_CONSTANT, and PM4_WAIT_REG_MEM/PM4_EVENT_WRITE packets) plus final VS/PS loads.
@@ -219,16 +167,79 @@ struct CommandProcessor::D3dListCompiler {
       uint8_t predicated = 0;
       uint32_t offset_or_addr = 0;
     };
+    // Line 0: every run.
+    uint64_t key = 0;          // of `lists`
+    List* next = nullptr;      // the list that ran after this one the last time; alive while next_epoch == table_epoch
+    uint32_t next_epoch = 0;
+    uint32_t last_swap = 0;
+    uint32_t runs = 0;
+    uint32_t backoff_until = 0;    // swap; decoded until then
+    uint32_t draws = 0;
+    uint32_t changes = 0;          // structure changes since the last sweep
+    uint32_t dirty = 0;            // watched runs found written, this sweep
+    bool compiled = false;
+    bool uncompilable = false;
+    bool depth1_rejected = false;
+    bool skip3_pure_skippable = false;
+    bool hash_clean = false;
+    // CRC32C content-hash validation (gpu_d3d_list_watch = 2): memory-safe
+    // full-buffer validation with zero page faults, compatible with gpu_record_thread.
+    bool has_content_hash = false;
+    bool last_clean_was_crc = false;
+    bool has_phase_hashes = false;
+    bool watched = false;
+    bool plan_valid = false;
+    bool plan_aux_built = false;
+    bool packed_attempted = false;
+    bool packed_valid = false;
+    bool packed_writes_window_offset = false;
+    // Line 1: validation.
+    uint32_t last_clean_swap = UINT32_MAX;
+    uint32_t watch_off_until = 0;   // swap; checked every run until then
+    uint64_t last_clean_bucket_sum = 0;
+    PageBucketRange page_bucket_range{};
+    uint32_t stable_runs = 0;
+    uint32_t mid_payload_word = 0;
+    uint32_t last_clean_mem_epoch = 0;
+    uint32_t plan_written = 0;  // registers the plan writes
+    uint32_t plan_elided = 0;   // register writes it drops
+    std::vector<Check> checks;
+    // Lines 2 to 4: the packed replay (first tile and untiled passes).
+    uint64_t content_hash = 0;
+    int32_t packed_tiling_pass = 0;
+    uint32_t packed_draws = 0;
+    std::vector<PackedChunk> packed_chunks;
+    std::vector<Op> ops;
+    std::vector<DirtyMaskWord> packed_dirty_words;
+    std::vector<EndReg> packed_end_regs;
+    std::vector<uint32_t> packed_words;
+    std::vector<uint32_t> packed_draw_word_offsets;  // word offset of DrawRecord start in packed_words
+    std::vector<uint32_t> plan_values;               // the plan's register values, in host order
+    uint64_t skip3_shader_bucket_sum = 0;
+    // Line 5: the skip3 replay (later tiles).
     std::vector<Skip3Step> skip3_steps;
     std::vector<Skip3Guard> skip3_guards;
-    bool skip3_pure_skippable = false;
     uint32_t skip3_last_vs_op = UINT32_MAX;
     uint32_t skip3_last_ps_op = UINT32_MAX;
+    uint32_t skip3_shader_swap = UINT32_MAX;
     Shader* skip3_last_vs_shader = nullptr;
     Shader* skip3_last_ps_shader = nullptr;
-    uint32_t skip3_shader_swap = UINT32_MAX;
     uint64_t skip3_shader_mem_epoch = 0;
-    uint64_t skip3_shader_bucket_sum = 0;
+    // The rest.
+    std::vector<PackedGuestShader> packed_guest_shaders;
+    // Host plan (gpu_d3d_list_host_regs), valid while watched: the ops with
+    // register runs precomputed in host order, split by register class, and
+    // the writes that repeat a value the list itself wrote earlier dropped.
+    std::vector<Op> plan;
+    std::vector<DrawRecord> plan_draws;
+    std::vector<Shader*> plan_inline_shaders;
+    uint64_t phase_hashes[8] = {};
+    // Attempt 2, page watch: the list's pages and their generations when it
+    // was last validated (compiled or checked). While they hold, no guest
+    // write reached the list, so neither its structure nor its values moved.
+    uint32_t page_first = 0;
+    uint32_t page_count = 0;
+    std::vector<uint32_t> page_gens;
   };
 
   struct FastSet {
@@ -237,6 +248,53 @@ struct CommandProcessor::D3dListCompiler {
     uint64_t key1 = 0;
     List* list1 = nullptr;
   };
+  // Lists run in nearly the same order every frame. Links the previous run's list to `list` and prefetches what the
+  // next runs will read: the fields and data of the list after this one, and the fields of the one after that.
+  // `physical`: the host address of physical address 0.
+  // Eviction bumps table_epoch, which drops every link before it can dangle.
+  void PrefetchNext(List& list, bool later_tile, const uint32_t* physical) {
+    if (last_run && last_run_epoch == table_epoch) {
+      last_run->next = &list;
+      last_run->next_epoch = table_epoch;
+    }
+    last_run = &list;
+    last_run_epoch = table_epoch;
+    if (!list.next || list.next_epoch != table_epoch) return;
+    const List& n = *list.next;
+    const uint32_t n_count = uint32_t(n.key);
+    const uint32_t* const words = physical + ((uint32_t(n.key >> 32) & 0x1FFFFFFFu) >> 2);
+    __builtin_prefetch(words);
+    __builtin_prefetch(words + (n_count >> 1));  // mid_payload_word
+    __builtin_prefetch(words + n_count - 1);     // about the last check
+    if (const size_t n_ck = n.checks.size()) {
+      __builtin_prefetch(n.checks.data());
+      __builtin_prefetch(n.checks.data() + (n_ck >> 1));
+      __builtin_prefetch(n.checks.data() + n_ck - 1);
+    }
+    if (later_tile) {
+      __builtin_prefetch(n.skip3_steps.data());
+      __builtin_prefetch(n.skip3_guards.data());
+    } else {
+      __builtin_prefetch(n.packed_chunks.data());
+      __builtin_prefetch(n.packed_dirty_words.data());
+      __builtin_prefetch(n.packed_dirty_words.data() + 4);
+      __builtin_prefetch(n.packed_end_regs.data());
+    }
+    if (n.next && n.next_epoch == table_epoch) {
+      const char* const nn = reinterpret_cast<const char*>(n.next);
+      __builtin_prefetch(nn, 1);
+      __builtin_prefetch(nn + 64, 1);
+      if (later_tile) {
+        __builtin_prefetch(nn + 320);
+      } else {
+        __builtin_prefetch(nn + 128);
+        __builtin_prefetch(nn + 192);
+        __builtin_prefetch(nn + 256);
+      }
+    }
+  }
+  List* last_run = nullptr;
+  uint32_t last_run_epoch = 0;
   static constexpr uint32_t kFastSets = 2048;
   FastSet fast_cache[kFastSets] = {};
   uint32_t table_epoch = 1;
@@ -266,6 +324,10 @@ struct CommandProcessor::D3dListCompiler {
     std::vector<List::Skip3Guard>().swap(list.skip3_guards);
   }
   List* FindList(uint64_t key) {
+    if (last_run && last_run_epoch == table_epoch && last_run->next &&
+        last_run->next_epoch == table_epoch && last_run->next->key == key) [[likely]] {
+      return last_run->next;
+    }
     const uint32_t idx =
         uint32_t(((key ^ (key >> 30)) * 0xBF58476D1CE4E5B9ull) >> 53);
     FastSet& set = fast_cache[idx];
@@ -299,6 +361,7 @@ struct CommandProcessor::D3dListCompiler {
       return *set.list0;
     }
     List& entry = lists[key];
+    entry.key = key;
     set.key1 = set.key0;
     set.list1 = set.list0;
     set.key0 = key;

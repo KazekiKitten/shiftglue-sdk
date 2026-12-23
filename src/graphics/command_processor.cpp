@@ -3736,6 +3736,7 @@ void CommandProcessor::ResetDecoderShaderCaches() {
               c.stats.draws += list->draws;
               list->last_swap = c.swaps;
               ++list->runs;
+              c.PrefetchNext(*list, true, memory_->TranslatePhysical<const uint32_t*>(0));
               if (list->draws) {
                 const int32_t pass = TilingPassOfSelect();
                 const uint32_t tile = pass < 0 ? 0 : (pass == 0 ? 1 : 2);
