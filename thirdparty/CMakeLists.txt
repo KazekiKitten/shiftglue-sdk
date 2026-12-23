@@ -465,6 +465,10 @@ endif()
 # =============================================================================
 
 set(FFMPEG_DIR "${CMAKE_CURRENT_SOURCE_DIR}/FFmpeg")
+if(REXGLUE_PLATFORM_SWITCH AND NOT EXISTS "${FFMPEG_DIR}/config_switch_aarch64.h")
+    message(FATAL_ERROR "FFmpeg lacks this fork's Switch changes. Run: "
+        "git -C thirdparty/FFmpeg apply ../../patches/ffmpeg-0604b46-switch.patch")
+endif()
 
 # Overlay generated FFmpeg list files
 set(FFMPEG_OVERLAY_SRC_DIR "${CMAKE_CURRENT_SOURCE_DIR}/ffmpeg-overlay")

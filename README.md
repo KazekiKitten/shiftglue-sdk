@@ -17,19 +17,27 @@ diff against upstream. It adds:
 
 ## Third-party sources
 
-`thirdparty/` only holds the files this fork changed relative to upstream (FFmpeg build configuration and a table
-cache in the FFT/MDCT code, the FFmpeg codec list, and `thirdparty/CMakeLists.txt`). Fetch the rest with:
+`thirdparty/` is git submodules. The Switch build also needs this fork's FFmpeg changes (the Switch configuration, the
+WMV3 decoder, the FFT/MDCT table cache and an XMA frame flush), which are a patch on the pinned FFmpeg:
 
-    python tools/fetch_thirdparty.py                  # clones upstream v0.10.0 and its submodules
-    python tools/fetch_thirdparty.py --source <dir>   # or copy from a local rexglue-sdk checkout
-
-(`tools/` is at the root of the repository that contains this `sdk/` folder.)
+    git submodule update --init --depth 1 --jobs 8
+    git -C thirdparty/FFmpeg apply ../../patches/ffmpeg-0604b46-switch.patch
 
 ## Host code generator
 
     cmake -S . -B out/host -G Ninja -DCMAKE_BUILD_TYPE=Release \
           -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++
     cmake --build out/host --target rexglue
+
+## Building FH1-nx with it
+
+FH1-nx (https://github.com/KazekiKitten/fh1-nx, `docs/building.md`) expects this repository next to it as `sdk-fh1nx`,
+with the FFmpeg patch above applied. Its `tools/codegen_post.sh` also reads the game's images, which the generator
+writes when it is asked to:
+
+    mkdir -p out/images
+    REXGLUE_DUMP_IMAGE=out/images/default_image.bin ../sdk-fh1nx/out/linux-amd64/Release/rexglue \
+        --log-level info --log-file out/codegen.log codegen config/rexglue/fh1_manifest.toml
 
 ## Licensing
 
