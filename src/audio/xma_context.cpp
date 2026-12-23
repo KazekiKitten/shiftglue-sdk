@@ -17,6 +17,7 @@
 #include <string>
 #include <vector>
 
+#include <rex/audio/xma/codec_pool.h>
 #include <rex/audio/xma/context.h>
 #include <rex/audio/xma/decoder.h>
 #include <rex/audio/xma/helpers.h>
@@ -1397,10 +1398,17 @@ bool XmaContext::OpenCodec() {
     codec_stale_ = false;
     return true;
   }
-  PERF_counter_inc(kXmaDecoderOpens);
   if (av_frame_) {
     av_frame_unref(av_frame_);
   }
+  if (REXCVAR_GET(xma_reuse_decoder_on_reset)) {
+    static XmaCodecPool& pool = *new XmaCodecPool;  // never destroyed: contexts may outlive a static
+    if (pool.Swap(av_context_, codec_rate_, codec_channels_)) {
+      codec_stale_ = false;
+      return true;
+    }
+  }
+  PERF_counter_inc(kXmaDecoderOpens);
   avcodec_free_context(&av_context_);
   av_context_ = avcodec_alloc_context3(av_codec_);
   if (!av_context_) {
