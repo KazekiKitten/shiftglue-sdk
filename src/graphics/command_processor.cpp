@@ -407,6 +407,7 @@ REXCVAR_DEFINE_BOOL(async_shader_compilation, true, "GPU",
 extern "C" {
 bool RexSwitchWaitIfEqual(volatile uint32_t* word, uint32_t value, int64_t ns);
 void RexSwitchWakeAddress(volatile uint32_t* word, int32_t count);
+void RexSwitchSampleCoreIdle(void);
 }
 #endif
 
@@ -6454,6 +6455,9 @@ bool CommandProcessor::ExecutePacketType3_XE_SWAP(memory::RingBuffer* reader, ui
   }
 #endif
   rex::perf::Profiler::Flip();
+#if REX_PLATFORM_SWITCH
+  RexSwitchSampleCoreIdle();  // the decoder moves over the cores the recorder leaves: each gets samples
+#endif
 
   // Xenia-specific VdSwap hook.
   // VdSwap will post this to tell us we need to swap the screen/fire an

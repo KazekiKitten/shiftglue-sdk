@@ -194,7 +194,7 @@ bool RexSwitchSystemCoreXma(void);
 int RexSwitchSystemCoreMixerPriority(void);
 unsigned RexSwitchSystemCoreGuestEntry(void);
 void RexSwitchSystemCoreDescribe(char* out, size_t out_len);
-void RexSwitchSampleCoreIdle(void);       /* from a thread on the system core; reads at most every 100 ms */
+void RexSwitchSampleCoreIdle(void);       /* the calling thread's core; each thread reads at most every 100 ms */
 bool RexSwitchCoreIdleSample(int core, unsigned long long* idle_ticks, unsigned long long* at_ticks);
 
 /* Which core the calling thread is running on right now. It can only be asked about oneself. */
