@@ -583,10 +583,11 @@ bool RexSwitchMoveCurrentThreadToSystemCore(int priority) {
 void RexSwitchSampleCoreIdle(void) {
   // renut-nx (2026-10-27, ARM pass): the 100 ms test first, on the system counter (no system call); the core is asked
   // only when a sample is due (the caller loops every 5 ms).
-  static std::atomic<u64> last_try{0};
+  // Per thread: with one shared time, the 5 ms caller on the system core would leave the other cores without a sample.
+  static thread_local u64 last_try = 0;
   const u64 now = armGetSystemTick();
-  if (now - last_try.load(std::memory_order_relaxed) < armNsToTicks(100000000ull)) return;  // 100 ms
-  last_try.store(now, std::memory_order_relaxed);
+  if (now - last_try < armNsToTicks(100000000ull)) return;  // 100 ms
+  last_try = now;
   const int core = int(svcGetCurrentProcessorNumber());
   if (core < 0 || core >= 4) return;
   IdleSample& s = g_idle[core];
