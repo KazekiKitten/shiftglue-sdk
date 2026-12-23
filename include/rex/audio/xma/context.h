@@ -154,6 +154,22 @@ struct XMA_CONTEXT_DATA {
 };
 static_assert_size(XMA_CONTEXT_DATA, 64);
 
+// Port 775 of renut_nx_ultimate_base (from edge_of_time_nx's xma_fields.h, BSD 3-Clause): sets the bits 'mask' of one
+// word of a context with one atomic update, as the console's calls do. The game and the decoder share these words; a
+// whole-context store undid what the other side changed meanwhile.
+inline void UpdateContextWord(void* context_be, size_t index, uint32_t mask, uint32_t value) {
+  if (!mask) {
+    return;
+  }
+  std::atomic_ref<uint32_t> word(static_cast<uint32_t*>(context_be)[index]);
+  uint32_t old_be = word.load(std::memory_order_relaxed);
+  uint32_t new_be;
+  do {
+    new_be = rex::byte_swap((rex::byte_swap(old_be) & ~mask) | (value & mask));
+  } while (!word.compare_exchange_weak(old_be, new_be, std::memory_order_release,
+                                       std::memory_order_relaxed));
+}
+
 #pragma pack(push, 1)
 // XMA2WAVEFORMATEX
 struct Xma2ExtraData {

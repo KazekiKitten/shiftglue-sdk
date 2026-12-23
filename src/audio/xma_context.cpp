@@ -1289,30 +1289,40 @@ kPacketInfo XmaContext::GetPacketInfo(uint8_t* packet, uint32_t frame_offset) {
 
 void XmaContext::StoreContextMerged(const XMA_CONTEXT_DATA& data,
                                     const XMA_CONTEXT_DATA& initial_data, uint8_t* context_ptr) {
-  XMA_CONTEXT_DATA fresh(context_ptr);
+  // Only the fields this step changed; the output read offset is the game's alone. The write offset (word 0) goes last.
+  uint32_t mask = 0;
+  if (data.input_buffer_read_offset != initial_data.input_buffer_read_offset) {
+    mask |= 0x03FFFFFFu;
+  }
+  if (data.error_status != initial_data.error_status) {
+    mask |= 0x1Fu << 26;
+  }
+  UpdateContextWord(context_ptr, 2, mask,
+                    data.input_buffer_read_offset | uint32_t(data.error_status) << 26);
+  if (data.current_buffer != initial_data.current_buffer) {
+    UpdateContextWord(context_ptr, 4, 1u << 31, uint32_t(data.current_buffer) << 31);
+  }
+  if (initial_data.output_buffer_valid && !data.output_buffer_valid) {
+    UpdateContextWord(context_ptr, 1, 1u << 31, 0);
+  }
 
   static const bool loop_count_guest_kept = REXCVAR_GET(xma_loop_count_guest_kept);
+  mask = 0;
   if (!loop_count_guest_kept || data.loop_count != initial_data.loop_count) {
-    fresh.loop_count = data.loop_count;
+    mask |= 0xFFu << 12;
   }
-  fresh.output_buffer_write_offset = data.output_buffer_write_offset;
   if (initial_data.input_buffer_0_valid && !data.input_buffer_0_valid) {
-    fresh.input_buffer_0_valid = 0;
+    mask |= 1u << 20;
   }
   if (initial_data.input_buffer_1_valid && !data.input_buffer_1_valid) {
-    fresh.input_buffer_1_valid = 0;
+    mask |= 1u << 21;
   }
-
-  if (initial_data.output_buffer_valid && !data.output_buffer_valid) {
-    fresh.output_buffer_valid = 0;
+  if (data.output_buffer_write_offset != initial_data.output_buffer_write_offset) {
+    mask |= 0x1Fu << 27;
   }
-
-  fresh.input_buffer_read_offset = data.input_buffer_read_offset;
-  fresh.error_status = data.error_status;
-  fresh.current_buffer = data.current_buffer;
-  fresh.output_buffer_read_offset = data.output_buffer_read_offset;
-
-  fresh.Store(context_ptr);
+  UpdateContextWord(
+      context_ptr, 0, mask,
+      uint32_t(data.loop_count) << 12 | uint32_t(data.output_buffer_write_offset) << 27);
 }
 
 void XmaContext::Consume(memory::RingBuffer* output_rb, const XMA_CONTEXT_DATA* data) {
