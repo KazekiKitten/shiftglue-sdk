@@ -1018,6 +1018,27 @@ void CommandProcessor::RecordThreadMain() {
         const uint32_t ref_count = raw_count & ~kRecordRefHasDraws;
         const int32_t ref_tiling = int32_t(words[i + 4]);
         const auto* slice = reinterpret_cast<const uint32_t*>(uintptr_t(addr));
+        // The next reference's first lines, while this one's draws run: the slice's own loop only asks 64 words ahead.
+        size_t next = i + 1 + kRecordRefWords;
+        for (uint32_t ops = 0; ops < 4 && next < count; ++ops) {
+          if (words[next] == kRecordRef) {
+            const auto* const next_slice = reinterpret_cast<const uint32_t*>(
+                uintptr_t(uint64_t(words[next + 1]) | (uint64_t(words[next + 2]) << 32)));
+            for (uint32_t w = 0; w < 64; w += 16) {
+              __builtin_prefetch(next_slice + w);
+            }
+            break;
+          }
+          if (words[next] == kRecordRun) {
+            next += 3 + words[next + 2];
+          } else if (words[next] == kRecordOne) {
+            next += 3;
+          } else if (words[next] == kRecordLoadShader) {
+            next += 1 + kLoadShaderRecordWords;
+          } else {
+            break;
+          }
+        }
         if (wants_record_ref_fast_ && (raw_count & kRecordRefHasDraws) &&
             TryExecuteRecordRefFast(slice, ref_count, ref_tiling)) {
           i += 1 + kRecordRefWords;
