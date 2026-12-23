@@ -68,6 +68,9 @@ class SwitchAudioSystem final : public AudioSystem {
                         AudioDriver** out_driver) override;
   void DestroyDriver(AudioDriver* driver) override;
 
+  // Opens the audout device now if no guest render client has opened it yet (host music on its own).
+  bool EnsureOutput();
+
  private:
   // Holds libnx types, which stay out of this header: switch.h declares global
   // Thread, Mutex and Event types.
@@ -75,14 +78,22 @@ class SwitchAudioSystem final : public AudioSystem {
 
   bool StartOutput();
   void StopOutput();
+  void StopOutputLocked();
   void OutputThreadMain();
   void FillAndAppend(size_t buffer_index);
   void PumpTick();
 
   std::unique_ptr<Output> output_;
+  // Guards output_ (CreateDriver and the host music player's EnsureOutput may race).
+  std::mutex output_mutex_;
   // Guards drivers_. Held while mixing, so DestroyDriver never races a mix.
   std::mutex drivers_mutex_;
   std::vector<SwitchAudioDriver*> drivers_;
 };
+
+// Host music (host_music_switch.cpp) hooks into the Switch output: opens the device lazily and adds the
+// player's 48 kHz stereo ring into the output thread's mix.
+bool EnsureOutputForHostMusic();
+void MixHostMusicInto(float* stereo_out, size_t stereo_frames, float master_gain);
 
 }  // namespace rex::audio::nx

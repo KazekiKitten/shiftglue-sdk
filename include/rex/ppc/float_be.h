@@ -18,7 +18,22 @@
 namespace rex::ppc {
 
 [[gnu::always_inline]] inline void FloatToBigEndian(void* p, float f) noexcept {
-#if defined(__aarch64__) || defined(_M_ARM64)
+#if (defined(__aarch64__) || defined(_M_ARM64)) && defined(__GNUC__) && !defined(REX_FLOAT_BE_LANE_FORM)
+  // renut-ultimate (2026-12-09, game-code idea 87; docs/game-code-ideas.md): the swap on the register the value is in.
+  // The lane form below makes GCC clear the upper lanes first (`fmov s0, s0` or `dup v0.2s`: an instruction and 3
+  // cycles more per store, so it took as many instructions as the integer form it replaced). `rev32 v.8b` reads and
+  // writes only the low 64 bits; the stored low 32 are the same bytes. A constant takes the integer form (its swapped
+  // bits as an immediate: `mov w, #k; str w`, or `str wzr`). REX_FLOAT_BE_LANE_FORM: the lane form.
+  if (__builtin_constant_p(f)) {
+    uint32_t u;
+    std::memcpy(&u, &f, 4);
+    u = __builtin_bswap32(u);
+    std::memcpy(p, &u, 4);
+    return;
+  }
+  asm("rev32 %0.8b, %0.8b" : "+w"(f));  // rev32
+  std::memcpy(p, &f, 4);                  // str s
+#elif defined(__aarch64__) || defined(_M_ARM64)
   const float32x2_t v = vset_lane_f32(f, vdup_n_f32(0.0f), 0);
   const float s = vget_lane_f32(vreinterpret_f32_u8(vrev32_u8(vreinterpret_u8_f32(v))), 0);  // rev32
   std::memcpy(p, &s, 4);                                                                   // str s
@@ -63,6 +78,22 @@ namespace rex::ppc {
   double d;
   std::memcpy(&d, &u, 8);
   return d;
+#endif
+}
+
+// renut-ultimate (2026-12-09, game-code idea 86; docs/game-code-ideas.md): the store counterpart, a guest double
+// written big-endian from the vector unit, `rev64 v.8b; str d` instead of `fmov x, d; rev x; str x`. Only the bits move
+// (no floating-point operation: a NaN's bits are kept). tools/double_stores.py writes it where a store's value is a
+// float register's bits (stfd).
+[[gnu::always_inline]] inline void DoubleToBigEndian(void* p, double v) noexcept {
+#if defined(__aarch64__) || defined(_M_ARM64)
+  const double s = vget_lane_f64(vreinterpret_f64_u8(vrev64_u8(vreinterpret_u8_f64(vdup_n_f64(v)))), 0);  // rev64
+  std::memcpy(p, &s, 8);                                                                                       // str d
+#else
+  uint64_t u;
+  std::memcpy(&u, &v, 8);
+  u = __builtin_bswap64(u);
+  std::memcpy(p, &u, 8);
 #endif
 }
 

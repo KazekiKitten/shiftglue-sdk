@@ -233,6 +233,9 @@ class WaitHandle {
   // This value is platform specific.
   virtual void* native_handle() const = 0;
 
+  // Returns the PosixWaitHandle* on POSIX/Switch platforms without RTTI dynamic_cast.
+  virtual void* posix_wait_handle() { return nullptr; }
+
  protected:
   WaitHandle() = default;
 };

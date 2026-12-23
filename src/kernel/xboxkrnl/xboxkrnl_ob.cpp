@@ -19,7 +19,10 @@
 #include <rex/types.h>
 #include <rex/system/kernel_state.h>
 #include <rex/system/util/string_utils.h>
+#include <rex/filesystem/entry.h>
+#include <rex/filesystem/vfs.h>
 #include <rex/system/xevent.h>
+#include <rex/system/xfile.h>
 #include <rex/system/xobject.h>
 #include <rex/system/xsemaphore.h>
 #include <rex/system/xthread.h>
@@ -236,7 +239,22 @@ u32 NtDuplicateObject_entry(u32 handle, mapped_u32 new_handle_ptr, u32 options) 
 
 u32 NtClose_entry(u32 handle) {
   REXKRNL_IMPORT_TRACE("NtClose", "handle={:#x}", (uint32_t)handle);
+  std::string delete_dir_path;
+  if (auto file = REX_KERNEL_OBJECTS()->LookupObject<XFile>(handle)) {
+    if (auto* entry = file->entry();
+        entry && entry->delete_on_close() &&
+        (entry->attributes() & rex::filesystem::kFileAttributeDirectory)) {
+      delete_dir_path = entry->absolute_path();
+    }
+  }
   auto result = REX_KERNEL_OBJECTS()->ReleaseHandle(handle);
+  if (XSUCCEEDED(result) && !delete_dir_path.empty()) {
+    if (auto* still = REX_KERNEL_FS()->ResolvePath(delete_dir_path)) {
+      const bool deleted = still->Delete();
+      REXKRNL_INFO("NtClose: deleted directory marked delete-on-close: {} ({})",
+                   delete_dir_path, deleted ? "ok" : "failed");
+    }
+  }
   REXKRNL_IMPORT_RESULT("NtClose", "{:#x}", result);
   return result;
 }

@@ -34,6 +34,7 @@
 #include <rex/stream.h>
 #include <rex/system/function_dispatcher.h>
 #include <rex/system/mmio_handler.h>
+#include <rex/system/page_bits.h>
 #include <rex/system/thread_state.h>
 #include <rex/system/xmemory.h>
 #include <rex/thread.h>
@@ -50,6 +51,20 @@ REXCVAR_DEFINE_BOOL(protect_on_release, false, "Memory",
                     "Protect released memory to prevent accesses");
 
 REXCVAR_DEFINE_BOOL(scribble_heap, false, "Memory", "Scribble 0xCD into all allocated heap memory");
+REXCVAR_DEFINE_BOOL(heap_used_bitmap, true, "Memory",
+                    "Port 474 (renut-ultimate): 64-page bitmap search for BaseHeap::AllocRange")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+REXCVAR_DEFINE_BOOL(heap_used_bitmap_skip_runs, true, "Memory",
+                    "Port 616 (renut-ultimate): skip runs of used pages in BaseHeap::AllocRange bitmap search")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+REXCVAR_DEFINE_BOOL(memory_physical_one_lock, true, "Memory",
+                    "Port 724 (renut-ultimate): PhysicalHeap::Decommit/Release/Protect run callbacks first then "
+                    "update parent and base under one lock")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+
+#if REX_PLATFORM_SWITCH
+extern "C" bool RexGmIsMapped(uint64_t window_address);
+#endif
 
 namespace rex::memory {
 
@@ -876,6 +891,14 @@ bool Memory::AccessViolationCallback(std::unique_lock<std::recursive_mutex> glob
         }
       }
     }
+#if REX_PLATFORM_SWITCH
+    // On Switch, RexGmProtect(..., kReadWrite) returns true when a page has no logical
+    // protection entry even if its chunk failed to map into this view (e.g. 0xD401).
+    // Never claim recovery on an unmapped view page or the faulting store loops forever.
+    if (allow_write && !RexGmIsMapped(reinterpret_cast<uint64_t>(host_address))) {
+      allow_write = false;
+    }
+#endif
     if (allow_write) {
       size_t host_page_size = rex::memory::page_size();
       uintptr_t page_base =
@@ -1087,7 +1110,7 @@ bool Memory::InitializeFunctionTable(uint32_t code_base, uint32_t code_size, uin
                                      uint32_t image_size) {
   constexpr uint32_t kThunkReserveSize = runtime::FunctionDispatcher::kThunkReserveSize;
   uint32_t table_base = image_base + image_size;
-  uint32_t table_size = (code_size + kThunkReserveSize) * 2;
+  uint32_t table_size = runtime::FunctionDispatcher::DispatchCheckSize(code_size) * 2;
 
   REXSYS_DEBUG(
       "Initializing function table at {:08X}, size {:08X} for code {:08X}-{:08X} "
@@ -1129,7 +1152,7 @@ bool Memory::DestroyFunctionTable(uint32_t code_base) {
       return false;
     }
     table_base = it->table_base;
-    table_size = (it->code_size + it->thunk_reserve) * 2;
+    table_size = runtime::FunctionDispatcher::DispatchCheckSize(it->code_size) * 2;
     logged_code_base = it->code_base;
     logged_code_size = it->code_size;
     function_tables_.erase(it);
@@ -1376,6 +1399,20 @@ void BaseHeap::Initialize(memory::Memory* memory, uint8_t* membase, HeapType hea
   host_address_offset_ = host_address_offset;
   page_table_.resize(heap_size / page_size);
   unreserved_page_count_ = uint32_t(page_table_.size());
+  RebuildUsedBits();
+}
+
+void BaseHeap::RebuildUsedBits() {
+  const size_t pages = page_table_.size();
+  used_bits_.assign((pages + 63) / 64, 0);
+  for (size_t i = 0; i < pages; ++i) {
+    if (page_table_[i].state != 0) {
+      used_bits_[i >> 6] |= 1ull << (i & 63);
+    }
+  }
+  if ((pages & 63) != 0 && !used_bits_.empty()) {
+    used_bits_.back() |= ~0ull << (pages & 63);
+  }
 }
 
 void BaseHeap::Dispose() {
@@ -1571,12 +1608,14 @@ bool BaseHeap::Restore(stream::ByteStream* stream) {
     }
   }
 
+  RebuildUsedBits();
   return true;
 }
 
 void BaseHeap::Reset() {
   // TODO(DrChat): protect pages.
   std::memset(page_table_.data(), 0, sizeof(PageEntry) * page_table_.size());
+  RebuildUsedBits();
   // TODO(Triang3l): Remove access callbacks from pages if this is a physical
   // memory heap.
 }
@@ -1706,6 +1745,8 @@ bool BaseHeap::AllocFixed(uint32_t base_address, uint32_t size, uint32_t alignme
     page_entry.current_protect = protect;
     page_entry.state = memory::kMemoryAllocationReserve | allocation_type;
   }
+  rex::memory::page_bits::Mark(used_bits_, start_page_number,
+                               end_page_number - start_page_number + 1, true);
 
   if (!SyncHostPageAccess(start_page_number, end_page_number)) {
     return false;
@@ -1789,6 +1830,21 @@ bool BaseHeap::AllocRange(uint32_t low_address, uint32_t high_address, uint32_t 
   uint32_t start_page_number = UINT_MAX;
   uint32_t end_page_number = UINT_MAX;
   uint32_t page_scan_stride = alignment >> page_size_shift_;
+  static const bool use_bits = REXCVAR_GET(heap_used_bitmap);
+  static const bool skip_runs = REXCVAR_GET(heap_used_bitmap_skip_runs);
+  const bool by_bits = use_bits && page_scan_stride != 0 &&
+                       uint64_t(used_bits_.size()) * 64 >= page_table_.size();
+  const uint32_t bit_base =
+      by_bits ? rex::memory::page_bits::FindFreeRun(used_bits_, low_page_number, high_page_number,
+                                                    page_count, page_scan_stride, top_down,
+                                                    skip_runs)
+              : rex::memory::page_bits::kScan;
+  if (bit_base != rex::memory::page_bits::kScan) {
+    if (bit_base != rex::memory::page_bits::kNone) {
+      start_page_number = bit_base;
+      end_page_number = bit_base + page_count - 1;
+    }
+  } else {
   uint32_t max_base_page_number = high_page_number + 1 - page_count;
   if (top_down) {
     max_base_page_number -= max_base_page_number % page_scan_stride;
@@ -1860,6 +1916,7 @@ bool BaseHeap::AllocRange(uint32_t low_address, uint32_t high_address, uint32_t 
       start_page_number = end_page_number = UINT_MAX;
     }
   }
+  }
   if (start_page_number == UINT_MAX || end_page_number == UINT_MAX) {
     // Out of memory.
     REXSYS_ERROR("BaseHeap::Alloc failed to find contiguous range");
@@ -1896,6 +1953,7 @@ bool BaseHeap::AllocRange(uint32_t low_address, uint32_t high_address, uint32_t 
     page_entry.current_protect = protect;
     page_entry.state = memory::kMemoryAllocationReserve | allocation_type;
   }
+  rex::memory::page_bits::Mark(used_bits_, start_page_number, page_count, true);
 
   if (!SyncHostPageAccess(start_page_number, end_page_number)) {
     return false;
@@ -2017,6 +2075,8 @@ bool BaseHeap::Release(uint32_t base_address, uint32_t* out_region_size) {
     page_entry.qword = 0;
     unreserved_page_count_++;
   }
+  rex::memory::page_bits::Mark(used_bits_, base_page_number,
+                               end_page_number - base_page_number + 1, false);
 
   if (!SyncHostPageAccess(base_page_number, end_page_number)) {
     return false;
@@ -2255,6 +2315,10 @@ void VirtualHeap::Initialize(memory::Memory* memory, uint8_t* membase, HeapType 
 
 extern "C" uint32_t rex_physical_host_offset_e0 = 0;
 
+#if REX_PLATFORM_SWITCH
+extern "C" bool RexGmIsMapped(uint64_t window_address);
+#endif
+
 namespace rex::memory {
 
 PhysicalHeap::PhysicalHeap() : parent_heap_(nullptr) {}
@@ -2411,6 +2475,18 @@ bool PhysicalHeap::AllocSystemHeap(uint32_t size, uint32_t alignment, uint32_t a
 }
 
 bool PhysicalHeap::Decommit(uint32_t address, uint32_t size) {
+  static const bool one_lock = REXCVAR_GET(memory_physical_one_lock);
+  if (one_lock) {
+    TriggerCallbacks(global_critical_region_.Acquire(rex::thread::LockSource::kWriteWatchAnnounced),
+                     address, size, true, true, true, false, true);
+    auto global_lock = AcquireHostPageReconcileLock();
+    std::lock_guard<std::recursive_mutex> heap_lock(heap_mutex_);
+    if (!parent_heap_->Decommit(GetPhysicalAddress(address), size)) {
+      REXSYS_ERROR("PhysicalHeap::Decommit failed due to parent heap failure");
+      return false;
+    }
+    return BaseHeap::Decommit(address, size);
+  }
   auto global_lock = global_critical_region_.Acquire(rex::thread::LockSource::kWriteWatchAnnounced);
 
   uint32_t parent_address = GetPhysicalAddress(address);
@@ -2426,6 +2502,25 @@ bool PhysicalHeap::Decommit(uint32_t address, uint32_t size) {
 }
 
 bool PhysicalHeap::Release(uint32_t base_address, uint32_t* out_region_size) {
+  static const bool one_lock = REXCVAR_GET(memory_physical_one_lock);
+  if (one_lock) {
+    {
+      auto callback_lock =
+          global_critical_region_.Acquire(rex::thread::LockSource::kWriteWatchAnnounced);
+      uint32_t region_size;
+      if (QuerySize(base_address, &region_size)) {
+        TriggerCallbacks(std::move(callback_lock), base_address, region_size, true, true, true,
+                         false, true);
+      }
+    }
+    auto global_lock = AcquireHostPageReconcileLock();
+    std::lock_guard<std::recursive_mutex> heap_lock(heap_mutex_);
+    if (!parent_heap_->Release(GetPhysicalAddress(base_address), out_region_size)) {
+      REXSYS_ERROR("PhysicalHeap::Release failed due to parent heap failure");
+      return false;
+    }
+    return BaseHeap::Release(base_address, out_region_size);
+  }
   auto global_lock = global_critical_region_.Acquire(rex::thread::LockSource::kWriteWatchAnnounced);
 
   uint32_t parent_base_address = GetPhysicalAddress(base_address);
@@ -2453,6 +2548,21 @@ bool PhysicalHeap::Release(uint32_t base_address, uint32_t* out_region_size) {
 
 bool PhysicalHeap::Protect(uint32_t address, uint32_t size, uint32_t protect,
                            uint32_t* old_protect) {
+  static const bool one_lock = REXCVAR_GET(memory_physical_one_lock);
+  if (one_lock) {
+    if (protect & memory::kMemoryProtectWrite) {
+      TriggerCallbacks(
+          global_critical_region_.Acquire(rex::thread::LockSource::kWriteWatchAnnounced), address,
+          size, true, true, false, false, true);
+    }
+    auto global_lock = AcquireHostPageReconcileLock();
+    std::lock_guard<std::recursive_mutex> heap_lock(heap_mutex_);
+    if (!parent_heap_->Protect(GetPhysicalAddress(address), size, protect, old_protect)) {
+      REXSYS_ERROR("PhysicalHeap::Protect failed due to parent heap failure");
+      return false;
+    }
+    return BaseHeap::Protect(address, size, protect);
+  }
   auto global_lock = global_critical_region_.Acquire(rex::thread::LockSource::kWriteWatchAnnounced);
 
   // Only invalidate if making writable again, for simplicity - not when simply

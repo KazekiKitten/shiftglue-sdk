@@ -45,6 +45,8 @@ namespace rex::audio::nx {
 
 namespace {
 
+std::atomic<SwitchAudioSystem*> g_active_system{nullptr};  // host music opens the device through it
+
 // Guest frames per audout buffer, and buffers kept queued in the device.
 // 4 frames are 1024 samples (21.3 ms), the block size MarathonRecomp-NX found
 // to be safe on the shared cores; three buffers cap the latency at ~64 ms.
@@ -173,9 +175,13 @@ std::unique_ptr<AudioSystem> SwitchAudioSystem::Create(
 }
 
 SwitchAudioSystem::SwitchAudioSystem(runtime::FunctionDispatcher* function_dispatcher)
-    : AudioSystem(function_dispatcher) {}
+    : AudioSystem(function_dispatcher) {
+  g_active_system.store(this, std::memory_order_release);
+}
 
 SwitchAudioSystem::~SwitchAudioSystem() {
+  SwitchAudioSystem* expected = this;
+  g_active_system.compare_exchange_strong(expected, nullptr, std::memory_order_acq_rel);
   StopOutput();
 }
 
@@ -185,7 +191,7 @@ X_STATUS SwitchAudioSystem::CreateDriver([[maybe_unused]] size_t index,
   assert_not_null(out_driver);
   // The device opens with the first client and then stays open, playing
   // silence while nobody renders.
-  if (!output_ && !StartOutput()) {
+  if (!EnsureOutput()) {
     return X_STATUS_UNSUCCESSFUL;
   }
   auto driver = new SwitchAudioDriver(memory_, semaphore);
@@ -205,6 +211,14 @@ void SwitchAudioSystem::DestroyDriver(AudioDriver* driver) {
     drivers_.erase(std::remove(drivers_.begin(), drivers_.end(), switch_driver), drivers_.end());
   }
   delete switch_driver;
+}
+
+bool SwitchAudioSystem::EnsureOutput() {
+  std::lock_guard<std::mutex> guard(output_mutex_);
+  if (output_) {
+    return true;
+  }
+  return StartOutput();
 }
 
 bool SwitchAudioSystem::StartOutput() {
@@ -234,7 +248,7 @@ bool SwitchAudioSystem::StartOutput() {
     if (!output->samples[i]) {
       REXLOG_ERROR("SwitchAudioSystem: out of memory for audio buffers");
       output_ = std::move(output);
-      StopOutput();
+      StopOutputLocked();
       return false;
     }
     std::memset(output->samples[i], 0, kBufferAllocBytes);
@@ -250,7 +264,7 @@ bool SwitchAudioSystem::StartOutput() {
   if (R_FAILED(rc)) {
     REXLOG_ERROR("SwitchAudioSystem: audoutStartAudioOut failed: 0x{:08X}", rc);
     output_ = std::move(output);
-    StopOutput();
+    StopOutputLocked();
     return false;
   }
   output->audout_started = true;
@@ -264,7 +278,7 @@ bool SwitchAudioSystem::StartOutput() {
   if (R_FAILED(rc)) {
     REXLOG_ERROR("SwitchAudioSystem: threadCreate failed: 0x{:08X}", rc);
     output_->running = false;
-    StopOutput();
+    StopOutputLocked();
     return false;
   }
   output_->thread_created = true;
@@ -272,13 +286,18 @@ bool SwitchAudioSystem::StartOutput() {
   if (R_FAILED(rc)) {
     REXLOG_ERROR("SwitchAudioSystem: threadStart failed: 0x{:08X}", rc);
     output_->running = false;
-    StopOutput();
+    StopOutputLocked();
     return false;
   }
   return true;
 }
 
 void SwitchAudioSystem::StopOutput() {
+  std::lock_guard<std::mutex> guard(output_mutex_);
+  StopOutputLocked();
+}
+
+void SwitchAudioSystem::StopOutputLocked() {
   if (!output_) {
     return;
   }
@@ -322,6 +341,9 @@ void SwitchAudioSystem::FillAndAppend(size_t buffer_index) {
       }
     }
   }
+  // The host music player's own 48 kHz stereo stream shares the device: added after the guest mix, with the
+  // same master gain, and before audio_mute (which silences both). Lock-free on the output thread.
+  MixHostMusicInto(output.mix.data(), kBufferSamples, gain);
   s16* samples = output.samples[buffer_index];
   bool pcm_nonzero = false;
   // How much the mix saturates before it is clipped (the crackling in handheld mode). Counting only.
@@ -408,6 +430,11 @@ void SwitchAudioSystem::OutputThreadMain() {
       rc = audoutGetReleasedAudioOutBuffer(&released, &released_count);
     }
   }
+}
+
+bool EnsureOutputForHostMusic() {
+  SwitchAudioSystem* system = g_active_system.load(std::memory_order_acquire);
+  return system && system->EnsureOutput();
 }
 
 }  // namespace rex::audio::nx

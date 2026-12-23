@@ -205,9 +205,19 @@ u32 XMASetLoopData_entry(mapped_void context_ptr, ppc_ptr_t<XMA_CONTEXT_DATA> lo
   return 0;
 }
 
+namespace {
+
+// Single-word big-endian load of one DWORD of XMA_CONTEXT_DATA (avoids copying
+// and byte-swapping all 64 bytes for read-only 1-5 bit polling calls).
+inline uint32_t LoadXmaContextDword(const void* context_ptr, size_t dword_index) {
+  const auto* words = static_cast<const uint32_t*>(context_ptr);
+  return rex::byte_swap(__atomic_load_n(words + dword_index, __ATOMIC_ACQUIRE));
+}
+
+}  // namespace
+
 u32 XMAGetInputBufferReadOffset_entry(mapped_void context_ptr) {
-  XMA_CONTEXT_DATA context(context_ptr);
-  return context.input_buffer_read_offset;
+  return LoadXmaContextDword(context_ptr, 2) & 0x03FFFFFFu;
 }
 
 u32 XMASetInputBufferReadOffset_entry(mapped_void context_ptr, u32 value) {
@@ -240,8 +250,7 @@ u32 XMASetInputBuffer0_entry(mapped_void context_ptr, mapped_void buffer, u32 pa
 }
 
 u32 XMAIsInputBuffer0Valid_entry(mapped_void context_ptr) {
-  XMA_CONTEXT_DATA context(context_ptr);
-  return context.input_buffer_0_valid;
+  return (LoadXmaContextDword(context_ptr, 0) >> 20) & 0x1u;
 }
 
 u32 XMASetInputBuffer0Valid_entry(mapped_void context_ptr) {
@@ -274,8 +283,7 @@ u32 XMASetInputBuffer1_entry(mapped_void context_ptr, mapped_void buffer, u32 pa
 }
 
 u32 XMAIsInputBuffer1Valid_entry(mapped_void context_ptr) {
-  XMA_CONTEXT_DATA context(context_ptr);
-  return context.input_buffer_1_valid;
+  return (LoadXmaContextDword(context_ptr, 0) >> 21) & 0x1u;
 }
 
 u32 XMASetInputBuffer1Valid_entry(mapped_void context_ptr) {
@@ -287,8 +295,7 @@ u32 XMASetInputBuffer1Valid_entry(mapped_void context_ptr) {
 }
 
 u32 XMAIsOutputBufferValid_entry(mapped_void context_ptr) {
-  XMA_CONTEXT_DATA context(context_ptr);
-  return context.output_buffer_valid;
+  return (LoadXmaContextDword(context_ptr, 1) >> 31) & 0x1u;
 }
 
 u32 XMASetOutputBufferValid_entry(mapped_void context_ptr) {
@@ -300,8 +307,7 @@ u32 XMASetOutputBufferValid_entry(mapped_void context_ptr) {
 }
 
 u32 XMAGetOutputBufferReadOffset_entry(mapped_void context_ptr) {
-  XMA_CONTEXT_DATA context(context_ptr);
-  return context.output_buffer_read_offset;
+  return LoadXmaContextDword(context_ptr, 9) & 0x1Fu;
 }
 
 u32 XMASetOutputBufferReadOffset_entry(mapped_void context_ptr, u32 value) {
@@ -313,13 +319,11 @@ u32 XMASetOutputBufferReadOffset_entry(mapped_void context_ptr, u32 value) {
 }
 
 u32 XMAGetOutputBufferWriteOffset_entry(mapped_void context_ptr) {
-  XMA_CONTEXT_DATA context(context_ptr);
-  return context.output_buffer_write_offset;
+  return (LoadXmaContextDword(context_ptr, 0) >> 27) & 0x1Fu;
 }
 
 u32 XMAGetPacketMetadata_entry(mapped_void context_ptr) {
-  XMA_CONTEXT_DATA context(context_ptr);
-  return context.packet_metadata;
+  return (LoadXmaContextDword(context_ptr, 4) >> 26) & 0x1Fu;
 }
 
 u32 XMAEnableContext_entry(mapped_void context_ptr) {

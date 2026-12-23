@@ -400,7 +400,14 @@ X_STATUS XObject::WaitMultiple(uint32_t count, XObject** objects, uint32_t wait_
     for (uint32_t i = 0; i < count; ++i) key = (key ^ session_probe::ObjectKey(objects[i])) * UINT64_C(1099511628211);
   }
   session_probe::SyncBoundary trace(key, opt_timeout ? *opt_timeout : UINT64_MAX);
-  std::vector<rex::thread::WaitHandle*> wait_handles(count);
+  constexpr size_t kStackWaitHandles = 64;
+  rex::thread::WaitHandle* stack_handles[kStackWaitHandles];
+  std::vector<rex::thread::WaitHandle*> heap_handles;
+  rex::thread::WaitHandle** wait_handles = stack_handles;
+  if (count > kStackWaitHandles) [[unlikely]] {
+    heap_handles.resize(count);
+    wait_handles = heap_handles.data();
+  }
   for (size_t i = 0; i < count; ++i) {
     wait_handles[i] = objects[i]->GetWaitHandle();
     assert_not_null(wait_handles[i]);
@@ -430,7 +437,7 @@ X_STATUS XObject::WaitMultiple(uint32_t count, XObject** objects, uint32_t wait_
   }
   if (wait_type) {
     auto result =
-        rex::thread::WaitAny(std::move(wait_handles), alertable ? true : false, timeout_ms);
+        rex::thread::WaitAny(wait_handles, count, alertable ? true : false, timeout_ms);
     XThread::CheckTitleTermination();
     switch (result.first) {
       case rex::thread::WaitResult::kSuccess:
@@ -455,7 +462,7 @@ X_STATUS XObject::WaitMultiple(uint32_t count, XObject** objects, uint32_t wait_
     }
   } else {
     auto result =
-        rex::thread::WaitAll(std::move(wait_handles), alertable ? true : false, timeout_ms);
+        rex::thread::WaitAll(wait_handles, count, alertable ? true : false, timeout_ms);
     XThread::CheckTitleTermination();
     switch (result) {
       case rex::thread::WaitResult::kSuccess:

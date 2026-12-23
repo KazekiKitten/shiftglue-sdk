@@ -164,6 +164,8 @@ bool RexSwitchSetCurrentThreadCore(int core);
  * core (one of the mask's). False if the kernel refuses it or the mask leaves none of the process's cores.
  */
 bool RexSwitchSetCurrentThreadMask(int preferred, unsigned long long mask);
+/* Explicit :mask<hex> opt-in (allows core 3 when strictly below mixer/audio priority, bypassing the strip wrap). */
+bool RexSwitchSetCurrentThreadExplicitMask(int preferred, unsigned long long mask);
 /* sa2-nx (2026-10-20): the same for another registered thread, by its pthread (Thread::native_handle()). */
 bool RexSwitchSetThreadMaskOf(void* native_handle, int preferred, unsigned long long mask);
 

@@ -13,6 +13,7 @@
 
 #include <array>
 #include <atomic>
+#include <cstdint>
 #include <mutex>
 #include <span>
 
@@ -341,13 +342,15 @@ class XmaContext {
   static inline std::atomic<uint64_t> enabled_hint_[kHintWords] = {};
 
   void SignalWorkDone() {
-    if (work_completion_event_) {
+    if (work_done_waiters_.load(std::memory_order_acquire) != 0 && work_completion_event_) [[unlikely]] {
       work_completion_event_->Set();
     }
   }
   void WaitForWorkDone() {
     if (work_completion_event_) {
+      work_done_waiters_.fetch_add(1, std::memory_order_acq_rel);
       rex::thread::Wait(work_completion_event_.get(), false);
+      work_done_waiters_.fetch_sub(1, std::memory_order_relaxed);
     }
   }
 
@@ -396,6 +399,7 @@ class XmaContext {
 
   memory::Memory* memory_ = nullptr;
   std::unique_ptr<rex::thread::Event> work_completion_event_;
+  std::atomic<uint32_t> work_done_waiters_{0};
 
   uint32_t id_ = 0;
   uint32_t guest_ptr_ = 0;
@@ -411,8 +415,9 @@ class XmaContext {
 
   // Header-free packet payloads assembled for frames spanning guest packets.
   std::array<uint8_t, kBytesPerPacketData * kMaxAssembledPackets> input_buffer_;
-  // First byte contains bit offset information
-  std::array<uint8_t, 1 + 4096> xma_frame_;
+  // First byte contains bit offset information.
+  // Port 577 (renut-ultimate): 1 + 4097 bytes for max 32,767-bit XMA frame + 64B FFmpeg padding.
+  std::array<uint8_t, 1 + 4097 + 64> xma_frame_;
   // Conversion buffer for up to 2-channel frame
   std::array<uint8_t, kBytesPerFrameChannel * 2> raw_frame_;
   // Freshly decoded block, before start-padding realignment
@@ -440,6 +445,30 @@ class XmaContext {
   uint32_t packet_warning_mask_ = 0;
   uint32_t payload_warning_mask_ = 0;
   XmaStallTracker stall_tracker_;
+
+  // banjo_xma_frame_cache v2 (ported from blur-nx): keyed by (format, previous packet, packet).
+  // Each context keeps its own copy of its previous packet (key compare + M-01 one-frame catch-up).
+  enum class CachePrev : uint8_t { kUnknown, kFresh, kKnown };
+  CachePrev cache_prev_ = CachePrev::kUnknown;
+  bool cache_behind_ = false;
+  uint32_t cache_prev_size_ = 0;
+  uint64_t cache_prev_hash_ = 0;
+  std::array<uint8_t, 1 + 4097 + 64 + 64> cache_prev_packet_;  // xma_frame_ + AV_INPUT_BUFFER_PADDING_SIZE
+  void CacheKeepPrev(const uint8_t* data, uint32_t size, uint64_t hash);
+
+  // M-05 lazy open (ported from blur-nx): track desired format separately from av_context_ so a
+  // sound answered whole by the frame cache never allocates or opens an FFmpeg decoder.
+  int codec_rate_ = 0;
+  int codec_channels_ = 0;
+  bool codec_stale_ = false;
+  bool codec_open_failed_ = false;
+  bool OpenCodec();
+  bool DecodeFrame(int prepared, int sample_rate, bool stereo);
+
+  // Diagnostic (banjo_xma_frame_cache_chain_verify): second codec decoding the full chain.
+  AVCodecContext* chain_context_ = nullptr;
+  AVFrame* chain_frame_ = nullptr;
+  std::array<uint8_t, kBytesPerFrameChannel * 2> chain_raw_;
 };
 
 }  // namespace rex::audio

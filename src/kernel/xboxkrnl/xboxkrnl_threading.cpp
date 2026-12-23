@@ -19,6 +19,7 @@
 #include <vector>
 
 #include <rex/chrono/clock.h>
+#include <rex/cvar.h>
 #include <rex/dbg.h>
 #include <rex/kernel/xboxkrnl/private.h>
 #include <rex/kernel/xboxkrnl/threading.h>
@@ -39,6 +40,10 @@
 #include <rex/system/xtypes.h>
 #include <rex/thread/atomic.h>
 #include <rex/thread/mutex.h>
+
+REXCVAR_DEFINE_BOOL(kernel_tls_get_value_fast, true, "Kernel",
+                    "Port 615 (renut-ultimate): KeTlsGetValue raw export reading directly from guest base")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 
 namespace rex::kernel::xboxkrnl {
 using namespace rex::system;
@@ -691,7 +696,7 @@ u32 NtReleaseSemaphore_entry(u32 sem_handle, u32 release_count, mapped_u32 previ
   } else {
     result = X_STATUS_INVALID_HANDLE;
   }
-  if (previous_count_ptr) {
+  if (XSUCCEEDED(result) && previous_count_ptr) {
     *previous_count_ptr = (uint32_t)previous_count;
   }
 
@@ -900,20 +905,26 @@ u32 KeWaitForMultipleObjects_entry(u32 count, mapped_u32 objects_ptr, u32 wait_t
   rex::ppc::VerifyHostFpControl("KeWaitForMultipleObjects");
   assert_true(wait_type <= 1);
 
-  std::vector<object_ref<XObject>> objects;
+  constexpr uint32_t kStackWaitObjects = 64;
+  object_ref<XObject> stack_objects[kStackWaitObjects];
+  std::vector<object_ref<XObject>> heap_objects;
+  object_ref<XObject>* objects = stack_objects;
+  if (count > kStackWaitObjects) [[unlikely]] {
+    heap_objects.resize(count);
+    objects = heap_objects.data();
+  }
   for (uint32_t n = 0; n < count; n++) {
     auto object_ptr = REX_KERNEL_MEMORY()->TranslateVirtual(objects_ptr[n]);
-    auto object_ref = XObject::GetNativeObject<XObject>(REX_KERNEL_STATE(), object_ptr);
-    if (!object_ref) {
+    auto obj = XObject::GetNativeObject<XObject>(REX_KERNEL_STATE(), object_ptr);
+    if (!obj) {
       return X_STATUS_INVALID_PARAMETER;
     }
-
-    objects.push_back(std::move(object_ref));
+    objects[n] = std::move(obj);
   }
 
   uint64_t timeout = timeout_ptr ? static_cast<uint64_t>(*timeout_ptr) : 0u;
   X_STATUS result = XObject::WaitMultiple(
-      uint32_t(objects.size()), reinterpret_cast<XObject**>(objects.data()), wait_type, wait_reason,
+      count, reinterpret_cast<XObject**>(objects), wait_type, wait_reason,
       processor_mode, alertable, timeout_ptr ? &timeout : nullptr);
   if (alertable && result == X_STATUS_USER_APC) {
     XThread::GetCurrentThread()->DeliverAPCs();
@@ -926,17 +937,24 @@ uint32_t xeNtWaitForMultipleObjectsEx(uint32_t count, rex::be<uint32_t>* handles
                                       uint64_t* timeout_ptr) {
   assert_true(wait_type <= 1);
 
-  std::vector<object_ref<XObject>> objects;
+  constexpr uint32_t kStackWaitObjects = 64;
+  object_ref<XObject> stack_objects[kStackWaitObjects];
+  std::vector<object_ref<XObject>> heap_objects;
+  object_ref<XObject>* objects = stack_objects;
+  if (count > kStackWaitObjects) [[unlikely]] {
+    heap_objects.resize(count);
+    objects = heap_objects.data();
+  }
   for (uint32_t n = 0; n < count; n++) {
     uint32_t object_handle = handles[n];
     auto object = REX_KERNEL_OBJECTS()->LookupObject<XObject>(object_handle);
     if (!object) {
       return X_STATUS_INVALID_PARAMETER;
     }
-    objects.push_back(std::move(object));
+    objects[n] = std::move(object);
   }
 
-  auto result = XObject::WaitMultiple(count, reinterpret_cast<XObject**>(objects.data()), wait_type,
+  auto result = XObject::WaitMultiple(count, reinterpret_cast<XObject**>(objects), wait_type,
                                       6, wait_mode, alertable, timeout_ptr);
   if (alertable && result == X_STATUS_USER_APC) {
     XThread::GetCurrentThread()->DeliverAPCs();
@@ -1372,6 +1390,15 @@ void ExReleaseReadWriteLock_entry(ppc_ptr_t<X_ERWLOCK> lock_ptr) {
       xeKeReleaseSemaphore(&lock_ptr->reader_semaphore, 1, readers_waiting_count, 0);
       return;
     }
+    // Port 579: writer releasing with another writer waiting (must not decrement readers_entry_count to -1).
+    if (lock_ptr->writers_waiting_count) {
+      lock_ptr->writers_waiting_count--;
+      xeKeKfReleaseSpinLock(ctx, &lock_ptr->spin_lock, old_irql);
+      xeKeSetEvent(&lock_ptr->writer_event, 1, 0);
+      return;
+    }
+    xeKeKfReleaseSpinLock(ctx, &lock_ptr->spin_lock, old_irql);
+    return;
   }
 
   auto readers_entry_count = --lock_ptr->readers_entry_count;
@@ -1496,7 +1523,18 @@ REX_EXPORT(__imp__NtYieldExecution, rex::kernel::xboxkrnl::NtYieldExecution_entr
 REX_EXPORT(__imp__KeQuerySystemTime, rex::kernel::xboxkrnl::KeQuerySystemTime_entry)
 REX_EXPORT(__imp__KeTlsAlloc, rex::kernel::xboxkrnl::KeTlsAlloc_entry)
 REX_EXPORT(__imp__KeTlsFree, rex::kernel::xboxkrnl::KeTlsFree_entry)
-REX_EXPORT(__imp__KeTlsGetValue, rex::kernel::xboxkrnl::KeTlsGetValue_entry)
+// Port 615 (kernel_tls_get_value_fast): raw export reading TLS slot straight from guest base.
+REX_HOOK_RAW(__imp__KeTlsGetValue) {
+  static const bool fast = REXCVAR_GET(kernel_tls_get_value_fast);
+  if (!fast) {
+    ctx.r3.u64 = rex::kernel::xboxkrnl::KeTlsGetValue_entry(ctx.r3.u32);
+    return;
+  }
+  auto* thread = rex::system::XThread::GetCurrentThread();
+  ctx.r3.u64 = thread ? thread->GetTLSValueFast(ctx.r3.u32, base) : 0u;
+}
+static rex::ppc::detail::PPCFuncRegistrar _ppc_reg___imp__KeTlsGetValue("__imp__KeTlsGetValue",
+                                                                         &__imp__KeTlsGetValue);
 REX_EXPORT(__imp__KeTlsSetValue, rex::kernel::xboxkrnl::KeTlsSetValue_entry)
 REX_EXPORT(__imp__KeInitializeEvent, rex::kernel::xboxkrnl::KeInitializeEvent_entry)
 REX_EXPORT(__imp__KeSetEvent, rex::kernel::xboxkrnl::KeSetEvent_entry)

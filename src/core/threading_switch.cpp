@@ -47,10 +47,13 @@ REXCVAR_DEFINE_INT32(switch_system_core, 1, "Switch",
                      "after blur-nx's +6 % from game threads on core 3). No effect with three cores")
     .range(0, 3)
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
-REXCVAR_DEFINE_INT32(switch_profile_stacks_ms, 1, "Switch",
+REXCVAR_DEFINE_INT32(switch_profile_stacks_ms, 10, "Switch",
                      "With switch_profile_stacks: the milliseconds between two stack samples (each pauses a thread, reads its "
                      "context and stack and resumes it; blur-nx ships 5). 1 is the old rate; 5-10 keeps a usable profile")
     .range(1, 100)
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+REXCVAR_DEFINE_BOOL(switch_perf_count_calls, false, "Switch",
+                    "Count per-call Switch perf counters (off by default to avoid cross-core atomic fetch_add; automatically enabled when switch_profile_stacks is true)")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 REXCVAR_DEFINE_BOOL(switch_system_core_xma, false, "Switch",
                     "Four-core mode: the XMA Decoder on the system core too (renut-nx found core 3 full with it)")
@@ -334,6 +337,8 @@ void RexSwitchSetCurrentThreadPriority(int priority) {
  * Returns false if the kernel does not accept it (for example if the core is not in the process
  * mask: that is the "Too few processor cores" error seen when trying to use the fourth core).
  */
+Result __real_svcSetThreadCoreMask(Handle handle, s32 preferred_core, u32 affinity_mask);
+
 bool RexSwitchSetCurrentThreadCore(int core) {
   Thread* yo = threadGetSelf();
   Handle h = (yo != nullptr) ? yo->handle : CUR_THREAD_HANDLE;
@@ -348,6 +353,13 @@ bool RexSwitchSetCurrentThreadCore(int core) {
   }
   if (core >= 0 && (mask & (u64(1) << core)) == 0) {
     return false;  // that core is not this process's: do not force it
+  }
+  // The system core as *preferred* over a multi-core mask is the one explicit placement the strip wrap in
+  // __wrap_svcSetThreadCoreMask would silently undo (it removes the system-core bit and the preference with
+  // it: the vinte72/74 pref3 offload of 82BAF5C8 ended up mask 0x7/preferred -1 in rex_profile despite the
+  // creation log). Go through the real syscall, like RexSwitchWidenCurrentThreadToAllCores does.
+  if (core == RexSwitchSystemCore()) {
+    return R_SUCCEEDED(__real_svcSetThreadCoreMask(h, core, u32(mask)));
   }
   return R_SUCCEEDED(svcSetThreadCoreMask(h, core, mask));
 }
@@ -696,6 +708,43 @@ bool RexSwitchWidenCurrentThreadToAllCores(void) {
   if (priority <= limit) return false;  // audio/mixer/OS protection: never preempt realtime audio or OS services on core 3
   if (strip == 0) return true;          // switch_system_core 2: threads already have full core mask
   return R_SUCCEEDED(__real_svcSetThreadCoreMask(CUR_THREAD_HANDLE, -1, full));
+}
+
+// Explicit :mask<hex> opt-in (e.g. switch_guest_priority_entries "825A6320:2E:maskD"): intersects with the
+// process's granted cores, bypasses __wrap_svcSetThreadCoreMask so Core 3 stays in the mask when allowed, and
+// strictly strips the system core if priority <= max(mixer, 0x2D) to protect audio/mixer/OS services.
+bool RexSwitchSetCurrentThreadExplicitMask(int preferred, unsigned long long mask) {
+  EnsureSystemCore();
+  Thread* yo = threadGetSelf();
+  Handle h = (yo != nullptr) ? yo->handle : CUR_THREAD_HANDLE;
+  s32 current_preferred = 0;
+  u64 current = 0;
+  if (R_FAILED(svcGetThreadCoreMask(&current_preferred, &current, h))) {
+    if (h == CUR_THREAD_HANDLE ||
+        R_FAILED(svcGetThreadCoreMask(&current_preferred, &current, CUR_THREAD_HANDLE))) {
+      return false;
+    }
+    h = CUR_THREAD_HANDLE;
+  }
+  const unsigned full = g_process_mask.load(std::memory_order_relaxed);
+  u64 m = u64(mask) & u64(full);
+  const int sys = g_system_core.load(std::memory_order_relaxed);
+  if (sys >= 0 && (m & (u64(1) << sys)) != 0) {
+    s32 priority = 0;
+    const int mixer = RexSwitchSystemCoreMixerPriority();
+    const int limit = mixer >= 0 ? (mixer > 0x2D ? mixer : 0x2D) : 0x2D;
+    if (R_FAILED(svcGetThreadPriority(&priority, h)) || priority <= limit) {
+      // Audio/mixer/OS protection: never allow priority <= max(mixer, 0x2D) onto the system core.
+      m &= ~(u64(1) << sys);
+    }
+  }
+  if (m == 0) {
+    return false;
+  }
+  if (preferred < 0 || !(m & (u64(1) << preferred))) {
+    preferred = __builtin_ctzll(m);
+  }
+  return R_SUCCEEDED(__real_svcSetThreadCoreMask(h, preferred, u32(m)));
 }
 
 bool RexSwitchSystemCoreXma(void) { return RexSwitchSystemCore() >= 0 && REXCVAR_GET(switch_system_core_xma); }

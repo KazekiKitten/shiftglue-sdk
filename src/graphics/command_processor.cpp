@@ -213,6 +213,10 @@ REXCVAR_DEFINE_BOOL(gpu_depth1_tile_tape, true, "GPU",
                     "Depth-1 tiling indirect buffer on Tile 0 (or Tile 1) so later tiles replay only kept "
                     "state/nested-IB ops without re-decoding skippable dwords")
     .lifecycle(rex::cvar::Lifecycle::kHotReload);
+REXCVAR_DEFINE_BOOL(gpu_depth1_tape_collapse_skip3, true, "GPU",
+                    "Collapse pure-skip3 nested display lists inside ReplayDepth1TileTape using cached "
+                    "List* pointers and deferred VS/PS shader loads (bit-exact with D3dListExecute)")
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
 REXCVAR_DEFINE_BOOL(gpu_trace_ib_writers_rearm, false, "GPU",
                     "Diagnostics (DL-0.1): with gpu_trace_ib_writers, watch a written page again "
                     "at the decoder's next indirect buffer instead of at that buffer's next "
@@ -236,6 +240,14 @@ REXCVAR_DEFINE_INT32(gpu_decode_time_max_lag, 96, "GPU",
                      "calls), so the game is not told the GPU reached a point while the recorder "
                      "still has draws before it that read guest memory the game may then reuse. 0: no limit")
     .range(0, 4096)
+    .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
+// FH1-nx (2026-12-19, Wave C2-1): decode_timing_ samples per-packet decoder time for 1 s every 10 s and used to
+// force linear_unified_eligible off for the whole sample window, wasting ~9.6 % of GPU Commands CPU in the
+// packet decode loop. Keep the linear unified decoder on during samples unless a per-packet breakdown is profiling.
+REXCVAR_DEFINE_BOOL(gpu_decode_time_break_linear, false, "GPU",
+                    "Diagnostics: while the decoder timing sample is on (gpu_decode_timing / fh1_dk_medir_decodificador), "
+                    "disable the linear unified packet decoder for the sample window so each packet is timed in "
+                    "isolation (costs ~9.6 % of GPU Commands CPU while sampling); off keeps the fast decoder on")
     .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
 REXCVAR_DEFINE_BOOL(gpu_wait_sees_pending_fences, true, "GPU",
                     "With gpu_record_thread: a WAIT_REG_MEM on a word an earlier EVENT_WRITE_SHD of the stream "
@@ -520,6 +532,7 @@ void CommandProcessor::RestoreFrameDumpRegisters(std::span<const uint32_t> regis
   ++state_epoch_;
   ++render_state_epoch_;
   std::memcpy(register_file_->values, registers.data(), registers.size_bytes());
+  ClearAllShadowDirty();
   active_vertex_shader_ = nullptr;
   active_pixel_shader_ = nullptr;
 }
@@ -694,6 +707,7 @@ void CommandProcessor::StartRecordThread() {
   decode_register_file_ = std::make_unique<RegisterFile>();
   std::memcpy(decode_register_file_->values, register_file_->values,
               sizeof(decode_register_file_->values));
+  ClearAllShadowDirty();
   decode_extended_register_values_ = extended_register_values_;
   record_batch_ = std::make_unique<RecordBatch>();
   {
@@ -725,8 +739,11 @@ void CommandProcessor::StartRecordThread() {
   compare_runs_wide_ = REXCVAR_GET(gpu_decode_compare_runs_wide);
   merge_constant_runs_ = REXCVAR_GET(gpu_record_merge_constant_runs);
   coalesce_scratch_ = REXCVAR_GET(gpu_record_coalesce_scratch);
+  fuse_draw_registers_ = REXCVAR_GET(gpu_record_fused_draw_registers);
+  wants_record_ref_fast_ = WantsRecordRefFast();
   decode_time_callbacks_ = REXCVAR_GET(gpu_decode_time_callbacks);
   decode_time_max_lag_ = uint32_t(REXCVAR_GET(gpu_decode_time_max_lag));
+  gpu_decode_time_break_linear_ = REXCVAR_GET(gpu_decode_time_break_linear);
   record_split_ = true;
   REXGPU_INFO("GPU commands: decoding and recording on separate threads{}",
               decode_time_callbacks_ ? "; scratch write-backs and interrupt callbacks at decode time" : "");
@@ -763,23 +780,26 @@ void CommandProcessor::StopRecordThread() {
     record_return_ring_[rtail & kRecordRingMask] = nullptr;
     ++rtail;
   }
+  for (auto& entry : retired_packed_words_) {
+    OnPackedWordsRetired(entry.second.data(), entry.second.size());
+  }
   retired_packed_words_.clear();
   record_split_ = false;
 }
 
 void CommandProcessor::RetirePackedWords(std::vector<uint32_t>&& words) {
   if (words.empty()) {
+    ReclaimRetiredPackedWords();
     return;
   }
   if (!record_split_) {
-    words.clear();
+    OnPackedWordsRetired(words.data(), words.size());
+    std::vector<uint32_t>().swap(words);
     return;
   }
   // Safe sequence: current batch (record_published_ + 1) may already reference these words.
   retired_packed_words_.emplace_back(record_published_ + 1, std::move(words));
-  if (retired_packed_words_.size() >= 64) {
-    ReclaimRetiredPackedWords();
-  }
+  ReclaimRetiredPackedWords();
 }
 
 void CommandProcessor::ReclaimRetiredPackedWords() {
@@ -788,6 +808,8 @@ void CommandProcessor::ReclaimRetiredPackedWords() {
   }
   const uint64_t completed = record_completed_.load(std::memory_order_acquire);
   while (!retired_packed_words_.empty() && retired_packed_words_.front().first <= completed) {
+    auto& vec = retired_packed_words_.front().second;
+    OnPackedWordsRetired(vec.data(), vec.size());
     retired_packed_words_.pop_front();
   }
 }
@@ -839,7 +861,7 @@ void CommandProcessor::RecordThreadMain() {
       const uint64_t espera_ini = now_tick();
       record_recorder_sleeping_.store(1, std::memory_order_seq_cst);
       head = record_ring_head_.load(std::memory_order_seq_cst);
-      if (head == tail && !record_stop_atomic_.load(std::memory_order_seq_cst)) {
+      if (head == tail && !record_stop_atomic_.load(std::memory_order_acquire)) {
 #if REX_PLATFORM_SWITCH
         RexSwitchWaitIfEqual(reinterpret_cast<volatile uint32_t*>(&record_ring_head_), tail, 5000000);
 #else
@@ -926,11 +948,18 @@ void CommandProcessor::RecordThreadMain() {
     }
 #endif
     const uint32_t op = words[i];
-    if (op <= kRecordOne ||
+    if (op <= kRecordOne || op == kRecordDraw ||
         (op == kRecordLoadShader && i + 3 < count && words[i + 3] == kIdentifiedLoad)) {
-      if (const size_t consumed = ExecuteRecordRegisterRun(words + i, count - i)) {
+      if (const size_t consumed =
+              ExecuteRecordWordSliceFast(words + i, count - i, tiling_override)) {
         i += consumed;
         continue;
+      }
+      if (op != kRecordDraw) {
+        if (const size_t consumed = ExecuteRecordRegisterRun(words + i, count - i)) {
+          i += consumed;
+          continue;
+        }
       }
     }
     switch (op) {
@@ -985,10 +1014,16 @@ void CommandProcessor::RecordThreadMain() {
         break;
       case kRecordRef: {
         const uint64_t addr = uint64_t(words[i + 1]) | (uint64_t(words[i + 2]) << 32);
-        const uint32_t ref_count = words[i + 3];
+        const uint32_t raw_count = words[i + 3];
+        const uint32_t ref_count = raw_count & ~kRecordRefHasDraws;
         const int32_t ref_tiling = int32_t(words[i + 4]);
-        ExecuteRecordWordSlice(batch, reinterpret_cast<const uint32_t*>(uintptr_t(addr)), ref_count,
-                               ref_tiling);
+        const auto* slice = reinterpret_cast<const uint32_t*>(uintptr_t(addr));
+        if (wants_record_ref_fast_ && (raw_count & kRecordRefHasDraws) &&
+            TryExecuteRecordRefFast(slice, ref_count, ref_tiling)) {
+          i += 1 + kRecordRefWords;
+          break;
+        }
+        ExecuteRecordWordSlice(batch, slice, ref_count, ref_tiling);
         i += 1 + kRecordRefWords;
       } break;
       default:
@@ -1101,6 +1136,15 @@ void CommandProcessor::ExecuteRecordBatchTimed(RecordBatch& batch) {
         record_calls_ns_ += elapsed(start);
         ++census->calls;
         break;
+      case kRecordRef: {
+        const uint64_t addr = uint64_t(words[i + 1]) | (uint64_t(words[i + 2]) << 32);
+        const uint32_t ref_count = words[i + 3] & ~kRecordRefHasDraws;
+        const int32_t ref_tiling = int32_t(words[i + 4]);
+        const auto* slice = reinterpret_cast<const uint32_t*>(uintptr_t(addr));
+        ExecuteRecordWordSlice(batch, slice, ref_count, ref_tiling);
+        i += 1 + kRecordRefWords;
+        ++census->calls;
+      } break;
       default:
         assert_always();
         return;
@@ -1359,11 +1403,15 @@ template <bool kSwap>
 }
 #endif
 
+[[gnu::always_inline]] inline bool IsDeadFlushRegister(uint32_t index) noexcept {
+  return index == XE_GPU_REG_VGT_EVENT_INITIATOR || (index >= 0x5000 && index <= 0x5002);
+}
+
 [[gnu::always_inline]] inline bool IsDeadRecordRegister(uint32_t index) noexcept {
   if (index < 0x2000) {
     return index < 0x1800 || index >= 0x1A00;
   }
-  return index == XE_GPU_REG_VGT_EVENT_INITIATOR || (index >= 0x5000 && index <= 0x5002);
+  return IsDeadFlushRegister(index);
 }
 }  // namespace
 
@@ -1638,10 +1686,15 @@ void CommandProcessor::PacketWriteRegister(uint32_t index, uint32_t value) {
   // All side-effect/scratch/always-matters registers are < 0x2200 (static_assert above).
   if (index >= 0x2200 && index < RegisterFile::kRegisterCount) [[likely]] {
     uint32_t& slot = decode_register_file_->values[index];
-    if (elide_unchanged_registers_ && may_elide && slot == value) {
+    const bool dirty = RegShadowDirty(index);
+    if (elide_unchanged_registers_ && may_elide && !dirty && slot == value) {
       return;
     }
     slot = value;
+    if (dirty) ClearRegShadowDirty(index);
+    if (SkipsDeadFlushRegisters() && IsDeadFlushRegister(index)) {
+      return;
+    }
     uint32_t* dst = record_batch_->words.Alloc(3);
     dst[0] = kRecordOne;
     dst[1] = index;
@@ -1679,7 +1732,8 @@ void CommandProcessor::PacketWriteRegister(uint32_t index, uint32_t value) {
     FlushPendingScratchWrites();
   }
   if (elide_unchanged_registers_ && may_elide && index < RegisterFile::kRegisterCount &&
-      decode_register_file_->values[index] == value && !RegisterWriteAlwaysMatters(index)) {
+      !RegShadowDirty(index) && decode_register_file_->values[index] == value &&
+      !RegisterWriteAlwaysMatters(index)) {
     // The recorder's register file already holds this value.
     return;
   }
@@ -1690,10 +1744,12 @@ void CommandProcessor::PacketWriteRegister(uint32_t index, uint32_t value) {
       shadow_value |= UINT32_C(0x80000000);
     }
     decode_register_file_->values[index] = shadow_value;
+    ClearRegShadowDirty(index);
   } else {
     decode_extended_register_values_.insert_or_assign(index, value);
   }
-  if (SkipsDeadRecordRegisters() && IsDeadRecordRegister(index)) {
+  if ((SkipsDeadRecordRegisters() && IsDeadRecordRegister(index)) ||
+      (SkipsDeadFlushRegisters() && IsDeadFlushRegister(index))) {
     return;
   }
   uint32_t* dst = record_batch_->words.Alloc(3);
@@ -1761,7 +1817,7 @@ void CommandProcessor::PacketWriteRegistersFromMem(uint32_t start_index, const u
         decode_source_runs_.store(decode_source_runs_.load(std::memory_order_relaxed) + 1,
                                   std::memory_order_relaxed);
       }
-      if (slot == value &&
+      if (!RegShadowDirty(start_index) && slot == value &&
           !(start_index >= XE_GPU_REG_VGT_EVENT_INITIATOR &&
             start_index <= XE_GPU_REG_VGT_DRAW_INITIATOR)) {
         return;
@@ -1772,6 +1828,10 @@ void CommandProcessor::PacketWriteRegistersFromMem(uint32_t start_index, const u
       }
     }
     slot = value;
+    ClearRegShadowDirty(start_index);
+    if (SkipsDeadFlushRegisters() && IsDeadFlushRegister(start_index)) {
+      return;
+    }
     if (start_index >= XE_GPU_REG_SHADER_CONSTANT_000_X &&
         start_index <= XE_GPU_REG_SHADER_CONSTANT_511_W) {
       RecordRegisterRun(start_index, 1);
@@ -1814,7 +1874,7 @@ void CommandProcessor::PacketWriteRegistersFromMem(uint32_t start_index, const u
       return;
     }
   }
-  if (elide_unchanged_registers_ && run_may_elide) {
+  if (elide_unchanged_registers_ && run_may_elide && !RangeShadowDirty(start_index, num_registers)) {
     // Record only the sub-runs that change a register (or whose write always
     // matters); the rest would leave the recorder's register file as it is.
     uint32_t* shadow = decode_register_file_->values + start_index;
@@ -1889,6 +1949,7 @@ void CommandProcessor::PacketWriteRegistersFromMem(uint32_t start_index, const u
     return;
   }
   memory::copy_and_swap(decode_register_file_->values + start_index, base, num_registers);
+  ClearRangeShadowDirty(start_index, num_registers);
   if (!sin_efectos_laterales && start_index <= XE_GPU_REG_COHER_STATUS_HOST &&
       start_index + num_registers > XE_GPU_REG_COHER_STATUS_HOST) {
     decode_register_file_->values[XE_GPU_REG_COHER_STATUS_HOST] |= UINT32_C(0x80000000);
@@ -1916,13 +1977,17 @@ void CommandProcessor::PacketWriteRegistersFromMem(uint32_t start_index, const u
     const uint32_t value = base[0];
     uint32_t& slot = decode_register_file_->values[start_index];
     if (elide_unchanged_registers_) {
-      if (slot == value &&
+      if (!RegShadowDirty(start_index) && slot == value &&
           !(start_index >= XE_GPU_REG_VGT_EVENT_INITIATOR &&
             start_index <= XE_GPU_REG_VGT_DRAW_INITIATOR)) {
         return;
       }
     }
     slot = value;
+    ClearRegShadowDirty(start_index);
+    if (SkipsDeadFlushRegisters() && IsDeadFlushRegister(start_index)) {
+      return;
+    }
     if (start_index >= XE_GPU_REG_SHADER_CONSTANT_000_X &&
         start_index <= XE_GPU_REG_SHADER_CONSTANT_511_W) {
       RecordRegisterRun(start_index, 1);
@@ -1957,7 +2022,7 @@ void CommandProcessor::PacketWriteRegistersFromMem(uint32_t start_index, const u
       return;
     }
   }
-  if (elide_unchanged_registers_) {
+  if (elide_unchanged_registers_ && !RangeShadowDirty(start_index, num_registers)) {
     uint32_t* shadow = decode_register_file_->values + start_index;
     if (sin_efectos_laterales && num_registers <= 4) {
       uint32_t i = 0;
@@ -2005,7 +2070,8 @@ void CommandProcessor::PacketWriteRegistersFromMem(uint32_t start_index, const u
               last_constant_run_end_ == words.size()) {
             const uint32_t prev_end =
                 words[last_constant_run_offset_ + 1] + words[last_constant_run_offset_ + 2];
-            if (run_reg >= prev_end && run_reg - prev_end <= kConstantRunMergeGap) {
+            if (run_reg >= prev_end && run_reg - prev_end <= kConstantRunMergeGap &&
+                !RangeShadowDirty(prev_end, run_reg - prev_end)) {
               const uint32_t gap = run_reg - prev_end;
               words.Reserve(words.size() + gap + (num_registers - i));
               uint32_t* dst_gap = words.buf + words.len;
@@ -2106,6 +2172,7 @@ void CommandProcessor::PacketWriteRegistersFromMem(uint32_t start_index, const u
     return;
   }
   std::memcpy(decode_register_file_->values + start_index, base, size_t(num_registers) * sizeof(uint32_t));
+  ClearRangeShadowDirty(start_index, num_registers);
   if (!sin_efectos_laterales && start_index <= XE_GPU_REG_COHER_STATUS_HOST &&
       start_index + num_registers > XE_GPU_REG_COHER_STATUS_HOST) {
     decode_register_file_->values[XE_GPU_REG_COHER_STATUS_HOST] |= UINT32_C(0x80000000);
@@ -2128,6 +2195,14 @@ void CommandProcessor::PacketWriteRegistersFromMem(uint32_t start_index, const u
               start_index + num_registers - 1 <= XE_GPU_REG_SHADER_CONSTANT_511_W);
   uint32_t* const regs = decode_register_file_->values;
   uint32_t* const shadow = regs + start_index;
+  if (RangeShadowDirty(start_index, num_registers)) {
+    // D2: a packed replay wrote into this float range without updating shadow;
+    // copy, clear exact dirty bits so subsequent draws elide normally, and emit.
+    std::memcpy(shadow, base, size_t(num_registers) * sizeof(uint32_t));
+    ClearRangeShadowDirty(start_index, num_registers);
+    RecordRegisterRun(start_index, num_registers);
+    return;
+  }
   constexpr uint32_t kConstantRunMergeGap = 16;
   auto record_run = [&](uint32_t run_start, uint32_t run_len) {
     RecordWords& words = record_batch_->words;
@@ -2135,7 +2210,8 @@ void CommandProcessor::PacketWriteRegistersFromMem(uint32_t start_index, const u
         last_constant_run_end_ == words.size()) {
       const uint32_t prev_end =
           words[last_constant_run_offset_ + 1] + words[last_constant_run_offset_ + 2];
-      if (run_start >= prev_end && run_start - prev_end <= kConstantRunMergeGap) {
+      if (run_start >= prev_end && run_start - prev_end <= kConstantRunMergeGap &&
+          !RangeShadowDirty(prev_end, run_start - prev_end)) {
         const uint32_t gap = run_start - prev_end;
         words.Reserve(words.size() + gap + run_len);
         uint32_t* dst = words.buf + words.len;
@@ -2226,7 +2302,8 @@ void CommandProcessor::PacketWriteRegistersFromMem(uint32_t start_index, const u
           last_constant_run_end_ == words.size()) {
         const uint32_t prev_end =
             words[last_constant_run_offset_ + 1] + words[last_constant_run_offset_ + 2];
-        if (run_reg >= prev_end && run_reg - prev_end <= kConstantRunMergeGap) {
+        if (run_reg >= prev_end && run_reg - prev_end <= kConstantRunMergeGap &&
+            !RangeShadowDirty(prev_end, run_reg - prev_end)) {
           const uint32_t gap = run_reg - prev_end;
           words.Reserve(words.size() + gap + (num_registers - i));
           uint32_t* dst_gap = words.buf + words.len;
@@ -2304,13 +2381,16 @@ void CommandProcessor::PacketWriteRegistersFromMem(uint32_t start_index, const u
   if (num_registers == 1 && start_index >= 0x2000 && start_index < RegisterFile::kRegisterCount) {
     const uint32_t value = rex::byte_swap(base[0]);
     uint32_t& slot = decode_register_file_->values[start_index];
-    if (slot == value &&
+    const bool dirty = RegShadowDirty(start_index);
+    if (!dirty && slot == value &&
         !(start_index >= XE_GPU_REG_VGT_EVENT_INITIATOR &&
           start_index <= XE_GPU_REG_VGT_DRAW_INITIATOR)) {
       return;
     }
     slot = value;
-    if (SkipsDeadRecordRegisters() && IsDeadRecordRegister(start_index)) {
+    if (dirty) ClearRegShadowDirty(start_index);
+    if ((SkipsDeadRecordRegisters() && IsDeadRecordRegister(start_index)) ||
+        (SkipsDeadFlushRegisters() && IsDeadFlushRegister(start_index))) {
       return;
     }
     if (start_index >= XE_GPU_REG_SHADER_CONSTANT_000_X &&
@@ -2336,6 +2416,14 @@ void CommandProcessor::PacketWriteRegistersFromMem(uint32_t start_index, const u
     return;
   }
   uint32_t* shadow = decode_register_file_->values + start_index;
+  if (RangeShadowDirty(start_index, num_registers)) {
+    // D2/D3: never elide against stale shadow registers touched by packed replay;
+    // update shadow and clear exact dirty bits so subsequent draws elide normally.
+    memory::copy_and_swap(shadow, base, num_registers);
+    ClearRangeShadowDirty(start_index, num_registers);
+    RecordRegisterRun(start_index, num_registers);
+    return;
+  }
 #if REX_ARCH_ARM64
   // Arm64 PM4 constant/fetch payloads arrive mostly as 4-word vec4 or 6-word
   // fetch runs. Load/swap them as 64-bit pairs, test against the shadow in
@@ -2462,7 +2550,8 @@ void CommandProcessor::PacketWriteRegistersFromMem(uint32_t start_index, const u
           last_constant_run_end_ == words.size()) {
         const uint32_t prev_end =
             words[last_constant_run_offset_ + 1] + words[last_constant_run_offset_ + 2];
-        if (run_reg >= prev_end && run_reg - prev_end <= kConstantRunMergeGap) {
+        if (run_reg >= prev_end && run_reg - prev_end <= kConstantRunMergeGap &&
+            !RangeShadowDirty(prev_end, run_reg - prev_end)) {
           const uint32_t gap = run_reg - prev_end;
           words.Reserve(words.size() + gap + (num_registers - i));
           uint32_t* dst_gap = words.buf + words.len;
@@ -2566,7 +2655,8 @@ void CommandProcessor::RecordRegisterRun(uint32_t start_index, uint32_t num_regi
       }
     }
     if (gap_written && start_index >= previous_end &&
-        start_index - previous_end <= kConstantRunMergeGap) {
+        start_index - previous_end <= kConstantRunMergeGap &&
+        !RangeShadowDirty(previous_end, start_index - previous_end)) {
       const uint32_t gap = start_index - previous_end;
       uint32_t* dst = words.Alloc(gap + num_registers);
       if (gap) {
@@ -3308,11 +3398,15 @@ uint32_t CommandProcessor::ExecutePrimaryBuffer(uint32_t read_index, uint32_t wr
   } while (reader.read_count());
 
   if (record_split_) {
-    RecordCall([this]() {
-      FlushCpuVisibleResults();
-      OnPrimaryBufferEnd();
-    });
-    PublishRecordBatch();
+    if (NeedsPrimaryBufferEndCall()) {
+      RecordCall([this]() {
+        FlushCpuVisibleResults();
+        OnPrimaryBufferEnd();
+      });
+      PublishRecordBatch();
+    } else if (record_batch_ && !record_batch_->words.empty()) {
+      PublishRecordBatch();
+    }
   } else {
     FlushCpuVisibleResults();
     OnPrimaryBufferEnd();
@@ -3333,15 +3427,110 @@ IbIdentityStats ib_stats;
 
 }  // namespace
 
+Shader* CommandProcessor::IdentifyShaderCached(CachedShaderIdentity& slot,
+                                                xenos::ShaderType shader_type,
+                                                uint32_t guest_addr, uint64_t key_addr,
+                                                const uint32_t* ucode, uint32_t size_dwords) {
+  if (!ucode || !size_dwords || !SupportsDecoderShaderIdentity()) {
+    return nullptr;
+  }
+  const bool is_ps = shader_type == xenos::ShaderType::kPixel;
+  const uint32_t q1_idx = size_dwords >> 2;
+  const uint32_t mid_idx = size_dwords >> 1;
+  const uint32_t q3_idx = (size_dwords * 3u) >> 2;
+  const uint32_t last_idx = size_dwords - 1u;
+  if (slot.shader && slot.key_addr == key_addr && slot.dword_count == size_dwords &&
+      slot.shader_type == uint8_t(shader_type) && ucode[0] == slot.first_word &&
+      ucode[q1_idx] == slot.q1_word && ucode[mid_idx] == slot.mid_word &&
+      ucode[q3_idx] == slot.q3_word && ucode[last_idx] == slot.last_word) {
+    if (is_ps) [[likely]] {
+      return slot.shader;
+    }
+    if (slot.has_patch_probe) {
+      uint32_t pdiff = 0;
+      for (uint32_t k = 0; k < slot.patch_count; ++k) {
+        const uint32_t off = slot.patch_offsets[k];
+        pdiff |= (ucode[off + 0] ^ slot.patch_words[k * 3 + 0]) |
+                 (ucode[off + 1] ^ slot.patch_words[k * 3 + 1]) |
+                 (ucode[off + 2] ^ slot.patch_words[k * 3 + 2]);
+      }
+      if (pdiff == 0) {
+        if (((++slot.audit_counter) & 63u) != 0u) [[likely]] {
+          return slot.shader;
+        }
+        Shader* const audited =
+            IdentifyShaderOnDecoder(shader_type, guest_addr, ucode, size_dwords);
+        if (audited == slot.shader) {
+          return slot.shader;
+        }
+        // Probe missed a real mutation on a 1-in-64 audit: disable patch probe for this slot.
+        slot.shader = audited;
+        slot.has_patch_probe = 0;
+        slot.patch_count = 0;
+        slot.first_word = ucode[0];
+        slot.q1_word = ucode[q1_idx];
+        slot.mid_word = ucode[mid_idx];
+        slot.q3_word = ucode[q3_idx];
+        slot.last_word = ucode[last_idx];
+        return audited;
+      }
+    }
+  }
+  Shader* const fresh = IdentifyShaderOnDecoder(shader_type, guest_addr, ucode, size_dwords);
+  slot.shader = fresh;
+  slot.key_addr = key_addr;
+  slot.dword_count = size_dwords;
+  slot.shader_type = uint8_t(shader_type);
+  slot.first_word = ucode[0];
+  slot.q1_word = ucode[q1_idx];
+  slot.mid_word = ucode[mid_idx];
+  slot.q3_word = ucode[q3_idx];
+  slot.last_word = ucode[last_idx];
+  slot.patch_count = 0;
+  slot.has_patch_probe = 0;
+  slot.audit_counter = 0;
+  if (!is_ps && fresh) {
+    uint32_t n_off = 0;
+    if (GetVertexShaderPatchOffsets(fresh, size_dwords, slot.patch_offsets,
+                                    CachedShaderIdentity::kMaxVsPatchTriplets, &n_off)) {
+      slot.patch_count = uint8_t(n_off);
+      slot.has_patch_probe = 1;
+      for (uint32_t k = 0; k < n_off; ++k) {
+        const uint32_t off = slot.patch_offsets[k];
+        slot.patch_words[k * 3 + 0] = ucode[off + 0];
+        slot.patch_words[k * 3 + 1] = ucode[off + 1];
+        slot.patch_words[k * 3 + 2] = ucode[off + 2];
+      }
+    }
+  }
+  return fresh;
+}
+
+void CommandProcessor::ResetDecoderShaderCaches() {
+  for (auto& slot : decoder_inline_shader_cache_) {
+    slot.shader = nullptr;
+    slot.has_patch_probe = 0;
+    slot.patch_count = 0;
+  }
+  for (auto& entry : depth1_tapes_) {
+    entry.last_vs_im_shader = nullptr;
+    entry.last_ps_im_shader = nullptr;
+    for (auto& id : entry.shader_identities) {
+      id.shader = nullptr;
+      id.has_patch_probe = 0;
+      id.patch_count = 0;
+    }
+  }
+}
+
 [[gnu::hot]] bool CommandProcessor::ReplayDepth1TileTape(Depth1TileTapeEntry& entry,
                                                          const uint32_t* ib_words, uint32_t count,
                                                          memory::RingBuffer& reader) {
-  if (entry.mem_epoch != mem_write_epoch_) {
-    return false;
-  }
-  const uint32_t mem_epoch_before = mem_write_epoch_;
+  const uint64_t cur_bucket_sum = SumDepth1PageBuckets(entry.page_buckets);
+  const bool bucket_changed = (cur_bucket_sum != entry.page_bucket_epoch_sum);
   uint32_t* const shadow_vals = decode_register_file_->values;
   if (entry.requires_non_copy_entry && (shadow_vals[XE_GPU_REG_RB_MODECONTROL] & 0x7u) == 6u) {
+    ++depth1_tape_fail_rb_copy_;
     return false;
   }
   uint32_t diff = 0;
@@ -3358,6 +3547,12 @@ IbIdentityStats ib_stats;
     diff |= ib_words[entry.last_ps_im_offset] ^ entry.last_ps_im_raw;
   }
   if (diff != 0) [[unlikely]] {
+    ++depth1_tape_fail_diff_;
+    return false;
+  }
+  // Same-swap reuse only: avoid cross-frame full-buffer CRC32C hashing on dynamic Depth-1 IBs.
+  if (entry.swap_id != trace_swaps_) {
+    ++depth1_tape_fail_diff_;
     return false;
   }
   if (!entry.window_guards.empty()) {
@@ -3382,6 +3577,7 @@ IbIdentityStats ib_stats;
           break;
         case Depth1WindowGuard::kInlineWindow:
           if (((rex::byte_swap(ib_words[g.offset]) >> 16) & 0x7FFFu) == 0) {
+            ++depth1_tape_fail_window_;
             return false;
           }
           break;
@@ -3389,12 +3585,17 @@ IbIdentityStats ib_stats;
           const uint32_t addr = rex::byte_swap(ib_words[g.offset]) & 0x3FFFFFFFu;
           const uint32_t* xlat = memory_->TranslatePhysical<const uint32_t*>(addr);
           if (((rex::byte_swap(xlat[g.delta]) >> 16) & 0x7FFFu) == 0) {
+            ++depth1_tape_fail_window_;
             return false;
           }
         } break;
       }
     }
   }
+  if (bucket_changed) {
+    ++depth1_tape_bucket_refreshed_;
+  }
+  entry.last_used_swap = trace_swaps_;
 
   if (entry.skipped_draws) {
     ib_stats.decoded_draws += entry.skipped_draws;
@@ -3406,19 +3607,21 @@ IbIdentityStats ib_stats;
     PERF_counter_add(kD3dCensusSkippedConstantPackets, entry.skipped_const_packets);
   }
 
-  auto apply_im_load = [&](uint32_t header_offset, bool is_inline, Shader** cached_slot) {
+  auto apply_im_load = [&](uint32_t header_offset, bool is_inline, int32_t* id_idx_slot) {
     const uint32_t* p = ib_words + header_offset + 1;
     if (is_inline) {
       const auto shader_type = static_cast<xenos::ShaderType>(rex::byte_swap(p[0]));
       const uint32_t size_dwords = rex::byte_swap(p[1]) & 0xFFFFu;
       const bool is_ps = shader_type == xenos::ShaderType::kPixel;
       Shader* identified = nullptr;
-      if (cached_slot && record_split_ && SupportsDecoderShaderIdentity()) {
-        identified = *cached_slot;
-        if (!identified) {
-          identified = IdentifyShaderOnDecoder(shader_type, 0u, p + 2, size_dwords);
-          *cached_slot = identified;
+      if (id_idx_slot && record_split_ && SupportsDecoderShaderIdentity()) {
+        if (*id_idx_slot < 0) {
+          *id_idx_slot = int32_t(entry.shader_identities.size());
+          entry.shader_identities.emplace_back();
         }
+        CachedShaderIdentity& slot = entry.shader_identities[*id_idx_slot];
+        identified = IdentifyShaderCached(slot, shader_type, 0u, uint64_t(uintptr_t(p + 2)), p + 2,
+                                          size_dwords);
       }
       d3d_skipped_load_[is_ps] = {true, shader_type, 0u, p + 2, size_dwords, true, identified};
       ++d3d_skipped_load_seq_[is_ps];
@@ -3431,33 +3634,135 @@ IbIdentityStats ib_stats;
     const uint32_t addr = addr_type & ~0x3u;
     const uint32_t size_dwords = rex::byte_swap(p[1]) & 0xFFFFu;
     const bool is_ps = shader_type == xenos::ShaderType::kPixel;
-    d3d_skipped_load_[is_ps] = {true, shader_type, addr,
-                                memory_->TranslatePhysical<uint32_t*>(addr), size_dwords, false,
-                                nullptr};
+    const uint32_t* ucode = memory_->TranslatePhysical<uint32_t*>(addr);
+    Shader* identified = nullptr;
+    if (id_idx_slot && ucode && record_split_ && SupportsDecoderShaderIdentity()) {
+      if (*id_idx_slot < 0) {
+        *id_idx_slot = int32_t(entry.shader_identities.size());
+        entry.shader_identities.emplace_back();
+      }
+      CachedShaderIdentity& slot = entry.shader_identities[*id_idx_slot];
+      identified = IdentifyShaderCached(slot, shader_type, addr, uint64_t(addr), ucode, size_dwords);
+    }
+    d3d_skipped_load_[is_ps] = {true, shader_type, addr, const_cast<uint32_t*>(ucode), size_dwords,
+                                false, identified};
     ++d3d_skipped_load_seq_[is_ps];
     d3d_skipped_loads_pending_ = true;
     PERF_counter_inc(kD3dCensusSkippedShaderLoads);
   };
 
-  for (const Depth1TapeOp& op : entry.ops) {
+  struct DeferredSkip3Shader {
+    void* list = nullptr;
+    const uint32_t* words = nullptr;
+    uint32_t op_idx = UINT32_MAX;
+    uint32_t seq = 0;
+  };
+  DeferredSkip3Shader def_vs{}, def_ps{};
+  uint32_t def_seq = 0;
+  auto flush_deferred_skip3_shaders = [&]() {
+    if (def_vs.list && def_ps.list) {
+      if (def_vs.seq < def_ps.seq) {
+        ApplySkip3DeferredShader(def_vs.list, def_vs.words, false, def_vs.op_idx);
+        ApplySkip3DeferredShader(def_ps.list, def_ps.words, true, def_ps.op_idx);
+      } else {
+        ApplySkip3DeferredShader(def_ps.list, def_ps.words, true, def_ps.op_idx);
+        ApplySkip3DeferredShader(def_vs.list, def_vs.words, false, def_vs.op_idx);
+      }
+      def_vs = {};
+      def_ps = {};
+    } else if (def_vs.list) {
+      ApplySkip3DeferredShader(def_vs.list, def_vs.words, false, def_vs.op_idx);
+      def_vs = {};
+    } else if (def_ps.list) {
+      ApplySkip3DeferredShader(def_ps.list, def_ps.words, true, def_ps.op_idx);
+      def_ps = {};
+    }
+  };
+  const bool collapse_skip3_base =
+      d3d_list_mode_ != 0 && d3d_list_mode_ != system::d3d_draw::kSliceVerify &&
+      d3d_lists_ != nullptr && !trace_ib_writers_ && !decoder_capture_hook_ &&
+      !record_cost_enabled_ && !d3d_draw_open_ && REXCVAR_GET(gpu_depth1_tape_collapse_skip3);
+
+  for (Depth1TapeOp& op : entry.ops) {
     if (op.predicated && PredicatedOut(1u, op.opcode)) {
       continue;
     }
     const uint32_t* const p = ib_words + op.offset + 1;
     switch (op.kind) {
       case Depth1TapeOp::kBinMaskLo:
+        flush_deferred_skip3_shaders();
         bin_mask_ = (bin_mask_ & 0xFFFFFFFF00000000ull) | uint64_t(rex::byte_swap(p[0]));
         break;
       case Depth1TapeOp::kBinMaskHi:
+        flush_deferred_skip3_shaders();
         bin_mask_ = (bin_mask_ & 0xFFFFFFFFull) | (uint64_t(rex::byte_swap(p[0])) << 32);
         break;
       case Depth1TapeOp::kBinMask:
+        flush_deferred_skip3_shaders();
         bin_mask_ = (uint64_t(rex::byte_swap(p[0])) << 32) | uint64_t(rex::byte_swap(p[1]));
         break;
       case Depth1TapeOp::kNestedIb: {
         const uint32_t list_ptr = CpuToGpu(rex::byte_swap(p[0]));
         const uint32_t list_length = rex::byte_swap(p[1]) & 0xFFFFFu;
         const uint32_t cpu_ptr = GpuToCpu(list_ptr);
+        if (collapse_skip3_base && (shadow_vals[XE_GPU_REG_RB_MODECONTROL] & 0x7u) != 6u) {
+          D3dListCompiler& c = *d3d_lists_;
+          D3dListCompiler::List* list = nullptr;
+          if (op.cached_list && op.cached_list_epoch == c.table_epoch &&
+              op.nested_ptr == cpu_ptr && op.nested_count == list_length) [[likely]] {
+            list = static_cast<D3dListCompiler::List*>(op.cached_list);
+          } else {
+            list = &c.FindOrCreateList((uint64_t(cpu_ptr) << 32) | list_length);
+            op.cached_list = list;
+            op.cached_list_epoch = c.table_epoch;
+            op.nested_ptr = cpu_ptr;
+            op.nested_count = list_length;
+          }
+          if (list->compiled && list->skip3_pure_skippable && list->skip3_steps.empty() &&
+              list->skip3_guards.empty() && list->last_clean_swap == c.swaps && list->dirty == 0 &&
+              list->changes == 0 && list->checks.size() >= 2 &&
+              int32_t(list->backoff_until - c.swaps) <= 0 &&
+              SumPageBucketEpochs(list->page_bucket_range) == list->last_clean_bucket_sum) {
+            const uint32_t* lwords = memory_->TranslatePhysical<const uint32_t*>(cpu_ptr);
+            const auto& ck0 = list->checks.front();
+            const auto& ckn = list->checks.back();
+            if (lwords && lwords[ck0.offset] == ck0.raw && lwords[ckn.offset] == ckn.raw) [[likely]] {
+              ++c.stats.runs;
+              ++c.stats.checked;
+              c.stats.check_words += 2;
+              ++c.stats.replayed;
+              ++c.stats.skip3_fast_runs;
+              c.stats.ops += list->ops.size();
+              c.stats.draws += list->draws;
+              list->last_swap = c.swaps;
+              ++list->runs;
+              if (list->draws) {
+                const int32_t pass = TilingPassOfSelect();
+                const uint32_t tile = pass < 0 ? 0 : (pass == 0 ? 1 : 2);
+                c.stats.tile_draws[tile] += list->draws;
+                untile_skipped_draws_ += list->draws;
+                c.stats.tile_untile_skipped[tile] += list->draws;
+              }
+              const uint32_t vs_idx = list->skip3_last_vs_op;
+              const uint32_t ps_idx = list->skip3_last_ps_op;
+              if (vs_idx != UINT32_MAX && ps_idx != UINT32_MAX) {
+                if (vs_idx < ps_idx) {
+                  def_vs = {list, lwords, vs_idx, ++def_seq};
+                  def_ps = {list, lwords, ps_idx, ++def_seq};
+                } else {
+                  def_ps = {list, lwords, ps_idx, ++def_seq};
+                  def_vs = {list, lwords, vs_idx, ++def_seq};
+                }
+              } else if (vs_idx != UINT32_MAX) {
+                def_vs = {list, lwords, vs_idx, ++def_seq};
+              } else if (ps_idx != UINT32_MAX) {
+                def_ps = {list, lwords, ps_idx, ++def_seq};
+              }
+              break;
+            }
+          }
+        }
+        flush_deferred_skip3_shaders();
         if (d3d_list_mode_ && !trace_ib_writers_) {
           ++trace_ib_depth_;
           const bool handled = D3dListExecute(cpu_ptr, list_length);
@@ -3470,11 +3775,13 @@ IbIdentityStats ib_stats;
         ExecuteIndirectBuffer(cpu_ptr, list_length);
       } break;
       case Depth1TapeOp::kEventWrite:
-        if (!SkipsDeadRecordRegisters()) {
+        flush_deferred_skip3_shaders();
+        if (!SkipsDeadFlushRegisters()) {
           PacketWriteRegister(XE_GPU_REG_VGT_EVENT_INITIATOR, rex::byte_swap(p[0]) & 0x3Fu);
         }
         break;
       case Depth1TapeOp::kWaitRegMem:
+        flush_deferred_skip3_shaders();
         if (!ExecuteWaitRegMemInline(p)) {
           reader.set_read_offset(uint32_t((op.offset + 1) * sizeof(uint32_t)));
           if (!ExecutePacketType3(&reader, rex::byte_swap(op.raw_header))) {
@@ -3485,15 +3792,19 @@ IbIdentityStats ib_stats;
         }
         break;
       case Depth1TapeOp::kImLoad:
-        apply_im_load(op.offset, false, nullptr);
+        flush_deferred_skip3_shaders();
+        apply_im_load(op.offset, false, &op.shader_id_idx);
         break;
       case Depth1TapeOp::kImLoadImmediate:
-        apply_im_load(op.offset, true, nullptr);
+        flush_deferred_skip3_shaders();
+        apply_im_load(op.offset, true, &op.shader_id_idx);
         break;
       case Depth1TapeOp::kSliceMarker:
+        flush_deferred_skip3_shaders();
         D3dSliceMarker(rex::byte_swap(p[1]), rex::byte_swap(p[2]));
         break;
       case Depth1TapeOp::kType0: {
+        flush_deferred_skip3_shaders();
         const uint32_t packet = rex::byte_swap(op.raw_header);
         const uint32_t cnt = ((packet >> 16) & 0x3FFF) + 1;
         const uint32_t base_index = packet & 0x7FFF;
@@ -3503,9 +3814,15 @@ IbIdentityStats ib_stats;
             if (base_index >= 0x2000 && base_index < RegisterFile::kRegisterCount) {
               const uint32_t val = rex::byte_swap(p[0]);
               uint32_t& slot = shadow_vals[base_index];
-              if (slot != val || (base_index >= XE_GPU_REG_VGT_EVENT_INITIATOR &&
-                                  base_index <= XE_GPU_REG_VGT_DRAW_INITIATOR)) {
+              const bool dirty = RegShadowDirty(base_index);
+              if (dirty || slot != val ||
+                  (base_index >= XE_GPU_REG_VGT_EVENT_INITIATOR &&
+                   base_index <= XE_GPU_REG_VGT_DRAW_INITIATOR)) {
                 slot = val;
+                if (dirty) ClearRegShadowDirty(base_index);
+                if (SkipsDeadFlushRegisters() && IsDeadFlushRegister(base_index)) {
+                  break;
+                }
                 if (base_index >= XE_GPU_REG_SHADER_CONSTANT_000_X &&
                     base_index <= XE_GPU_REG_SHADER_CONSTANT_511_W) {
                   RecordRegisterRun(base_index, 1);
@@ -3547,6 +3864,7 @@ IbIdentityStats ib_stats;
         }
       } break;
       case Depth1TapeOp::kType3At: {
+        flush_deferred_skip3_shaders();
         const uint32_t packet = rex::byte_swap(op.raw_header);
         const uint32_t opcode = op.opcode;
         const uint32_t cnt = ((packet >> 16) & 0x3FFF) + 1;
@@ -3621,21 +3939,24 @@ IbIdentityStats ib_stats;
     }
   }
 
+  flush_deferred_skip3_shaders();
   if (entry.last_vs_im_offset != UINT32_MAX && entry.last_ps_im_offset != UINT32_MAX) {
     if (entry.last_vs_im_offset < entry.last_ps_im_offset) {
-      apply_im_load(entry.last_vs_im_offset, entry.last_vs_im_inline, &entry.last_vs_im_shader);
-      apply_im_load(entry.last_ps_im_offset, entry.last_ps_im_inline, &entry.last_ps_im_shader);
+      apply_im_load(entry.last_vs_im_offset, entry.last_vs_im_inline, &entry.last_vs_shader_id_idx);
+      apply_im_load(entry.last_ps_im_offset, entry.last_ps_im_inline, &entry.last_ps_shader_id_idx);
     } else {
-      apply_im_load(entry.last_ps_im_offset, entry.last_ps_im_inline, &entry.last_ps_im_shader);
-      apply_im_load(entry.last_vs_im_offset, entry.last_vs_im_inline, &entry.last_vs_im_shader);
+      apply_im_load(entry.last_ps_im_offset, entry.last_ps_im_inline, &entry.last_ps_shader_id_idx);
+      apply_im_load(entry.last_vs_im_offset, entry.last_vs_im_inline, &entry.last_vs_shader_id_idx);
     }
   } else if (entry.last_vs_im_offset != UINT32_MAX) {
-    apply_im_load(entry.last_vs_im_offset, entry.last_vs_im_inline, &entry.last_vs_im_shader);
+    apply_im_load(entry.last_vs_im_offset, entry.last_vs_im_inline, &entry.last_vs_shader_id_idx);
   } else if (entry.last_ps_im_offset != UINT32_MAX) {
-    apply_im_load(entry.last_ps_im_offset, entry.last_ps_im_inline, &entry.last_ps_im_shader);
+    apply_im_load(entry.last_ps_im_offset, entry.last_ps_im_inline, &entry.last_ps_shader_id_idx);
   }
 
-  if (mem_write_epoch_ == mem_epoch_before + entry.self_mem_writes) {
+  const uint64_t end_bucket_sum = SumDepth1PageBuckets(entry.page_buckets);
+  if (end_bucket_sum == cur_bucket_sum + entry.self_bucket_delta) {
+    entry.page_bucket_epoch_sum = end_bucket_sum;
     entry.mem_epoch = mem_write_epoch_;
   }
   ++depth1_tape_replays_;
@@ -3880,11 +4201,24 @@ void CommandProcessor::ExecuteIndirectBuffer(uint32_t ptr, uint32_t count) {
     }
   }
 
-  // DL-2.1: nested buffers (display lists) from their compiled form. The
-  // mode is 0 whenever the census, the packet recorder or bin tracing is on.
-  if (!skip_d3d_list && d3d_list_mode_ && trace_ib_depth_ >= 2 && !d3d_draw_open_ &&
-      !decoder_capture_hook_ && !probe_mode && !ib_stats_enabled && !template_stats &&
-      D3dListExecute(ptr, count)) {
+  // DL-2.1: nested buffers (display lists) and repeated static non-ring Depth-1 IBs from their
+  // compiled form. One-shot dynamic Depth-1 IBs are filtered by depth1_list_seen_ so they never
+  // insert into D3dListCompiler::lists or pollute fast_cache.
+  bool depth1_list_eligible = false;
+  if (d3d_list_depth1_ && trace_ib_depth_ == 1 && !IsPrimaryRingAddress(ptr, count)) {
+    const uint64_t d1_key = (uint64_t(ptr) << 32) | count;
+    const size_t seen_idx =
+        size_t(((d1_key ^ (d1_key >> 30)) * 0xBF58476D1CE4E5B9ull) >> 57) &
+        (depth1_list_seen_.size() - 1);
+    if (depth1_list_seen_[seen_idx] == d1_key) {
+      depth1_list_eligible = true;
+    } else {
+      depth1_list_seen_[seen_idx] = d1_key;
+    }
+  }
+  if (!skip_d3d_list && d3d_list_mode_ && (trace_ib_depth_ >= 2 || depth1_list_eligible) &&
+      !d3d_draw_open_ && !decoder_capture_hook_ && !probe_mode && !ib_stats_enabled &&
+      !template_stats && D3dListExecute(ptr, count)) {
     return;
   }
 
@@ -3899,20 +4233,25 @@ void CommandProcessor::ExecuteIndirectBuffer(uint32_t ptr, uint32_t count) {
       record_split_ && elide_unchanged_registers_ && !d3d_draw_open_ && !probe_mode &&
       !ib_stats_enabled && !template_stats && !decoder_capture_hook_ &&
       !d3d_census_decoder::Active() && !packet_recorder_ && trace_bins_vblank_ < 0 &&
-      d3d_list_verify_depth_ == ~0u && !decode_timing_.load(std::memory_order_relaxed) &&
+      d3d_list_verify_depth_ == ~0u &&
+      !(decode_timing_.load(std::memory_order_relaxed) && gpu_decode_time_break_linear_) &&
       !record_cost_enabled_;
   const bool depth1_tape_enabled =
       linear_unified_eligible && trace_ib_depth_ == 1 && later_tile_skip_ >= 3 && count >= 16 &&
       SupportsDecoderShaderIdentity() && REXCVAR_GET(gpu_depth1_tile_tape);
   const uint64_t depth1_key = (uint64_t(ptr) << 32) | count;
+  const size_t depth1_set = Depth1TapeSetIndex(depth1_key);
   if (depth1_tape_enabled && SkipModeFast() >= 3) {
-    for (Depth1TileTapeEntry& entry : depth1_tapes_) {
+    for (size_t w = 0; w < kDepth1TapeWays; ++w) {
+      Depth1TileTapeEntry& entry = depth1_tapes_[depth1_set * kDepth1TapeWays + w];
       if (entry.valid && !entry.aborted && entry.swap_id == trace_swaps_ &&
           entry.key == depth1_key) {
+        depth1_tape_lru_way_[depth1_set] = uint8_t(w ^ 1u);
         if (ReplayDepth1TileTape(entry, ib_words, count, reader)) {
           return;
         }
         entry.valid = false;
+        entry.aborted = false;
         break;
       }
     }
@@ -3935,7 +4274,8 @@ void CommandProcessor::ExecuteIndirectBuffer(uint32_t ptr, uint32_t count) {
       !linear_unified_eligible && trace_ib_depth_ == 1 && later_tile_skip_ >= 3 &&
       !d3d_draw_open_ && !probe_mode && !ib_stats_enabled && !template_stats &&
       !decoder_capture_hook_ && !d3d_census_decoder::Active() && !packet_recorder_ &&
-      trace_bins_vblank_ < 0 && !decode_timing_.load(std::memory_order_relaxed);
+      trace_bins_vblank_ < 0 &&
+      !(decode_timing_.load(std::memory_order_relaxed) && gpu_decode_time_break_linear_);
   if (linear_unified_eligible) {
     const uint32_t* p = ib_words;
     const uint32_t* const end = ib_words + count;
@@ -3956,28 +4296,55 @@ void CommandProcessor::ExecuteIndirectBuffer(uint32_t ptr, uint32_t count) {
     };
     bool rec_rb_mode_touched = false;
     uint32_t rec_self_mem_writes = 0;
+    uint64_t rec_self_bucket_delta = 0;
+    uint64_t pre_bucket_sum = 0;
     uint32_t rec_vs_im_off = UINT32_MAX;
     uint32_t rec_vs_im_raw = 0;
     bool rec_vs_im_inline = false;
     uint32_t rec_ps_im_off = UINT32_MAX;
     uint32_t rec_ps_im_raw = 0;
     bool rec_ps_im_inline = false;
-    std::vector<Depth1WindowGuard> rec_pending_bin_guards;
+    rec_pending_bin_guards_.clear();
     if (depth1_tape_enabled && (TilingPassOfSelect() == 0 || skip_mode >= 3)) {
       bool already_known = false;
-      for (Depth1TileTapeEntry& entry : depth1_tapes_) {
-        if (entry.swap_id == trace_swaps_ && entry.key == depth1_key &&
-            (entry.valid || entry.aborted)) {
-          already_known = true;
+      size_t reuse_way = kDepth1TapeWays;
+      size_t free_way = kDepth1TapeWays;
+      for (size_t w = 0; w < kDepth1TapeWays; ++w) {
+        Depth1TileTapeEntry& entry = depth1_tapes_[depth1_set * kDepth1TapeWays + w];
+        if (entry.key == depth1_key && (entry.valid || entry.aborted)) {
+          if (entry.swap_id == trace_swaps_) {
+            already_known = true;
+            entry.last_used_swap = trace_swaps_;
+            depth1_tape_lru_way_[depth1_set] = uint8_t(w ^ 1u);
+            break;
+          }
+          // Old-swap slot with matching key: overwrite in place for the new swap.
+          reuse_way = w;
           break;
+        }
+        if (free_way == kDepth1TapeWays && !entry.valid && !entry.aborted) {
+          free_way = w;
         }
       }
       if (!already_known) {
-        Depth1TileTapeEntry& slot = depth1_tapes_[depth1_tape_next_++ & (kMaxDepth1Tapes - 1)];
+        const size_t pick_way =
+            (reuse_way < kDepth1TapeWays)
+                ? reuse_way
+                : ((free_way < kDepth1TapeWays) ? free_way : size_t(depth1_tape_lru_way_[depth1_set]));
+        depth1_tape_lru_way_[depth1_set] = uint8_t(pick_way ^ 1u);
+        Depth1TileTapeEntry& slot = depth1_tapes_[depth1_set * kDepth1TapeWays + pick_way];
         slot.key = depth1_key;
         slot.swap_id = trace_swaps_;
+        slot.last_used_swap = trace_swaps_;
         slot.mem_epoch = mem_write_epoch_;
         slot.self_mem_writes = 0;
+        slot.page_buckets = Depth1PageBuckets{};
+        slot.page_buckets.base = ComputePageBucketRange(ptr, count);
+        slot.page_bucket_epoch_sum = 0;
+        slot.self_bucket_delta = 0;
+        slot.content_hash = 0;
+        slot.has_content_hash = false;
+        pre_bucket_sum = SumDepth1PageBuckets(slot.page_buckets);
         slot.skipped_draws = 0;
         slot.skipped_const_packets = 0;
         slot.last_vs_im_offset = UINT32_MAX;
@@ -3988,22 +4355,35 @@ void CommandProcessor::ExecuteIndirectBuffer(uint32_t ptr, uint32_t count) {
         slot.last_ps_im_inline = false;
         slot.last_vs_im_shader = nullptr;
         slot.last_ps_im_shader = nullptr;
+        slot.last_vs_shader_id_idx = -1;
+        slot.last_ps_shader_id_idx = -1;
         slot.valid = false;
         slot.aborted = false;
         slot.requires_non_copy_entry = false;
         slot.ops.clear();
         slot.sample_checks.clear();
         slot.window_guards.clear();
+        slot.shader_identities.clear();
+        if (slot.ops.capacity() > 1024) std::vector<Depth1TapeOp>().swap(slot.ops);
+        if (slot.sample_checks.capacity() > 256) {
+          std::vector<Depth1TapeCheck>().swap(slot.sample_checks);
+        }
+        if (slot.window_guards.capacity() > 128) {
+          std::vector<Depth1WindowGuard>().swap(slot.window_guards);
+        }
+        if (slot.shader_identities.capacity() > 64) {
+          std::vector<CachedShaderIdentity>().swap(slot.shader_identities);
+        }
         tape_rec = &slot;
         tape_ok = true;
       }
     }
     auto tape_push_window_guard = [&](Depth1WindowGuard g) {
-      if (!rec_pending_bin_guards.empty()) {
+      if (!rec_pending_bin_guards_.empty()) {
         tape_rec->window_guards.insert(tape_rec->window_guards.end(),
-                                       rec_pending_bin_guards.begin(),
-                                       rec_pending_bin_guards.end());
-        rec_pending_bin_guards.clear();
+                                       rec_pending_bin_guards_.begin(),
+                                       rec_pending_bin_guards_.end());
+        rec_pending_bin_guards_.clear();
       }
       tape_rec->window_guards.push_back(g);
     };
@@ -4046,6 +4426,82 @@ void CommandProcessor::ExecuteIndirectBuffer(uint32_t ptr, uint32_t count) {
       next_prefetch = p;
       return true;
     };
+    auto write_const_fast = [&](uint32_t start, const uint32_t* src, uint32_t n) {
+      if (n == 1 && start >= 0x2000 && start < RegisterFile::kRegisterCount &&
+          !(start >= XE_GPU_REG_VGT_EVENT_INITIATOR &&
+            start <= XE_GPU_REG_VGT_DRAW_INITIATOR) &&
+          !RegShadowDirty(start)) {
+        const uint32_t val = rex::byte_swap(src[0]);
+        uint32_t& slot = shadow_vals[start];
+        if (slot != val) {
+          slot = val;
+          if (!((SkipsDeadRecordRegisters() && IsDeadRecordRegister(start)) ||
+                (SkipsDeadFlushRegisters() && IsDeadFlushRegister(start)))) {
+            if (start >= XE_GPU_REG_SHADER_CONSTANT_000_X &&
+                start <= XE_GPU_REG_SHADER_CONSTANT_511_W) {
+              RecordRegisterRun(start, 1);
+            } else {
+              last_constant_run_batch_ = nullptr;
+              RecordWords& words = record_batch_->words;
+              uint32_t* dst = words.Alloc(3);
+              dst[0] = kRecordOne;
+              dst[1] = start;
+              dst[2] = val;
+              if (words.size() >= 65536) {
+                PublishRecordBatch();
+              }
+            }
+          }
+        }
+        return;
+      }
+      if (n == 4 && start >= 0x2000 &&
+          uint64_t(start) + 4u <= RegisterFile::kRegisterCount &&
+          (start + 4u <= XE_GPU_REG_VGT_EVENT_INITIATOR ||
+           start > XE_GPU_REG_VGT_DRAW_INITIATOR) &&
+          !RangeShadowDirty(start, 4u)) {
+        uint64_t v0, v1, c0, c1;
+        std::memcpy(&v0, src, 8);
+        std::memcpy(&v1, src + 2, 8);
+#if REX_ARCH_ARM64
+        v0 = ByteSwap32x2(v0);
+        v1 = ByteSwap32x2(v1);
+#else
+        v0 = uint64_t(rex::byte_swap(uint32_t(v0))) |
+             (uint64_t(rex::byte_swap(uint32_t(v0 >> 32))) << 32);
+        v1 = uint64_t(rex::byte_swap(uint32_t(v1))) |
+             (uint64_t(rex::byte_swap(uint32_t(v1 >> 32))) << 32);
+#endif
+        uint32_t* const sh = shadow_vals + start;
+        std::memcpy(&c0, sh, 8);
+        std::memcpy(&c1, sh + 2, 8);
+        const uint64_t d0 = v0 ^ c0;
+        const uint64_t d1 = v1 ^ c1;
+        if ((d0 | d1) == 0) {
+          return;
+        }
+        std::memcpy(sh, &v0, 8);
+        std::memcpy(sh + 2, &v1, 8);
+        uint32_t mask = (uint32_t(d0) != 0) | ((uint32_t(d0 >> 32) != 0) << 1) |
+                        ((uint32_t(d1) != 0) << 2) | ((uint32_t(d1 >> 32) != 0) << 3);
+        if (mask == 0xFu) {
+          RecordRegisterRun(start, 4);
+        } else {
+          while (mask) {
+            const uint32_t first = uint32_t(__builtin_ctz(mask));
+            uint32_t run = 1;
+            while (first + run < 4 && (mask & (1u << (first + run)))) {
+              ++run;
+            }
+            mask &= ~(((1u << run) - 1u) << first);
+            RecordRegisterRun(start + first, run);
+          }
+        }
+        return;
+      }
+      PacketWriteRegistersFromMemFast(start, src, n);
+    };
+    auto run_linear_loop = [&]<bool kRecordTape>() {
     while (p < end) {
       if (p >= next_prefetch) {
         __builtin_prefetch(p + 64);
@@ -4068,12 +4524,14 @@ void CommandProcessor::ExecuteIndirectBuffer(uint32_t ptr, uint32_t count) {
         if (size_t(end - p) < cnt) [[unlikely]] {
           REXGPU_ERROR("ExecutePacketType0 overflow in linear IB path");
           assert_always();
-          tape_ok = false;
+          if constexpr (kRecordTape) {
+            tape_ok = false;
+          }
           break;
         }
         const uint32_t base_index = packet & 0x7FFF;
         const uint32_t write_one_reg = (packet >> 15) & 0x1;
-        if (tape_ok) {
+        if constexpr (kRecordTape) if (tape_ok) {
           const uint32_t span = write_one_reg ? 1u : cnt;
           if (D3dCensusSkippableRange(base_index, span, 3)) {
             ++tape_rec->skipped_const_packets;
@@ -4112,11 +4570,17 @@ void CommandProcessor::ExecuteIndirectBuffer(uint32_t ptr, uint32_t count) {
             if (base_index >= 0x2000 && base_index < RegisterFile::kRegisterCount) {
               const uint32_t val = rex::byte_swap(*p++);
               uint32_t& slot = shadow_vals[base_index];
-              if (slot != val || (base_index >= XE_GPU_REG_VGT_EVENT_INITIATOR &&
-                                  base_index <= XE_GPU_REG_VGT_DRAW_INITIATOR)) {
+              const bool dirty = RegShadowDirty(base_index);
+              if (dirty || slot != val ||
+                  (base_index >= XE_GPU_REG_VGT_EVENT_INITIATOR &&
+                   base_index <= XE_GPU_REG_VGT_DRAW_INITIATOR)) {
                 slot = val;
+                if (dirty) ClearRegShadowDirty(base_index);
                 if (base_index == XE_GPU_REG_PA_SC_WINDOW_OFFSET) {
                   skip_mode = SkipModeFast();
+                }
+                if (SkipsDeadFlushRegisters() && IsDeadFlushRegister(base_index)) {
+                  continue;
                 }
                 if (base_index >= XE_GPU_REG_SHADER_CONSTANT_000_X &&
                     base_index <= XE_GPU_REG_SHADER_CONSTANT_511_W) {
@@ -4177,7 +4641,7 @@ void CommandProcessor::ExecuteIndirectBuffer(uint32_t ptr, uint32_t count) {
           tape_ok = false;
           break;
         }
-        if (tape_ok) {
+        if constexpr (kRecordTape) if (tape_ok) {
           const uint8_t pred = uint8_t(packet & 1u);
           switch (opcode) {
             case PM4_NOP:
@@ -4194,7 +4658,7 @@ void CommandProcessor::ExecuteIndirectBuffer(uint32_t ptr, uint32_t count) {
               break;
             case PM4_SET_BIN_MASK_LO:
               if (cnt == 1) {
-                rec_pending_bin_guards.push_back(
+                rec_pending_bin_guards_.push_back(
                     Depth1WindowGuard{Depth1WindowGuard::kBinMaskLo, pred, hdr_offset + 1u, 0});
                 tape_push_op(Depth1TapeOp::kBinMaskLo, pred, uint8_t(opcode), hdr_offset,
                              raw_packet);
@@ -4204,7 +4668,7 @@ void CommandProcessor::ExecuteIndirectBuffer(uint32_t ptr, uint32_t count) {
               break;
             case PM4_SET_BIN_MASK_HI:
               if (cnt == 1) {
-                rec_pending_bin_guards.push_back(
+                rec_pending_bin_guards_.push_back(
                     Depth1WindowGuard{Depth1WindowGuard::kBinMaskHi, pred, hdr_offset + 1u, 0});
                 tape_push_op(Depth1TapeOp::kBinMaskHi, pred, uint8_t(opcode), hdr_offset,
                              raw_packet);
@@ -4214,7 +4678,7 @@ void CommandProcessor::ExecuteIndirectBuffer(uint32_t ptr, uint32_t count) {
               break;
             case PM4_SET_BIN_MASK:
               if (cnt == 2) {
-                rec_pending_bin_guards.push_back(
+                rec_pending_bin_guards_.push_back(
                     Depth1WindowGuard{Depth1WindowGuard::kBinMask, pred, hdr_offset + 1u, 0});
                 tape_push_op(Depth1TapeOp::kBinMask, pred, uint8_t(opcode), hdr_offset, raw_packet);
               } else {
@@ -4297,9 +4761,13 @@ void CommandProcessor::ExecuteIndirectBuffer(uint32_t ptr, uint32_t count) {
                     ++tape_rec->skipped_const_packets;
                   } else if (start <= XE_GPU_REG_PA_SC_WINDOW_OFFSET &&
                              start + n > XE_GPU_REG_PA_SC_WINDOW_OFFSET) {
+                    const uint32_t waddr = rex::byte_swap(ib_words[hdr_offset + 1u]) & 0x3FFFFFFFu;
+                    const uint32_t delta = XE_GPU_REG_PA_SC_WINDOW_OFFSET - start;
+                    const PageBucketRange extra_range =
+                        ComputePageBucketRange(waddr + delta * 4u, 1u);
+                    pre_bucket_sum += AddDepth1PageBuckets(tape_rec->page_buckets, extra_range);
                     tape_push_window_guard(Depth1WindowGuard{
-                        Depth1WindowGuard::kIndirectWindow, pred, hdr_offset + 1u,
-                        XE_GPU_REG_PA_SC_WINDOW_OFFSET - start});
+                        Depth1WindowGuard::kIndirectWindow, pred, hdr_offset + 1u, delta});
                     if (start <= XE_GPU_REG_RB_MODECONTROL &&
                         start + n > XE_GPU_REG_RB_MODECONTROL) {
                       rec_rb_mode_touched = true;
@@ -4509,7 +4977,11 @@ void CommandProcessor::ExecuteIndirectBuffer(uint32_t ptr, uint32_t count) {
                 p += cnt;
                 continue;
               }
-              PacketWriteRegistersFromMemFast(start, p + 1, n);
+              if constexpr (!kRecordTape) {
+                write_const_fast(start, p + 1, n);
+              } else {
+                PacketWriteRegistersFromMemFast(start, p + 1, n);
+              }
               if (start <= XE_GPU_REG_PA_SC_WINDOW_OFFSET &&
                   start + n > XE_GPU_REG_PA_SC_WINDOW_OFFSET) {
                 skip_mode = SkipModeFast();
@@ -4533,7 +5005,11 @@ void CommandProcessor::ExecuteIndirectBuffer(uint32_t ptr, uint32_t count) {
                   continue;
                 }
                 const uint32_t* xlat = memory_->TranslatePhysical<const uint32_t*>(addr);
-                PacketWriteRegistersFromMemFast(start, xlat, n);
+                if constexpr (!kRecordTape) {
+                  write_const_fast(start, xlat, n);
+                } else {
+                  PacketWriteRegistersFromMemFast(start, xlat, n);
+                }
                 if (start <= XE_GPU_REG_PA_SC_WINDOW_OFFSET &&
                     start + n > XE_GPU_REG_PA_SC_WINDOW_OFFSET) {
                   skip_mode = SkipModeFast();
@@ -4552,7 +5028,11 @@ void CommandProcessor::ExecuteIndirectBuffer(uint32_t ptr, uint32_t count) {
               p += cnt;
               continue;
             }
-            PacketWriteRegistersFromMemFast(start, p + 1, n);
+            if constexpr (!kRecordTape) {
+              write_const_fast(start, p + 1, n);
+            } else {
+              PacketWriteRegistersFromMemFast(start, p + 1, n);
+            }
             if (start <= XE_GPU_REG_PA_SC_WINDOW_OFFSET &&
                 start + n > XE_GPU_REG_PA_SC_WINDOW_OFFSET) {
               skip_mode = SkipModeFast();
@@ -4584,7 +5064,10 @@ void CommandProcessor::ExecuteIndirectBuffer(uint32_t ptr, uint32_t count) {
             break;
           case PM4_EVENT_WRITE:
             if (cnt == 1) {
-              PacketWriteRegister(XE_GPU_REG_VGT_EVENT_INITIATOR, rex::byte_swap(*p++) & 0x3Fu);
+              if (!SkipsDeadFlushRegisters()) {
+                PacketWriteRegister(XE_GPU_REG_VGT_EVENT_INITIATOR, rex::byte_swap(*p) & 0x3Fu);
+              }
+              ++p;
               continue;
             }
             break;
@@ -4632,6 +5115,23 @@ void CommandProcessor::ExecuteIndirectBuffer(uint32_t ptr, uint32_t count) {
                   ++d3d_skipped_load_seq_[is_ps];
                   d3d_skipped_loads_pending_ = true;
                   PERF_counter_inc(kD3dCensusSkippedShaderLoads);
+                } else if (record_split_ && SupportsDecoderShaderIdentity() && size_dwords > 0) {
+                  const uint64_t key_addr = uint64_t(uintptr_t(p + 2));
+                  const size_t cache_idx =
+                      size_t(((key_addr ^ (key_addr >> 12)) ^ size_dwords)) &
+                      (kDecoderInlineShaderCacheSize - 1);
+                  Shader* const sh =
+                      IdentifyShaderCached(decoder_inline_shader_cache_[cache_idx], shader_type, 0u,
+                                           key_addr, p + 2, size_dwords);
+                  if (sh) {
+                    const bool is_ps = shader_type == xenos::ShaderType::kPixel;
+                    d3d_skipped_load_[is_ps].valid = false;
+                    d3d_skipped_loads_pending_ =
+                        d3d_skipped_load_[0].valid || d3d_skipped_load_[1].valid;
+                    RecordIdentifiedShaderPointer(shader_type, sh);
+                  } else {
+                    LoadInlineShader(shader_type, uint32_t(uintptr_t(p + 2)), p + 2, size_dwords);
+                  }
                 } else {
                   LoadInlineShader(shader_type, uint32_t(uintptr_t(p + 2)), p + 2, size_dwords);
                 }
@@ -4650,20 +5150,83 @@ void CommandProcessor::ExecuteIndirectBuffer(uint32_t ptr, uint32_t count) {
               p += cnt;
               continue;
             }
+            if ((shadow_vals[XE_GPU_REG_RB_MODECONTROL] & 0x7u) != 6u && fuse_draw_registers_) {
+              const uint32_t hdr_words = (opcode == PM4_DRAW_INDX) ? 1u : 0u;
+              if (cnt > hdr_words) {
+                reg::VGT_DRAW_INITIATOR vgt_draw_initiator;
+                vgt_draw_initiator.value = rex::byte_swap(p[hdr_words]);
+                const uint32_t rem = cnt - hdr_words - 1u;
+                if (vgt_draw_initiator.source_select == xenos::SourceSelect::kDMA && rem >= 2u) {
+                  if (d3d_skipped_loads_pending_) {
+                    FlushSkippedShaderLoads();
+                  }
+                  const uint32_t dma_base = rex::byte_swap(p[hdr_words + 1u]);
+                  reg::VGT_DMA_SIZE vgt_dma_size;
+                  vgt_dma_size.value = rex::byte_swap(p[hdr_words + 2u]);
+                  shadow_vals[XE_GPU_REG_VGT_DRAW_INITIATOR] = vgt_draw_initiator.value;
+                  shadow_vals[XE_GPU_REG_VGT_DMA_BASE] = dma_base;
+                  shadow_vals[XE_GPU_REG_VGT_DMA_SIZE] = vgt_dma_size.value;
+                  const uint32_t index_size_bytes =
+                      vgt_draw_initiator.index_size == xenos::IndexFormat::kInt16
+                          ? uint32_t(sizeof(uint16_t))
+                          : uint32_t(sizeof(uint32_t));
+                  DrawRecord record{};
+                  record.packet = packet;
+                  record.initiator = vgt_draw_initiator.value;
+                  record.dma_base = dma_base;
+                  record.dma_size = vgt_dma_size.value;
+                  record.index_guest_base = dma_base & ~(index_size_bytes - 1u);
+                  record.index_count = vgt_draw_initiator.num_indices;
+                  record.index_length = vgt_dma_size.num_words * index_size_bytes;
+                  record.set_flags(true, 3u, vgt_draw_initiator.index_size, vgt_dma_size.swap_mode);
+                  record.opcode_name =
+                      (opcode == PM4_DRAW_INDX) ? "PM4_DRAW_INDX" : "PM4_DRAW_INDX_2";
+                  record.tiling_pass = TilingPassOfSelect();
+                  record.list_ptr = trace_ib_ptr_;
+                  ++ib_stats.decoded_draws;
+                  PERF_counter_inc(kGpuDecodedDraws);
+                  RecordDraw(record);
+                  p += cnt;
+                  continue;
+                } else if (vgt_draw_initiator.source_select == xenos::SourceSelect::kAutoIndex) {
+                  if (d3d_skipped_loads_pending_) {
+                    FlushSkippedShaderLoads();
+                  }
+                  shadow_vals[XE_GPU_REG_VGT_DRAW_INITIATOR] = vgt_draw_initiator.value;
+                  DrawRecord record{};
+                  record.packet = packet;
+                  record.initiator = vgt_draw_initiator.value;
+                  record.opcode_name =
+                      (opcode == PM4_DRAW_INDX) ? "PM4_DRAW_INDX" : "PM4_DRAW_INDX_2";
+                  record.tiling_pass = TilingPassOfSelect();
+                  record.list_ptr = trace_ib_ptr_;
+                  record.set_flags(false, 1u, xenos::IndexFormat::kInt16, xenos::Endian::kNone);
+                  ++ib_stats.decoded_draws;
+                  PERF_counter_inc(kGpuDecodedDraws);
+                  RecordDraw(record);
+                  p += cnt;
+                  continue;
+                }
+              }
+            }
             break;
           default:
             break;
         }
         reader.set_read_offset(uint32_t((p - ib_words) * sizeof(uint32_t)));
         const uint32_t mem_epoch_pre_t3 = mem_write_epoch_;
+        const uint64_t bucket_sum_pre_t3 =
+            (kRecordTape && tape_ok) ? SumDepth1PageBuckets(tape_rec->page_buckets) : 0;
         if (!ExecutePacketType3(&reader, packet)) {
           REXGPU_ERROR("**** INDIRECT RINGBUFFER: Failed to execute packet.");
           assert_always();
           break;
         }
-        if (tape_ok && (opcode == PM4_MEM_WRITE || opcode == PM4_COND_WRITE ||
+        if constexpr (kRecordTape) if (tape_ok && (opcode == PM4_MEM_WRITE || opcode == PM4_COND_WRITE ||
                         opcode == PM4_REG_TO_MEM)) {
           rec_self_mem_writes += (mem_write_epoch_ - mem_epoch_pre_t3);
+          rec_self_bucket_delta +=
+              (SumDepth1PageBuckets(tape_rec->page_buckets) - bucket_sum_pre_t3);
         }
         if (d3d_draw_open_) [[unlikely]] {
           while (reader.read_count()) {
@@ -4680,7 +5243,9 @@ void CommandProcessor::ExecuteIndirectBuffer(uint32_t ptr, uint32_t count) {
         continue;
       }
       // Type-1 packet (rare)
-      tape_ok = false;
+      if constexpr (kRecordTape) {
+        tape_ok = false;
+      }
       if (size_t(end - p) < 2) [[unlikely]] {
         REXGPU_ERROR("ExecutePacketType1 overflow in linear IB path");
         assert_always();
@@ -4695,11 +5260,20 @@ void CommandProcessor::ExecuteIndirectBuffer(uint32_t ptr, uint32_t count) {
       skip_mode = SkipModeFast();
       if (!sync_from_reader()) break;
     }
+    };
+    if (tape_ok) [[unlikely]] {
+      run_linear_loop.template operator()<true>();
+    } else {
+      run_linear_loop.template operator()<false>();
+    }
     if (tape_rec) {
-      const bool epoch_ok = tape_rec->mem_epoch + rec_self_mem_writes == mem_write_epoch_;
+      const uint64_t cur_bucket_sum = SumDepth1PageBuckets(tape_rec->page_buckets);
+      const bool epoch_ok = (pre_bucket_sum + rec_self_bucket_delta == cur_bucket_sum);
       if (tape_ok && p == end && !d3d_draw_open_ && epoch_ok) {
         tape_rec->mem_epoch = mem_write_epoch_;
         tape_rec->self_mem_writes = rec_self_mem_writes;
+        tape_rec->page_bucket_epoch_sum = cur_bucket_sum;
+        tape_rec->self_bucket_delta = rec_self_bucket_delta;
         tape_rec->last_vs_im_offset = rec_vs_im_off;
         tape_rec->last_vs_im_raw = rec_vs_im_raw;
         tape_rec->last_vs_im_inline = rec_vs_im_inline;
@@ -5501,11 +6075,13 @@ bool CommandProcessor::ExecutePacketType3(memory::RingBuffer* reader, uint32_t p
     if (trace_swaps_ % 600 == 0 && (depth1_tape_replays_ || depth1_tape_recorded_ || depth1_tape_aborted_)) {
       REXGPU_INFO(
           "Depth-1 later-tile tape (600 swaps): {} replays ({} dwords skipped), {} recorded, {} aborted "
-          "(bin_sel={} marker={} window={} cap={} epoch={} other={})",
+          "(bin_sel={} marker={} window={} cap={} epoch={} other={}), fails "
+          "(rb_copy={} diff={} window={} bucket_refreshed={})",
           depth1_tape_replays_, depth1_tape_dwords_skipped_, depth1_tape_recorded_,
           depth1_tape_aborted_, depth1_tape_abort_bin_select_, depth1_tape_abort_marker_,
           depth1_tape_abort_window_, depth1_tape_abort_cap_, depth1_tape_abort_epoch_,
-          depth1_tape_abort_other_);
+          depth1_tape_abort_other_, depth1_tape_fail_rb_copy_, depth1_tape_fail_diff_,
+          depth1_tape_fail_window_, depth1_tape_bucket_refreshed_);
       depth1_tape_replays_ = 0;
       depth1_tape_dwords_skipped_ = 0;
       depth1_tape_recorded_ = 0;
@@ -5516,6 +6092,10 @@ bool CommandProcessor::ExecutePacketType3(memory::RingBuffer* reader, uint32_t p
       depth1_tape_abort_cap_ = 0;
       depth1_tape_abort_epoch_ = 0;
       depth1_tape_abort_other_ = 0;
+      depth1_tape_fail_rb_copy_ = 0;
+      depth1_tape_fail_diff_ = 0;
+      depth1_tape_fail_window_ = 0;
+      depth1_tape_bucket_refreshed_ = 0;
     }
   }
   if (opcode == PM4_XE_SWAP) {
@@ -6336,7 +6916,7 @@ bool CommandProcessor::ExecutePacketType3_EVENT_WRITE(memory::RingBuffer* reader
   // generate an event that creates a write to memory when completed
   uint32_t initiator = reader->ReadAndSwap<uint32_t>();
   // Writeback initiator.
-  if (!SkipsDeadRecordRegisters()) {
+  if (!SkipsDeadFlushRegisters()) {
     PacketWriteRegister(XE_GPU_REG_VGT_EVENT_INITIATOR, initiator & 0x3F);
   }
   if (count == 1) {
@@ -6722,162 +7302,182 @@ void CommandProcessor::ExecuteDrawRecord(const DrawRecord& record) {
 
       bool major_mode_explicit =
           xenos::IsMajorModeExplicit(vgt_draw_initiator.major_mode, vgt_draw_initiator.prim_type);
-      // Diagnostics for frame replays: which draw is which, and dropping a
-      // range of them.
-      static const auto skip_ranges = [] {
-        std::vector<std::pair<uint32_t, uint32_t>> ranges;
-        const std::string list = REXCVAR_GET(fh1_debug_skip_draws);
-        for (size_t start = 0; start < list.size();) {
-          const size_t end = std::min(list.find(',', start), list.size());
-          uint32_t first, last;
-          if (std::sscanf(list.substr(start, end - start).c_str(), "%u-%u", &first, &last) == 2) {
-            ranges.emplace_back(first, last);
-          }
-          start = end + 1;
-        }
-        return ranges;
-      }();
+      // Collapse all per-draw diagnostic/debug hooks behind a single relaxed atomic load so
+      // steady-state draws execute zero REXCVAR_GET calls, zero atomic RMWs, and zero scans.
+      struct ConstantFixup {
+        uint64_t shader_hash;
+        uint32_t register_index;
+        uint32_t from;
+        uint32_t to;
+      };
       const uint32_t draw_index = debug_frame_draw_index_++;
-      if (REXCVAR_GET(fh1_debug_log_draws)) {
-        const RegisterFile& regs = *register_file_;
-        std::string textures;
-        if (active_pixel_shader_ && active_pixel_shader_->is_ucode_analyzed()) {
-          for (const auto& binding : active_pixel_shader_->texture_bindings()) {
-            const auto fetch = regs.GetTextureFetch(binding.fetch_constant);
-            const uint32_t* words =
-                &regs.values[XE_GPU_REG_SHADER_CONSTANT_FETCH_00_0 + binding.fetch_constant * 6];
-            textures += fmt::format(
-                " t{}={:08X}:{}x{}:f{}:e{}:type{}:[{:08X} {:08X} {:08X} {:08X} {:08X} {:08X}]",
-                binding.fetch_constant, fetch.base_address << 12, fetch.size_2d.width + 1,
-                fetch.size_2d.height + 1, uint32_t(fetch.format), uint32_t(fetch.exp_adjust),
-                uint32_t(fetch.type), words[0], words[1], words[2], words[3], words[4], words[5]);
-          }
-        }
-        REXGPU_INFO(
-            "FH1 debug draw {} mode={} prim={} indices={} vs={:016X} ps={:016X} color0={:08X} "
-            "surface={:08X} mask={:08X} blend0={:08X} depth={:08X} vte={:08X} "
-            "window_scissor={:08X}/{:08X} copy_dest={:08X} copy_info={:08X} copy_ctrl={:08X} "
-            "stencil={:08X}/{:08X} colorcontrol={:08X} depth_info={:08X}{}",
-            draw_index, regs[XE_GPU_REG_RB_MODECONTROL] & 7, uint32_t(vgt_draw_initiator.prim_type),
-            uint32_t(vgt_draw_initiator.num_indices),
-            active_vertex_shader_ ? active_vertex_shader_->ucode_data_hash() : 0,
-            active_pixel_shader_ ? active_pixel_shader_->ucode_data_hash() : 0,
-            regs[XE_GPU_REG_RB_COLOR_INFO], regs[XE_GPU_REG_RB_SURFACE_INFO],
-            regs[XE_GPU_REG_RB_COLOR_MASK], regs[XE_GPU_REG_RB_BLENDCONTROL0],
-            regs[XE_GPU_REG_RB_DEPTHCONTROL], regs[XE_GPU_REG_PA_CL_VTE_CNTL],
-            regs[XE_GPU_REG_PA_SC_WINDOW_SCISSOR_TL], regs[XE_GPU_REG_PA_SC_WINDOW_SCISSOR_BR],
-            regs[XE_GPU_REG_RB_COPY_DEST_BASE], regs[XE_GPU_REG_RB_COPY_DEST_INFO],
-            regs[XE_GPU_REG_RB_COPY_CONTROL], regs[XE_GPU_REG_RB_STENCILREFMASK],
-            regs[XE_GPU_REG_RB_STENCILREFMASK_BF], regs[XE_GPU_REG_RB_COLORCONTROL],
-            regs[XE_GPU_REG_RB_DEPTH_INFO], textures);
-      }
-      static const auto null_fetch = [] {
-        uint32_t draw = UINT32_MAX, fetch = 0;
-        const std::string value = REXCVAR_GET(fh1_debug_null_fetch);
-        if (!value.empty() && (std::sscanf(value.c_str(), "%u:%u", &draw, &fetch) != 2 ||
-                               fetch >= xenos::kTextureFetchConstantCount)) {
-          draw = UINT32_MAX;
-        }
-        return std::make_pair(draw, fetch);
-      }();
-      // gpu_skip_pixel_shaders, parsed again only when it changes.
-      static std::atomic<bool> skip_shaders_changed = [] {
-        rex::cvar::RegisterChangeCallback("gpu_skip_pixel_shaders",
-                                          [](std::string_view, std::string_view) {
-                                            skip_shaders_changed.store(true);
-                                          });
-        return true;
-      }();
-      static std::vector<uint64_t> skip_shaders;
-      {
-        if (skip_shaders_changed.exchange(false)) {
-          const std::string list = REXCVAR_GET(gpu_skip_pixel_shaders);
-          skip_shaders.clear();
-          for (size_t start = 0; start < list.size();) {
-            const size_t end = std::min(list.find(',', start), list.size());
-            const std::string item = list.substr(start, end - start);
-            if (!item.empty()) skip_shaders.push_back(std::strtoull(item.c_str(), nullptr, 16));
-            start = end + 1;
-          }
-        }
-      }
-      const bool skip_shader =
-          !skip_shaders.empty() && active_pixel_shader_ &&
-          std::find(skip_shaders.begin(), skip_shaders.end(),
-                    active_pixel_shader_->ucode_data_hash()) != skip_shaders.end();
-      if (skip_shader ||
-          std::any_of(skip_ranges.begin(), skip_ranges.end(), [draw_index](const auto& range) {
-            return draw_index >= range.first && draw_index <= range.second;
-          })) {
-        draw_succeeded = true;
-      } else {
-        // Through WriteRegister, so the backend sees the fetch constant change.
-        const uint32_t null_fetch_register =
-            XE_GPU_REG_SHADER_CONSTANT_FETCH_00_0 + null_fetch.second * 6;
-        const uint32_t saved_fetch_word = register_file_->values[null_fetch_register];
-        if (draw_index == null_fetch.first) {
-          // A vertex type in a texture slot is invalid even with
-          // gpu_allow_invalid_fetch_constants, which binds the invalid type.
-          WriteRegister(null_fetch_register,
-                        (saved_fetch_word & ~uint32_t(3)) |
-                            uint32_t(xenos::FetchConstantType::kVertex));
-        }
-        // gpu_pixel_constant_fixups, also through WriteRegister.
-        struct ConstantFixup {
-          uint64_t shader_hash;
-          uint32_t register_index;
-          uint32_t from;
-          uint32_t to;
-        };
-        static const auto constant_fixups = [] {
-          std::vector<ConstantFixup> fixups;
-          const std::string list = REXCVAR_GET(gpu_pixel_constant_fixups);
-          for (size_t start = 0; start < list.size();) {
-            const size_t end = std::min(list.find(',', start), list.size());
-            const std::string entry = list.substr(start, end - start);
-            start = end + 1;
-            unsigned long long hash = 0;
-            uint32_t constant = 0, from = 0, to = 0;
-            char component = 0;
-            const char* components = "xyzw";
-            if (std::sscanf(entry.c_str(), "%llx:%u.%c:%x=%x", &hash, &constant, &component,
-                            &from, &to) != 5 ||
-                constant >= 256 || !component || !std::strchr(components, component)) {
-              REXGPU_ERROR("gpu_pixel_constant_fixups: ignoring \"{}\"", entry);
-              continue;
-            }
-            fixups.push_back({hash,
-                              XE_GPU_REG_SHADER_CONSTANT_256_X + constant * 4 +
-                                  uint32_t(std::strchr(components, component) - components),
-                              from, to});
-          }
-          return fixups;
-        }();
-        const ConstantFixup* constant_fixup = nullptr;
-        if (!constant_fixups.empty() && active_pixel_shader_) {
-          const uint64_t hash = active_pixel_shader_->ucode_data_hash();
-          for (const ConstantFixup& fixup : constant_fixups) {
-            if (fixup.shader_hash == hash &&
-                register_file_->values[fixup.register_index] == fixup.from) {
-              constant_fixup = &fixup;
-              static std::atomic_flag logged = ATOMIC_FLAG_INIT;
-              if (!logged.test_and_set(std::memory_order_relaxed)) {
-                REXGPU_INFO("gpu_pixel_constant_fixups: pixel shader {:016X} sees {:08X} for "
-                            "{:08X}",
-                            hash, fixup.to, fixup.from);
-              }
-              WriteRegister(fixup.register_index, fixup.to);
-              break;
-            }
-          }
-        }
+      if (__builtin_expect(!debug_draw_hooks_active_.load(std::memory_order_relaxed), 1)) {
         draw_succeeded = IssueDraw(vgt_draw_initiator.prim_type, vgt_draw_initiator.num_indices,
                                    is_indexed ? &index_buffer_info : nullptr, major_mode_explicit);
-        if (constant_fixup) {
-          WriteRegister(constant_fixup->register_index, constant_fixup->from);
+      } else {
+        static const bool debug_draw_hooks_cbs_registered = [] {
+          auto mark_dirty = [](std::string_view, std::string_view) {
+            debug_draw_hooks_dirty_.store(true, std::memory_order_release);
+            debug_draw_hooks_active_.store(true, std::memory_order_release);
+          };
+          rex::cvar::RegisterChangeCallback("fh1_debug_log_draws", mark_dirty);
+          rex::cvar::RegisterChangeCallback("gpu_skip_pixel_shaders", mark_dirty);
+          rex::cvar::RegisterChangeCallback("gpu_pixel_constant_fixups", mark_dirty);
+          rex::cvar::RegisterChangeCallback("fh1_debug_skip_draws", mark_dirty);
+          rex::cvar::RegisterChangeCallback("fh1_debug_null_fetch", mark_dirty);
+          return true;
+        }();
+        (void)debug_draw_hooks_cbs_registered;
+        static bool log_draws = false;
+        static std::vector<std::pair<uint32_t, uint32_t>> skip_ranges;
+        static std::pair<uint32_t, uint32_t> null_fetch{UINT32_MAX, 0};
+        static std::vector<uint64_t> skip_shaders;
+        static std::vector<ConstantFixup> constant_fixups;
+        if (debug_draw_hooks_dirty_.exchange(false, std::memory_order_acq_rel)) {
+          log_draws = REXCVAR_GET(fh1_debug_log_draws);
+          skip_ranges.clear();
+          {
+            const std::string list = REXCVAR_GET(fh1_debug_skip_draws);
+            for (size_t start = 0; start < list.size();) {
+              const size_t end = std::min(list.find(',', start), list.size());
+              uint32_t first, last;
+              if (std::sscanf(list.substr(start, end - start).c_str(), "%u-%u", &first, &last) == 2) {
+                skip_ranges.emplace_back(first, last);
+              }
+              start = end + 1;
+            }
+          }
+          {
+            uint32_t draw = UINT32_MAX, fetch = 0;
+            const std::string value = REXCVAR_GET(fh1_debug_null_fetch);
+            if (!value.empty() && (std::sscanf(value.c_str(), "%u:%u", &draw, &fetch) != 2 ||
+                                   fetch >= xenos::kTextureFetchConstantCount)) {
+              draw = UINT32_MAX;
+            }
+            null_fetch = {draw, fetch};
+          }
+          skip_shaders.clear();
+          {
+            const std::string list = REXCVAR_GET(gpu_skip_pixel_shaders);
+            for (size_t start = 0; start < list.size();) {
+              const size_t end = std::min(list.find(',', start), list.size());
+              const std::string item = list.substr(start, end - start);
+              if (!item.empty()) skip_shaders.push_back(std::strtoull(item.c_str(), nullptr, 16));
+              start = end + 1;
+            }
+          }
+          constant_fixups.clear();
+          {
+            const std::string list = REXCVAR_GET(gpu_pixel_constant_fixups);
+            for (size_t start = 0; start < list.size();) {
+              const size_t end = std::min(list.find(',', start), list.size());
+              const std::string entry = list.substr(start, end - start);
+              start = end + 1;
+              unsigned long long hash = 0;
+              uint32_t constant = 0, from = 0, to = 0;
+              char component = 0;
+              const char* components = "xyzw";
+              if (std::sscanf(entry.c_str(), "%llx:%u.%c:%x=%x", &hash, &constant, &component,
+                              &from, &to) != 5 ||
+                  constant >= 256 || !component || !std::strchr(components, component)) {
+                REXGPU_ERROR("gpu_pixel_constant_fixups: ignoring \"{}\"", entry);
+                continue;
+              }
+              constant_fixups.push_back({hash,
+                                         XE_GPU_REG_SHADER_CONSTANT_256_X + constant * 4 +
+                                             uint32_t(std::strchr(components, component) - components),
+                                         from, to});
+            }
+          }
+          const bool any_active = log_draws || !skip_ranges.empty() ||
+                                  null_fetch.first != UINT32_MAX || !skip_shaders.empty() ||
+                                  !constant_fixups.empty();
+          debug_draw_hooks_active_.store(any_active, std::memory_order_release);
+          if (debug_draw_hooks_dirty_.load(std::memory_order_acquire)) {
+            debug_draw_hooks_active_.store(true, std::memory_order_release);
+          }
         }
-        if (draw_index == null_fetch.first) {
-          WriteRegister(null_fetch_register, saved_fetch_word);
+        if (log_draws) {
+          const RegisterFile& regs = *register_file_;
+          std::string textures;
+          if (active_pixel_shader_ && active_pixel_shader_->is_ucode_analyzed()) {
+            for (const auto& binding : active_pixel_shader_->texture_bindings()) {
+              const auto fetch = regs.GetTextureFetch(binding.fetch_constant);
+              const uint32_t* words =
+                  &regs.values[XE_GPU_REG_SHADER_CONSTANT_FETCH_00_0 + binding.fetch_constant * 6];
+              textures += fmt::format(
+                  " t{}={:08X}:{}x{}:f{}:e{}:type{}:[{:08X} {:08X} {:08X} {:08X} {:08X} {:08X}]",
+                  binding.fetch_constant, fetch.base_address << 12, fetch.size_2d.width + 1,
+                  fetch.size_2d.height + 1, uint32_t(fetch.format), uint32_t(fetch.exp_adjust),
+                  uint32_t(fetch.type), words[0], words[1], words[2], words[3], words[4], words[5]);
+            }
+          }
+          REXGPU_INFO(
+              "FH1 debug draw {} mode={} prim={} indices={} vs={:016X} ps={:016X} color0={:08X} "
+              "surface={:08X} mask={:08X} blend0={:08X} depth={:08X} vte={:08X} "
+              "window_scissor={:08X}/{:08X} copy_dest={:08X} copy_info={:08X} copy_ctrl={:08X} "
+              "stencil={:08X}/{:08X} colorcontrol={:08X} depth_info={:08X}{}",
+              draw_index, regs[XE_GPU_REG_RB_MODECONTROL] & 7, uint32_t(vgt_draw_initiator.prim_type),
+              uint32_t(vgt_draw_initiator.num_indices),
+              active_vertex_shader_ ? active_vertex_shader_->ucode_data_hash() : 0,
+              active_pixel_shader_ ? active_pixel_shader_->ucode_data_hash() : 0,
+              regs[XE_GPU_REG_RB_COLOR_INFO], regs[XE_GPU_REG_RB_SURFACE_INFO],
+              regs[XE_GPU_REG_RB_COLOR_MASK], regs[XE_GPU_REG_RB_BLENDCONTROL0],
+              regs[XE_GPU_REG_RB_DEPTHCONTROL], regs[XE_GPU_REG_PA_CL_VTE_CNTL],
+              regs[XE_GPU_REG_PA_SC_WINDOW_SCISSOR_TL], regs[XE_GPU_REG_PA_SC_WINDOW_SCISSOR_BR],
+              regs[XE_GPU_REG_RB_COPY_DEST_BASE], regs[XE_GPU_REG_RB_COPY_DEST_INFO],
+              regs[XE_GPU_REG_RB_COPY_CONTROL], regs[XE_GPU_REG_RB_STENCILREFMASK],
+              regs[XE_GPU_REG_RB_STENCILREFMASK_BF], regs[XE_GPU_REG_RB_COLORCONTROL],
+              regs[XE_GPU_REG_RB_DEPTH_INFO], textures);
+        }
+        const bool skip_shader =
+            !skip_shaders.empty() && active_pixel_shader_ &&
+            std::find(skip_shaders.begin(), skip_shaders.end(),
+                      active_pixel_shader_->ucode_data_hash()) != skip_shaders.end();
+        if (skip_shader ||
+            std::any_of(skip_ranges.begin(), skip_ranges.end(), [draw_index](const auto& range) {
+              return draw_index >= range.first && draw_index <= range.second;
+            })) {
+          draw_succeeded = true;
+        } else {
+          // Through WriteRegister, so the backend sees the fetch constant change.
+          const uint32_t null_fetch_register =
+              XE_GPU_REG_SHADER_CONSTANT_FETCH_00_0 + null_fetch.second * 6;
+          const uint32_t saved_fetch_word =
+              draw_index == null_fetch.first ? register_file_->values[null_fetch_register] : 0;
+          if (draw_index == null_fetch.first) {
+            // A vertex type in a texture slot is invalid even with
+            // gpu_allow_invalid_fetch_constants, which binds the invalid type.
+            WriteRegister(null_fetch_register,
+                          (saved_fetch_word & ~uint32_t(3)) |
+                              uint32_t(xenos::FetchConstantType::kVertex));
+          }
+          const ConstantFixup* constant_fixup = nullptr;
+          if (!constant_fixups.empty() && active_pixel_shader_) {
+            const uint64_t hash = active_pixel_shader_->ucode_data_hash();
+            for (const ConstantFixup& fixup : constant_fixups) {
+              if (fixup.shader_hash == hash &&
+                  register_file_->values[fixup.register_index] == fixup.from) {
+                constant_fixup = &fixup;
+                static std::atomic_flag logged = ATOMIC_FLAG_INIT;
+                if (!logged.test_and_set(std::memory_order_relaxed)) {
+                  REXGPU_INFO("gpu_pixel_constant_fixups: pixel shader {:016X} sees {:08X} for "
+                              "{:08X}",
+                              hash, fixup.to, fixup.from);
+                }
+                WriteRegister(fixup.register_index, fixup.to);
+                break;
+              }
+            }
+          }
+          draw_succeeded = IssueDraw(vgt_draw_initiator.prim_type, vgt_draw_initiator.num_indices,
+                                     is_indexed ? &index_buffer_info : nullptr, major_mode_explicit);
+          if (constant_fixup) {
+            WriteRegister(constant_fixup->register_index, constant_fixup->from);
+          }
+          if (draw_index == null_fetch.first) {
+            WriteRegister(null_fetch_register, saved_fetch_word);
+          }
         }
       }
       if (!draw_succeeded) {
@@ -7329,6 +7929,16 @@ bool CommandProcessor::RecordIdentifiedShaderLoad(xenos::ShaderType shader_type,
   }
   RecordIdentifiedShaderPointer(shader_type, shader);
   return true;
+}
+
+void CommandProcessor::ExecuteRecordDrawWords(const uint32_t* draw_words,
+                                              int32_t tiling_override) {
+  DrawRecord record;
+  std::memcpy(&record, draw_words, sizeof(record));
+  if (tiling_override != kTilingPassNoOverride) {
+    record.tiling_pass = tiling_override;
+  }
+  ExecuteDrawRecord(record);
 }
 
 void CommandProcessor::ExecuteLoadShaderRecord(const uint32_t* words) {

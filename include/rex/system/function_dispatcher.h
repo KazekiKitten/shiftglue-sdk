@@ -76,6 +76,11 @@ class FunctionDispatcher : public IModuleRegistrar {
 
   // Shared thunk region size per module.
   static constexpr uint32_t kThunkReserveSize = 0x10000;  // 64KB
+  // renut-ultimate (game-code idea 56): round the checked range up to 4 KB so indirect calls check against an
+  // encodable AArch64 immediate (`cmp w, #N, lsl #12`) and the allocated table covers the whole checked range.
+  static constexpr uint32_t DispatchCheckSize(uint32_t code_size) {
+    return (code_size + kThunkReserveSize + 0xFFFu) & ~0xFFFu;
+  }
 
   // rexglue function table management (per-module table at IMAGE_BASE + IMAGE_SIZE)
   // Set is_entrypoint=true exactly once for the host-loaded entrypoint so

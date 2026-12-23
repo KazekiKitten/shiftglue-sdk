@@ -30,15 +30,20 @@ void StfsContainerFile::Destroy() {
 
 X_STATUS StfsContainerFile::ReadSync(std::span<uint8_t> buffer, size_t byte_offset,
                                      size_t* out_bytes_read) {
+  if (out_bytes_read) {
+    *out_bytes_read = 0;
+  }
   if (byte_offset >= entry_->size()) {
     return X_STATUS_END_OF_FILE;
+  }
+  if (buffer.empty()) {
+    return X_STATUS_SUCCESS;
   }
 
   size_t src_offset = 0;
   uint8_t* p = buffer.data();
   size_t remaining_length = std::min(buffer.size(), entry_->size() - byte_offset);
 
-  *out_bytes_read = 0;
   for (size_t i = 0; i < entry_->block_list().size(); i++) {
     auto& record = entry_->block_list()[i];
     if (src_offset + record.length <= byte_offset) {

@@ -219,10 +219,10 @@ void SeedBlock(BlockFps* block) {
   // The overlay computes its average from ticks[], not from fps_average: with the array at zero it shows
   // "inf". A freshly created block has it at zero, so if a rate has already been measured it is
   // filled in by hand. Beat corrects it with real times as soon as there are two presents.
-  if (g_last_fps != 0 && block->ticks[0] == 0) {
-    // By index, not by reference: the block is packed and ticks[] sits at an odd offset; taking the
-    // address of an element would give an unaligned pointer (-Waddress-of-packed-member).
-    const uint32_t per_frame = uint32_t(armGetSystemTickFreq() / g_last_fps);
+  // Port 633: seed ticks[] even before g_last_fps is measured (1 FPS fallback) so overlay never shows "inf".
+  if (block->ticks[0] == 0) {
+    const uint32_t rate = g_last_fps != 0 ? g_last_fps : 1u;
+    const uint32_t per_frame = uint32_t(armGetSystemTickFreq() / rate);
     for (unsigned i = 0; i < 10; ++i) {
       block->ticks[i] = per_frame;
     }
@@ -766,8 +766,16 @@ void Beat(uint32_t width, uint32_t height) {
 
   const uint64_t now = armGetSystemTick();
   if (g_tick_previous != 0) {
-    const uint64_t jump = now - g_tick_previous;
-    block->ticks[g_tick_pos] = uint32_t(jump > 0xFFFFFFFFull ? 0xFFFFFFFFull : jump);
+    const uint64_t raw_jump = now - g_tick_previous;
+    const uint32_t jump =
+        raw_jump == 0 ? 1u : uint32_t(raw_jump > 0xFFFFFFFFull ? 0xFFFFFFFFull : raw_jump);
+    block->ticks[g_tick_pos] = jump;
+    // Port 633: fill any remaining zero slots so the 10-frame average never divides by 0 ("inf").
+    for (unsigned i = 0; i < 10; ++i) {
+      if (block->ticks[i] == 0) {
+        block->ticks[i] = jump;
+      }
+    }
     g_tick_pos = (g_tick_pos + 1) % 10;
     ++g_frames;
     block->frame_number = g_frames;

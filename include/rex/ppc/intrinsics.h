@@ -550,21 +550,46 @@ inline simde__m128i simde_mm_vsl(simde__m128i a, simde__m128i b) {
 // A denormal input is a signed zero to the hardware (non-Java mode), and a
 // NaN result is quiet. The flush is explicit because DAZ only makes the
 // compare treat a denormal as zero while its bits stay in the operand.
-inline simde__m128 simde_mm_vflushfp(simde__m128 x) {
+#if defined(__GNUC__) || defined(__clang__)
+#define REX_INTRIN_ALWAYS_INLINE __attribute__((always_inline)) inline
+#else
+#define REX_INTRIN_ALWAYS_INLINE inline
+#endif
+
+REX_INTRIN_ALWAYS_INLINE simde__m128 simde_mm_vflushfp(simde__m128 x) {
+#if defined(__aarch64__) || defined(_M_ARM64)
+  const float32x4_t vx = simde__m128_to_neon_f32(x);
+  const uint32x4_t bits = vreinterpretq_u32_f32(vx);
+  const uint32x4_t tiny = vcaltq_f32(vx, vreinterpretq_f32_u32(vdupq_n_u32(0x00800000u)));
+  return simde__m128_from_neon_f32(vreinterpretq_f32_u32(vbicq_u32(bits, vshrq_n_u32(tiny, 1))));
+#else
   simde__m128i bits = simde_mm_castps_si128(x);
   simde__m128i exponent = simde_mm_and_si128(bits, simde_mm_set1_epi32(0x7F800000));
   simde__m128i denormal = simde_mm_cmpeq_epi32(exponent, simde_mm_setzero_si128());
   simde__m128i sign = simde_mm_and_si128(bits, simde_mm_set1_epi32(int(0x80000000)));
   return simde_mm_castsi128_ps(simde_mm_blendv_epi8(bits, sign, denormal));
+#endif
 }
 
-inline simde__m128 simde_mm_vquietnan(simde__m128 x) {
+REX_INTRIN_ALWAYS_INLINE simde__m128 simde_mm_vquietnan(simde__m128 x) {
   simde__m128 nan = simde_mm_cmpunord_ps(x, x);
   simde__m128 quiet = simde_mm_or_ps(x, simde_mm_castsi128_ps(simde_mm_set1_epi32(0x00400000)));
   return simde_mm_blendv_ps(x, quiet, nan);
 }
 
-inline simde__m128 simde_mm_vmaxfp(simde__m128 a, simde__m128 b) {
+REX_INTRIN_ALWAYS_INLINE simde__m128 simde_mm_vmaxfp(simde__m128 a, simde__m128 b) {
+#if defined(__aarch64__) || defined(_M_ARM64)
+  // ARMv8 FMAX matches AltiVec vmaxfp for +/-0 (+0 wins) and NaN propagation
+  // (NaN operand wins, quieted); explicit denormal flush preserves signed zero.
+  const float32x4_t va = simde__m128_to_neon_f32(a);
+  const float32x4_t vb = simde__m128_to_neon_f32(b);
+  const float32x4_t min_norm = vreinterpretq_f32_u32(vdupq_n_u32(0x00800000u));
+  const float32x4_t fa = vreinterpretq_f32_u32(
+      vbicq_u32(vreinterpretq_u32_f32(va), vshrq_n_u32(vcaltq_f32(va, min_norm), 1)));
+  const float32x4_t fb = vreinterpretq_f32_u32(
+      vbicq_u32(vreinterpretq_u32_f32(vb), vshrq_n_u32(vcaltq_f32(vb, min_norm), 1)));
+  return simde__m128_from_neon_f32(vmaxq_f32(fa, fb));
+#else
   a = simde_mm_vflushfp(a);
   b = simde_mm_vflushfp(b);
   simde__m128 r = simde_mm_max_ps(a, b);
@@ -574,9 +599,20 @@ inline simde__m128 simde_mm_vmaxfp(simde__m128 a, simde__m128 b) {
   r = simde_mm_blendv_ps(r, b, simde_mm_cmpunord_ps(b, b));
   r = simde_mm_blendv_ps(r, a, simde_mm_cmpunord_ps(a, a));
   return simde_mm_vquietnan(r);
+#endif
 }
 
-inline simde__m128 simde_mm_vminfp(simde__m128 a, simde__m128 b) {
+REX_INTRIN_ALWAYS_INLINE simde__m128 simde_mm_vminfp(simde__m128 a, simde__m128 b) {
+#if defined(__aarch64__) || defined(_M_ARM64)
+  const float32x4_t va = simde__m128_to_neon_f32(a);
+  const float32x4_t vb = simde__m128_to_neon_f32(b);
+  const float32x4_t min_norm = vreinterpretq_f32_u32(vdupq_n_u32(0x00800000u));
+  const float32x4_t fa = vreinterpretq_f32_u32(
+      vbicq_u32(vreinterpretq_u32_f32(va), vshrq_n_u32(vcaltq_f32(va, min_norm), 1)));
+  const float32x4_t fb = vreinterpretq_f32_u32(
+      vbicq_u32(vreinterpretq_u32_f32(vb), vshrq_n_u32(vcaltq_f32(vb, min_norm), 1)));
+  return simde__m128_from_neon_f32(vminq_f32(fa, fb));
+#else
   a = simde_mm_vflushfp(a);
   b = simde_mm_vflushfp(b);
   simde__m128 r = simde_mm_min_ps(a, b);
@@ -584,7 +620,9 @@ inline simde__m128 simde_mm_vminfp(simde__m128 a, simde__m128 b) {
   r = simde_mm_blendv_ps(r, b, simde_mm_cmpunord_ps(b, b));
   r = simde_mm_blendv_ps(r, a, simde_mm_cmpunord_ps(a, a));
   return simde_mm_vquietnan(r);
+#endif
 }
+#undef REX_INTRIN_ALWAYS_INLINE
 
 // Vector Shift Left by Octet - shift entire vector left by bytes in bits [121:124] of vB
 // In PPC big-endian byte 15 is at LSB position, which in x86 LE is at index 0
@@ -603,6 +641,10 @@ inline simde__m128i simde_mm_vslo(simde__m128i a, simde__m128i b) {
   memset(dst, 0, sizeof(dst));
   memcpy(dst + shift_bytes, src, 16 - shift_bytes);
   return simde_mm_load_si128((simde__m128i*)dst);
+#elif (defined(__aarch64__) || defined(_M_ARM64)) && !defined(REX_VSLO_MEMCPY)
+  // Port 672 (renut-ultimate, exact): one NEON tbl lookup instead of stack store + variable-length memcpy + load.
+  const simde__m128i iota = simde_mm_setr_epi8(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15);
+  return simde_mm_shuffle_epi8(a, simde_mm_sub_epi8(iota, simde_mm_set1_epi8(int8_t(shift_bytes))));
 #elif defined(__aarch64__) || defined(_M_ARM64)
   // ARM64 NEON implementation using memory for conversion
   uint8_t src[16];
@@ -634,6 +676,12 @@ inline simde__m128i simde_mm_vsro(simde__m128i a, simde__m128i b) {
   memset(dst, 0, sizeof(dst));
   memcpy(dst, src + shift_bytes, 16 - shift_bytes);
   return simde_mm_load_si128((simde__m128i*)dst);
+#elif (defined(__aarch64__) || defined(_M_ARM64)) && !defined(REX_VSLO_MEMCPY)
+  // Port 672 (renut-ultimate, exact): one NEON tbl lookup instead of stack store + variable-length memcpy + load.
+  const simde__m128i iota = simde_mm_setr_epi8(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15);
+  simde__m128i idx = simde_mm_add_epi8(iota, simde_mm_set1_epi8(int8_t(shift_bytes)));
+  idx = simde_mm_or_si128(idx, simde_mm_cmpgt_epi8(idx, simde_mm_set1_epi8(15)));
+  return simde_mm_shuffle_epi8(a, idx);
 #elif defined(__aarch64__) || defined(_M_ARM64)
   // ARM64 NEON implementation using memory for conversion
   uint8_t src[16];

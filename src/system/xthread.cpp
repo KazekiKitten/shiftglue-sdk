@@ -403,7 +403,7 @@ XThread* XThread::GetCurrentThread() {
   return thread;
 }
 
-void XThread::CheckTitleTermination() {
+void XThread::CheckTitleTerminationSlow() {
   XThread* self = GetBoundCurrentXThread();
   if (self && self->is_guest_thread() && self->is_running() &&
       self->kernel_state()->is_terminating_title()) {
@@ -613,8 +613,8 @@ struct GuestEntryRule {
   uint32_t address = 0;
   int priority = -2;       // -2: shared switch_guest_priority
   bool widen_all = false;
-  uint32_t core_mask = 0;  // 0: unchanged; non-zero: app-core mask (0x1..0x7) via :mask<hex>
-  int preferred_core = -1; // -1: auto lowest bit of core_mask; 0..2 via :pref<core>
+  uint32_t core_mask = 0;  // 0: unchanged; non-zero: core mask (0x1..0xF) via :mask<hex>
+  int preferred_core = -1; // -1: auto lowest bit of effective mask; 0..3 via :pref<core>
 };
 
 const GuestEntryRule* FindGuestEntryRule(uint32_t entry) {
@@ -644,11 +644,11 @@ const GuestEntryRule* FindGuestEntryRule(uint32_t entry) {
           } else if (tok.starts_with("mask") && tok.size() > 4) {
             const std::string ms(tok.substr(4));
             const unsigned long m = std::strtoul(ms.c_str(), nullptr, 16);
-            if (m & 0x7u) rule.core_mask = uint32_t(m & 0x7u);
+            if (m & 0xFu) rule.core_mask = uint32_t(m & 0xFu);
           } else if (tok.starts_with("pref") && tok.size() > 4) {
             const std::string ps(tok.substr(4));
             const long p = std::strtol(ps.c_str(), nullptr, 10);
-            if (p >= 0 && p <= 2) rule.preferred_core = int(p);
+            if (p >= 0 && p <= 3) rule.preferred_core = int(p);  // 3: with :all or :mask containing bit 3
           } else if (!tok.empty()) {
             const std::string ps(tok);
             const long own = std::strtol(ps.c_str(), nullptr, 16);
@@ -888,8 +888,12 @@ X_STATUS XThread::Create() {
       if (guest_rule->widen_all) {
         widened_explicit = RexSwitchWidenCurrentThreadToAllCores();
         if (widened_explicit) {
-          REXSYS_INFO("guest thread {:08X}: Horizon priority 0x{:X}, cores 0x{:X} (switch_guest_priority_entries :all)",
-                      uint32_t(creation_params_.start_address), raised, RexSwitchProcessCoreMask());
+          int pref = guest_rule->preferred_core;
+          bool pref_ok = pref >= 0 && pref <= 3 && (RexSwitchProcessCoreMask() & (1u << pref)) != 0;
+          if (pref_ok) RexSwitchSetCurrentThreadCore(pref);
+          REXSYS_INFO("guest thread {:08X}: Horizon priority 0x{:X}, cores 0x{:X}{} (switch_guest_priority_entries :all)",
+                      uint32_t(creation_params_.start_address), raised, RexSwitchProcessCoreMask(),
+                      pref_ok ? fmt::format(", preferred core {}", pref) : std::string());
         } else if (RexSwitchSystemCore() < 0) {
           REXSYS_INFO("guest thread {:08X}: Horizon priority 0x{:X} (:all skipped; 3-core mode)",
                       uint32_t(creation_params_.start_address), raised);
@@ -900,15 +904,24 @@ X_STATUS XThread::Create() {
                       uint32_t(creation_params_.start_address), raised, limit);
         }
       } else if (guest_rule->core_mask != 0) {
-        int pref = guest_rule->preferred_core;
-        if (pref < 0 || !(guest_rule->core_mask & (1u << pref))) {
-          pref = __builtin_ctz(guest_rule->core_mask);
+        uint32_t eff_mask = guest_rule->core_mask & RexSwitchProcessCoreMask();
+        const int sys = RexSwitchSystemCore();
+        if (sys >= 0 && (eff_mask & (1u << sys)) != 0) {
+          const int mixer = RexSwitchSystemCoreMixerPriority();
+          const int limit = mixer >= 0 ? (mixer > 0x2D ? mixer : 0x2D) : 0x2D;
+          if (raised <= limit) {
+            eff_mask &= ~(1u << sys);
+          }
         }
-        custom_mask_applied = RexSwitchSetCurrentThreadMask(pref, guest_rule->core_mask);
-        REXSYS_INFO("guest thread {:08X}: Horizon priority 0x{:X}, preferred core {}, mask 0x{:X} ({})",
-                    uint32_t(creation_params_.start_address), raised, pref, guest_rule->core_mask,
+        int pref = guest_rule->preferred_core;
+        if (eff_mask != 0 && (pref < 0 || !(eff_mask & (1u << pref)))) {
+          pref = __builtin_ctz(eff_mask);
+        }
+        custom_mask_applied = eff_mask != 0 && RexSwitchSetCurrentThreadExplicitMask(pref, eff_mask);
+        REXSYS_INFO("guest thread {:08X}: Horizon priority 0x{:X}, preferred core {}, mask 0x{:X} (req 0x{:X}, {})",
+                    uint32_t(creation_params_.start_address), raised, pref, eff_mask, guest_rule->core_mask,
                     custom_mask_applied ? "applied" : "refused");
-      } else if (guest_rule->preferred_core >= 0) {
+      } else if (guest_rule->preferred_core >= 0 && guest_rule->preferred_core <= 2) {
         RexSwitchSetCurrentThreadCore(guest_rule->preferred_core);
         REXSYS_INFO("guest thread {:08X}: Horizon priority 0x{:X}, preferred core {} (switch_guest_priority_entries)",
                     uint32_t(creation_params_.start_address), raised, guest_rule->preferred_core);
@@ -1329,12 +1342,17 @@ void XThread::EnqueueApc(uint32_t normal_routine, uint32_t normal_context, uint3
 
 void XThread::DeliverAPCs() {
   auto mem = memory();
-  auto* ctx = thread_state_->context();
   auto kthread = guest_object<X_KTHREAD>();
+  auto& user_apc_queue = kthread->apc_lists[1];
+  // Lock-free empty fast path (Blur #171): avoids acquiring the guest APC spinlock
+  // and touching PCR IRQL twice on >99.9% of alertable waits when no APC is queued.
+  if (user_apc_queue.empty(mem)) {
+    return;
+  }
+  auto* ctx = thread_state_->context();
   auto* dispatcher = kernel_state_->function_dispatcher();
 
   auto old_irql = kernel::xboxkrnl::xeKeKfAcquireSpinLock(ctx, &kthread->apc_lock);
-  auto& user_apc_queue = kthread->apc_lists[1];
 
   while (!user_apc_queue.empty(mem) && kthread->apc_disable_count == 0) {
     PERF_counter_inc(kApcQueueDepth);

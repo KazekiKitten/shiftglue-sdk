@@ -102,6 +102,14 @@ REXCVAR_DEFINE_BOOL(thread_event_address_wait, true, "Threading",
                     "directly, a manual-reset Set every blocked thread (the 360's semantics). false = the condition "
                     "variable, as before")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+REXCVAR_DEFINE_INT32(thread_condition_lock_spin, 8, "Threading",
+                     "Port 674 (renut-ultimate): bounded CPU-yield spin before blocking on a condition mutex (0 = off; 8 tuned for saturated 4-core Switch)")
+    .range(0, 1024)
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+REXCVAR_DEFINE_BOOL(thread_suspend_tokens, true, "Threading",
+                    "Port 727 (renut-ultimate): on Switch only post suspend_sem_ when self-suspended and only call "
+                    "RexSwitchResumeThread when paused via svcSetThreadActivity")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 REXCVAR_DEFINE_BOOL(thread_signal_skip_idle, true, "Threading",
                     "Setting an event or releasing a semaphore that no thread is blocked on does not call the "
                     "condition variable's notify (on Horizon always a syscall, svcSignalProcessWideKey, even with "
@@ -427,6 +435,25 @@ struct WakePoint {
   }
 };
 
+// Port 674 (renut-ultimate): bounded spin with CPU yield before blocking in pthread_mutex_lock.
+[[gnu::always_inline]] inline void LockConditionMutex(std::unique_lock<std::mutex>& lock) {
+  if (lock.try_lock()) [[likely]] {
+    return;
+  }
+  static const int32_t tries = REXCVAR_GET(thread_condition_lock_spin);
+  for (int32_t i = 0; i < tries; ++i) {
+#if defined(__aarch64__)
+    __asm__ __volatile__("yield");
+#elif defined(__x86_64__)
+    __builtin_ia32_pause();
+#endif
+    if (lock.try_lock()) {
+      return;
+    }
+  }
+  lock.lock();
+}
+
 class PosixConditionBase {
  public:
   PosixConditionBase() {
@@ -497,7 +524,7 @@ class PosixConditionBase {
                               : std::chrono::steady_clock::now() + timeout;
     std::unique_lock<std::mutex> lock(mutex_, std::defer_lock);
     if (timeout == std::chrono::milliseconds::max()) {
-      lock.lock();
+      LockConditionMutex(lock);
     } else {
       while (!lock.try_lock()) {
         const auto now = std::chrono::steady_clock::now();
@@ -787,7 +814,8 @@ class PosixCondition<Event> : public PosixConditionBase {
     if (AddressWaitOn()) {
       int32_t wake;
       {
-        auto lock = std::unique_lock<std::mutex>(mutex_);
+        std::unique_lock<std::mutex> lock(mutex_, std::defer_lock);
+        LockConditionMutex(lock);
         wake = address_.SetLocked(manual_reset_, signal_);
       }
       if (wake) {
@@ -801,7 +829,8 @@ class PosixCondition<Event> : public PosixConditionBase {
 #endif
     uint32_t waiters;
     {
-      auto lock = std::unique_lock<std::mutex>(mutex_);
+      std::unique_lock<std::mutex> lock(mutex_, std::defer_lock);
+      LockConditionMutex(lock);
       signal_ = true;
       waiters = cond_waiters_;
     }
@@ -813,7 +842,8 @@ class PosixCondition<Event> : public PosixConditionBase {
   }
 
   void Reset() {
-    auto lock = std::unique_lock<std::mutex>(mutex_);
+    std::unique_lock<std::mutex> lock(mutex_, std::defer_lock);
+    LockConditionMutex(lock);
     signal_ = false;
   }
 
@@ -828,7 +858,7 @@ class PosixCondition<Event> : public PosixConditionBase {
                                    : std::chrono::steady_clock::now() + timeout;
     std::unique_lock<std::mutex> lock(mutex_, std::defer_lock);
     if (infinite) {
-      lock.lock();
+      LockConditionMutex(lock);
     } else {
       while (!lock.try_lock()) {
         const auto now = std::chrono::steady_clock::now();
@@ -912,7 +942,8 @@ class PosixCondition<Semaphore> : public PosixConditionBase {
   bool Signal() override { return Release(1, nullptr); }
 
   bool Release(uint32_t release_count, int* out_previous_count) {
-    auto lock = std::unique_lock<std::mutex>(mutex_);
+    std::unique_lock<std::mutex> lock(mutex_, std::defer_lock);
+    LockConditionMutex(lock);
     if (release_count > maximum_count_ - count_) {
       return false;
     }
@@ -1004,7 +1035,8 @@ class PosixCondition<Mutant> : public PosixConditionBase {
     if (owner_.load(std::memory_order_relaxed) == std::this_thread::get_id() && count_ > 0) {
       bool released = false;
       {
-        auto lock = std::unique_lock<std::mutex>(mutex_);
+        std::unique_lock<std::mutex> lock(mutex_, std::defer_lock);
+        LockConditionMutex(lock);
         --count_;
         // Free to be acquired by another thread
         released = count_ == 0;
@@ -1827,16 +1859,22 @@ class PosixCondition<Thread> : public PosixConditionBase {
     if (suspend_count_ == 0 && state_ == State::kSuspended) {
       state_ = State::kRunning;
 #if defined(__SWITCH__)
+      static const bool tokens = REXCVAR_GET(thread_suspend_tokens);
       // Counterpart of RexSwitchPauseThread in Suspend(). The semaphore below
       // wakes a thread that suspended itself from WaitSuspended(); this call
-      // resumes a thread that was paused from outside. Both are needed,
-      // because they are two different suspension paths.
-      if (!pthread_equal(thread_, pthread_self()) && !HandleGone()) {
+      // resumes a thread that was paused from outside.
+      if ((!tokens || svc_paused_) && !pthread_equal(thread_, pthread_self()) && !HandleGone()) {
         RexSwitchResumeThread(thread_);
       }
-#endif
+      svc_paused_ = false;
+      if (!tokens || token_owed_) {
+        token_owed_ = false;
+        sem_post(suspend_sem_ptr());
+      }
+#else
       // Async-signal-safe wakeup for WaitSuspended() from signal handler path.
       sem_post(suspend_sem_ptr());
+#endif
     }
     state_signal_.notify_all();
     return true;
@@ -1855,6 +1893,11 @@ class PosixCondition<Thread> : public PosixConditionBase {
       }
       state_ = State::kSuspended;
       ++suspend_count_;
+#if defined(__SWITCH__)
+      if (is_current_thread) {
+        token_owed_ = true;
+      }
+#endif
     }
 
     if (is_current_thread) {
@@ -1872,7 +1915,14 @@ class PosixCondition<Thread> : public PosixConditionBase {
     // as random corruption.
     //
     // svcSetThreadActivity is the system's real mechanism.
-    return !HandleGone() && RexSwitchPauseThread(thread_) == 0;
+    if (HandleGone() || RexSwitchPauseThread(thread_) != 0) {
+      return false;
+    }
+    {
+      std::unique_lock<std::mutex> lock(state_mutex_);
+      svc_paused_ = true;
+    }
+    return true;
 #else
     int result = pthread_kill(thread_, GetSystemSignal(SignalType::kThreadSuspend));
     return result == 0;
@@ -1968,6 +2018,10 @@ class PosixCondition<Thread> : public PosixConditionBase {
   int exit_code_;
   State state_;             // Protected by state_mutex_
   uint32_t suspend_count_;  // Protected by state_mutex_
+#if defined(__SWITCH__)
+  bool token_owed_ = false;  // Port 727: self-suspension waits on suspend_sem_
+  bool svc_paused_ = false;  // Port 727: paused externally via svcSetThreadActivity
+#endif
 #if defined(__APPLE__)
   sem_t* suspend_sem_ = SEM_FAILED;
   sem_t* suspend_sem_ptr() { return suspend_sem_; }
@@ -2109,6 +2163,7 @@ class PosixConditionHandle : public T, public PosixWaitHandle {
 
   PosixCondition<T>& condition() override { return handle_; }
   void* native_handle() const override { return handle_.native_handle(); }
+  void* posix_wait_handle() override { return static_cast<PosixWaitHandle*>(this); }
 
  protected:
   PosixCondition<T> handle_;
@@ -2133,8 +2188,12 @@ PosixConditionHandle<Event>::PosixConditionHandle(bool manual_reset, bool initia
 template <>
 PosixConditionHandle<Thread>::PosixConditionHandle(pthread_t thread) : handle_(thread) {}
 
+inline PosixWaitHandle* AsPosixWaitHandle(WaitHandle* handle) {
+  return handle ? static_cast<PosixWaitHandle*>(handle->posix_wait_handle()) : nullptr;
+}
+
 WaitResult Wait(WaitHandle* wait_handle, bool is_alertable, std::chrono::milliseconds timeout) {
-  auto posix_wait_handle = dynamic_cast<PosixWaitHandle*>(wait_handle);
+  auto posix_wait_handle = AsPosixWaitHandle(wait_handle);
   if (posix_wait_handle == nullptr) {
     return WaitResult::kFailed;
   }
@@ -2170,8 +2229,8 @@ WaitResult Wait(WaitHandle* wait_handle, bool is_alertable, std::chrono::millise
 WaitResult SignalAndWait(WaitHandle* wait_handle_to_signal, WaitHandle* wait_handle_to_wait_on,
                          bool is_alertable, std::chrono::milliseconds timeout) {
   auto result = WaitResult::kFailed;
-  auto posix_wait_handle_to_signal = dynamic_cast<PosixWaitHandle*>(wait_handle_to_signal);
-  auto posix_wait_handle_to_wait_on = dynamic_cast<PosixWaitHandle*>(wait_handle_to_wait_on);
+  auto posix_wait_handle_to_signal = AsPosixWaitHandle(wait_handle_to_signal);
+  auto posix_wait_handle_to_wait_on = AsPosixWaitHandle(wait_handle_to_wait_on);
   if (posix_wait_handle_to_signal == nullptr || posix_wait_handle_to_wait_on == nullptr) {
     return WaitResult::kFailed;
   }
@@ -2208,7 +2267,7 @@ std::pair<WaitResult, size_t> WaitMultiple(WaitHandle* wait_handles[], size_t wa
   std::vector<PosixConditionBase*> conditions;
   conditions.reserve(wait_handle_count);
   for (size_t i = 0u; i < wait_handle_count; ++i) {
-    auto handle = dynamic_cast<PosixWaitHandle*>(wait_handles[i]);
+    auto handle = AsPosixWaitHandle(wait_handles[i]);
     if (handle == nullptr) {
       return std::make_pair(WaitResult::kFailed, 0);
     }
@@ -2447,7 +2506,7 @@ void* PosixCondition<Thread>::ThreadStartRoutine(void* parameter) {
   assert_not_null(start_data);
   assert_not_null(start_data->thread_obj);
 
-  auto thread = dynamic_cast<PosixThread*>(start_data->thread_obj);
+  auto thread = static_cast<PosixThread*>(start_data->thread_obj);
   auto start_routine = std::move(start_data->start_routine);
   auto create_suspended = start_data->create_suspended;
   delete start_data;

@@ -239,7 +239,7 @@ u32 NtProtectVirtualMemory_entry(mapped_u32 base_addr_ptr, mapped_u32 region_siz
   *region_size_ptr = adjusted_size;
 
   if (old_protect) {
-    *old_protect = tmp_old_protect;
+    *old_protect = ToXdkProtectFlags(tmp_old_protect);
   }
 
   return X_STATUS_SUCCESS;
@@ -423,6 +423,9 @@ void MmFreePhysicalMemory_entry(u32 type, u32 base_address) {
 
 u32 MmQueryAddressProtect_entry(u32 base_address) {
   auto heap = REX_KERNEL_MEMORY()->LookupHeap(base_address);
+  if (!heap) {
+    return 0;
+  }
   uint32_t access;
   if (!heap->QueryProtect(base_address, &access)) {
     access = 0;

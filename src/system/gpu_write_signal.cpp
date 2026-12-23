@@ -31,8 +31,9 @@ std::condition_variable g_condition;
 uint32_t GpuWriteSequence() { return g_sequence.load(std::memory_order_acquire); }
 
 void SignalGpuWrite() {
-  g_sequence.fetch_add(1, std::memory_order_seq_cst);
-  if (g_waiters.load(std::memory_order_seq_cst) != 0) {
+  g_sequence.fetch_add(1, std::memory_order_release);
+  std::atomic_thread_fence(std::memory_order_seq_cst);
+  if (g_waiters.load(std::memory_order_relaxed) != 0) [[unlikely]] {
 #if REX_PLATFORM_SWITCH
     static_assert(sizeof(std::atomic<uint32_t>) == sizeof(uint32_t));
     RexSwitchWakeAddress(reinterpret_cast<volatile uint32_t*>(&g_sequence), -1);

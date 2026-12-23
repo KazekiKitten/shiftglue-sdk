@@ -20,6 +20,9 @@ REXCVAR_DEFINE_BOOL(allow_game_relative_writes, false, "Filesystem",
                     "Not useful to non-developers. Allows code to write to paths "
                     "relative to game://. Used for "
                     "generating test data to compare with original hardware.");
+REXCVAR_DEFINE_BOOL(vfs_longest_match, true, "Filesystem",
+                    "Port 726 (renut-ultimate): match longest symlink/device mount at a component boundary")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 
 namespace rex::filesystem {
 
@@ -90,10 +93,42 @@ bool VirtualFileSystem::UnregisterSymbolicLink(const std::string_view path) {
   return true;
 }
 
+namespace {
+bool MountNameMatches(std::string_view path, std::string_view name, bool components) {
+  if (!rex::string::utf8_starts_with_case(path, name)) {
+    return false;
+  }
+  if (!components || name.empty() || path.size() == name.size()) {
+    return true;
+  }
+  const char last = name.back();
+  return last == '\\' || last == ':' || path[name.size()] == '\\';
+}
+template <typename It, typename Name>
+It FindMountName(It first, It last, std::string_view path, Name name) {
+  static const bool longest = REXCVAR_GET(vfs_longest_match);
+  It best = last;
+  size_t best_size = 0;
+  for (It it = first; it != last; ++it) {
+    const std::string_view candidate = name(*it);
+    if (!MountNameMatches(path, candidate, longest)) {
+      continue;
+    }
+    if (!longest) {
+      return it;
+    }
+    if (best == last || candidate.size() > best_size) {
+      best = it;
+      best_size = candidate.size();
+    }
+  }
+  return best;
+}
+}  // namespace
+
 bool VirtualFileSystem::FindSymbolicLink(const std::string_view path, std::string& target) {
-  auto it = std::find_if(symlinks_.cbegin(), symlinks_.cend(), [&](const auto& s) {
-    return rex::string::utf8_starts_with_case(path, s.first);
-  });
+  auto it = FindMountName(symlinks_.cbegin(), symlinks_.cend(), path,
+                          [](const auto& s) -> std::string_view { return s.first; });
   if (it == symlinks_.cend()) {
     return false;
   }
@@ -105,9 +140,8 @@ bool VirtualFileSystem::ResolveSymbolicLink(const std::string_view path, std::st
   result = path;
   bool was_resolved = false;
   while (true) {
-    auto it = std::find_if(symlinks_.cbegin(), symlinks_.cend(), [&](const auto& s) {
-      return rex::string::utf8_starts_with_case(result, s.first);
-    });
+    auto it = FindMountName(symlinks_.cbegin(), symlinks_.cend(), result,
+                            [](const auto& s) -> std::string_view { return s.first; });
     if (it == symlinks_.cend()) {
       break;
     }
@@ -134,9 +168,8 @@ Entry* VirtualFileSystem::ResolvePath(const std::string_view path) {
   }
 
   // Find the device.
-  auto it = std::find_if(devices_.cbegin(), devices_.cend(), [&](const auto& d) {
-    return rex::string::utf8_starts_with_case(normalized_path, d->mount_path());
-  });
+  auto it = FindMountName(devices_.cbegin(), devices_.cend(), normalized_path,
+                          [](const auto& d) -> std::string_view { return d->mount_path(); });
   if (it == devices_.cend()) {
     // A bare file name names no device: titles probe names their data lists
     // but the disc never shipped (FH1's AMB_Festival.fsb), and fail the same

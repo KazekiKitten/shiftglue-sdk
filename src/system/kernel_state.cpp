@@ -1032,6 +1032,7 @@ void KernelState::TerminateTitle() {
   // Guest threads poll this flag in the kernel wait primitives
   // (XThread::CheckTitleTermination) and self-exit.
   terminating_title_.store(true, std::memory_order_release);
+  XThread::SetTitleTerminatingFast(true);
 
   // Retained so a thread that wakes and exits below can't be freed mid-drain.
   std::vector<object_ref<XThread>> target_threads;
@@ -1073,6 +1074,7 @@ void KernelState::TerminateTitle() {
   // aren't leaked; reset the flag for relaunch.
   target_threads.clear();
   terminating_title_.store(false, std::memory_order_release);
+  XThread::SetTitleTerminatingFast(false);
 
   // Self-terminate if called from a guest thread (e.g. XamLoaderTerminateTitle).
   if (XThread::IsInThread()) {

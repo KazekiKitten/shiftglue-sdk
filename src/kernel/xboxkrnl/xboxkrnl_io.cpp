@@ -501,6 +501,13 @@ u32 NtWriteFile_entry(u32 file_handle, u32 event_handle, u32 apc_routine, mapped
       // Synchronous request.
       result = file->Write(buffer.guest_address(), buffer_length,
                            byte_offset, &bytes_written, apc_context.guest_address());
+      if (XSUCCEEDED(result) && bytes_written > 0) {
+        const uint64_t written_end =
+            byte_offset_ptr ? (byte_offset + bytes_written) : file->position();
+        if (auto* entry = file->entry(); entry && written_end > entry->size()) {
+          entry->update();
+        }
+      }
 
       if (io_status_block) {
         io_status_block->status = result;
@@ -600,10 +607,10 @@ u32 NtRemoveIoCompletion_entry(u32 handle, mapped_u32 key_context, mapped_u32 ap
 
   auto port = REX_KERNEL_OBJECTS()->LookupObject<XIOCompletion>(handle);
   if (!port) {
-    status = X_STATUS_INVALID_HANDLE;
+    return X_STATUS_INVALID_HANDLE;
   }
 
-  uint64_t timeout_ticks = timeout ? static_cast<uint32_t>(*timeout)
+  uint64_t timeout_ticks = timeout ? static_cast<uint64_t>(*timeout)
                                    : static_cast<uint64_t>(std::numeric_limits<int64_t>::min());
   XIOCompletion::IONotification notification;
   if (port->WaitForNotification(timeout_ticks, &notification)) {

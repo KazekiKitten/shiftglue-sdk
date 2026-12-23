@@ -14,7 +14,7 @@ add_library(rexaudio OBJECT
 )
 add_library(rex::audio ALIAS rexaudio)
 if(REXGLUE_PLATFORM_SWITCH)
-    # libnx audout backend; the host music player has no SDL stream there (FH1-nx: a stub).
+    # libnx audout backend; the host music player (host_music_switch.cpp) mixes its ring into SwitchAudioSystem.
     target_sources(rexaudio PRIVATE switch/switch_audio_system.cpp host_music_switch.cpp)
 else()
     # SDL backend

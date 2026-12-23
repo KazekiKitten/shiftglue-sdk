@@ -58,6 +58,7 @@ struct CommandProcessor::D3dListCompiler {
     uint32_t draws = 0;
     bool compiled = false;
     bool uncompilable = false;
+    bool depth1_rejected = false;
     // Attempt 2, page watch: the list's pages and their generations when it
     // was last validated (compiled or checked). While they hold, no guest
     // write reached the list, so neither its structure nor its values moved.
@@ -81,10 +82,14 @@ struct CommandProcessor::D3dListCompiler {
     // CRC32C content-hash validation (gpu_d3d_list_watch = 2): memory-safe
     // full-buffer validation with zero page faults, compatible with gpu_record_thread.
     uint64_t content_hash = 0;
+    uint32_t mid_payload_word = 0;
     bool has_content_hash = false;
     bool hash_clean = false;
     uint32_t last_clean_swap = UINT32_MAX;
     uint32_t last_clean_mem_epoch = 0;
+    PageBucketRange page_bucket_range{};
+    uint64_t last_clean_bucket_sum = 0;
+    bool last_clean_was_crc = false;
     uint32_t stable_runs = 0;
     bool has_phase_hashes = false;
     uint64_t phase_hashes[8] = {};
@@ -123,17 +128,57 @@ struct CommandProcessor::D3dListCompiler {
       uint32_t guest_addr = 0;
       uint32_t dword_count = 0;
       uint32_t plan_op_index = 0;
+      uint32_t plan_op_begin = 0;
+      uint32_t plan_op_end = 0;
+      uint32_t guest_shader_begin = 0;
+      uint32_t guest_shader_end = 0;
+      bool has_predicated = false;
       Shader* shader_ptr = nullptr;
       Shader* last_ps_shader = nullptr;  // for kWords with shader_load_mask bit 1 (shader_ptr holds last VS)
+      // D2/D3: compact range into List::packed_dirty_words (exact 1-bit-per-reg masks over 0x2000..0x4FFF).
+      uint32_t dirty_word_begin = 0;
+      uint32_t dirty_word_end = 0;
+      // D4: cached guest shader validation for Chunk::kShaderGuest (IM_LOAD).
+      // PS uses page-bucket epoch + 3-word probe; VS uses full HW-CRC32C to catch in-place CPU vfetch patches.
+      uint64_t guest_shader_crc = 0;
+      PageBucketRange guest_page_bucket_range{};
+      uint64_t guest_bucket_epoch_sum = 0;
+      uint32_t guest_first_word = 0;
+      uint32_t guest_mid_word = 0;
+      uint32_t guest_last_word = 0;
+    };
+    struct DirtyMaskWord {
+      uint16_t word;
+      uint64_t mask;
     };
     struct EndReg {
       uint32_t index;
       uint32_t value;
     };
+    struct PackedGuestShader {
+      static constexpr uint32_t kMaxVsPatchTriplets = 12;
+      uint32_t guest_addr = 0;
+      uint32_t dword_count = 0;
+      uint8_t shader_type = 0;
+      uint8_t patch_count = 0;
+      uint8_t has_patch_probe = 0;
+      uint8_t audit_counter = 0;
+      Shader* shader_ptr = nullptr;
+      uint32_t first_word = 0;
+      uint32_t mid_word = 0;
+      uint32_t last_word = 0;
+      uint64_t ucode_hash = 0;
+      PageBucketRange page_bucket_range{};
+      uint64_t bucket_epoch_sum = 0;
+      uint16_t patch_offsets[kMaxVsPatchTriplets] = {};
+      uint32_t patch_words[kMaxVsPatchTriplets * 3] = {};
+    };
     std::vector<uint32_t> packed_words;
     std::vector<PackedChunk> packed_chunks;
+    std::vector<PackedGuestShader> packed_guest_shaders;
     std::vector<uint32_t> packed_draw_word_offsets;  // word offset of DrawRecord start in packed_words
     std::vector<EndReg> packed_end_regs;
+    std::vector<DirtyMaskWord> packed_dirty_words;
     int32_t packed_tiling_pass = 0;
     uint32_t packed_draws = 0;
     bool packed_attempted = false;
@@ -183,29 +228,81 @@ struct CommandProcessor::D3dListCompiler {
     Shader* skip3_last_ps_shader = nullptr;
     uint32_t skip3_shader_swap = UINT32_MAX;
     uint64_t skip3_shader_mem_epoch = 0;
+    uint64_t skip3_shader_bucket_sum = 0;
   };
 
-  struct FastSlot {
-    uint64_t key = 0;
-    List* list = nullptr;
+  struct FastSet {
+    uint64_t key0 = 0;
+    List* list0 = nullptr;
+    uint64_t key1 = 0;
+    List* list1 = nullptr;
   };
-  static constexpr uint32_t kFastSlots = 4096;
-  FastSlot fast_cache[kFastSlots] = {};
+  static constexpr uint32_t kFastSets = 2048;
+  FastSet fast_cache[kFastSets] = {};
+  uint32_t table_epoch = 1;
   void ClearFastCache() {
     for (auto& s : fast_cache) {
-      s.key = 0;
-      s.list = nullptr;
+      s.key0 = 0;
+      s.list0 = nullptr;
+      s.key1 = 0;
+      s.list1 = nullptr;
     }
   }
+  static constexpr size_t kMaxLists = 2048;
+  static void FreeListVectors(List& list) {
+    std::vector<Op>().swap(list.ops);
+    std::vector<Check>().swap(list.checks);
+    std::vector<uint32_t>().swap(list.page_gens);
+    std::vector<Op>().swap(list.plan);
+    std::vector<uint32_t>().swap(list.plan_values);
+    std::vector<DrawRecord>().swap(list.plan_draws);
+    std::vector<Shader*>().swap(list.plan_inline_shaders);
+    std::vector<List::PackedChunk>().swap(list.packed_chunks);
+    std::vector<List::PackedGuestShader>().swap(list.packed_guest_shaders);
+    std::vector<uint32_t>().swap(list.packed_draw_word_offsets);
+    std::vector<List::EndReg>().swap(list.packed_end_regs);
+    std::vector<List::DirtyMaskWord>().swap(list.packed_dirty_words);
+    std::vector<List::Skip3Step>().swap(list.skip3_steps);
+    std::vector<List::Skip3Guard>().swap(list.skip3_guards);
+  }
+  List* FindList(uint64_t key) {
+    const uint32_t idx =
+        uint32_t(((key ^ (key >> 30)) * 0xBF58476D1CE4E5B9ull) >> 53);
+    FastSet& set = fast_cache[idx];
+    if (set.list0 && set.key0 == key) {
+      return set.list0;
+    }
+    if (set.list1 && set.key1 == key) {
+      std::swap(set.key0, set.key1);
+      std::swap(set.list0, set.list1);
+      return set.list0;
+    }
+    auto it = lists.find(key);
+    if (it == lists.end()) return nullptr;
+    List& entry = it->second;
+    set.key1 = set.key0;
+    set.list1 = set.list0;
+    set.key0 = key;
+    set.list0 = &entry;
+    return &entry;
+  }
   List& FindOrCreateList(uint64_t key) {
-    const uint32_t idx = uint32_t((key ^ (key >> 32)) * 0x9E3779B9u) & (kFastSlots - 1);
-    FastSlot& slot = fast_cache[idx];
-    if (slot.list && slot.key == key) {
-      return *slot.list;
+    const uint32_t idx =
+        uint32_t(((key ^ (key >> 30)) * 0xBF58476D1CE4E5B9ull) >> 53);
+    FastSet& set = fast_cache[idx];
+    if (set.list0 && set.key0 == key) {
+      return *set.list0;
+    }
+    if (set.list1 && set.key1 == key) {
+      std::swap(set.key0, set.key1);
+      std::swap(set.list0, set.list1);
+      return *set.list0;
     }
     List& entry = lists[key];
-    slot.key = key;
-    slot.list = &entry;
+    set.key1 = set.key0;
+    set.list1 = set.list0;
+    set.key0 = key;
+    set.list0 = &entry;
     return entry;
   }
 

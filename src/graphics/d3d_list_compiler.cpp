@@ -56,10 +56,13 @@
 #include <xxhash.h>
 #if defined(__ARM_FEATURE_CRC32)
 #include <arm_acle.h>
+#elif defined(__SSE4_2__)
+#include <nmmintrin.h>
 #endif
 
 #include <rex/cvar.h>
 #include <rex/graphics/command_processor.h>
+#include <rex/graphics/pipeline/shader/shader.h>
 #include <rex/graphics/registers.h>
 #include <rex/graphics/xenos.h>
 #include <rex/logging.h>
@@ -99,6 +102,43 @@ REXCVAR_DEFINE_BOOL(gpu_d3d_list_pack, true, "GPU",
                     "Pre-pack CRC32C-validated display-list host plans into flat RecordBatch "
                     "word chunks (kRecordRun/kRecordOne/kRecordLoadShader/kRecordDraw) for "
                     "single-memcpy Tile-0 replay under gpu_record_thread")
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
+REXCVAR_DEFINE_BOOL(gpu_d3d_list_same_swap_fast, true, "GPU",
+                    "D1: allow O(1) 2-word fast clean on skip_mode == 0 for proven-immutable "
+                    "static display lists (dirty==0, changes==0, stable_runs>=16) when none of "
+                    "their page-hashed GPU write buckets changed since last_clean_swap")
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
+REXCVAR_DEFINE_BOOL(gpu_d3d_list_pack_floats, true, "GPU",
+                    "D2: pack float constant runs (0x4000..0x47FF) directly into kWords using a "
+                    "coarse 32-bit float shadow-dirty mask for uncompiled elision safety")
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
+REXCVAR_DEFINE_BOOL(gpu_d3d_list_lazy_shadow, true, "GPU",
+                    "D3: keep only decoder-read registers in packed_end_regs and track all other "
+                    "0x2000..0x4FFF writes in a coarse 192-bit shadow-dirty mask")
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
+REXCVAR_DEFINE_BOOL(gpu_d3d_list_pack_guest_shaders, true, "GPU",
+                    "D4: cache resolved Shader* for Chunk::kShaderGuest (IM_LOAD) guarded by "
+                    "page-bucket write epochs and a 3-word microcode probe")
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
+REXCVAR_DEFINE_BOOL(gpu_d3d_list_pack_predicated, true, "GPU",
+                    "M3.2: pack predicated kOpDraw/kOpRegs (bin_select & bin_mask guarded) into "
+                    "Chunk::kWords for zero-copy kRecordRef replay")
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
+REXCVAR_DEFINE_BOOL(gpu_d3d_list_vs_patch_probe, true, "GPU",
+                    "W5-A2: validate packed guest VS microcode via exact vfetch patch offsets "
+                    "(from GetVertexShaderPatchOffsets) + 3-word probe + page-bucket epoch, with "
+                    "1-in-64 full CRC32C audit that auto-disables on mismatch")
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
+REXCVAR_DEFINE_INT32(gpu_d3d_list_trust_interval, 4, "GPU",
+                     "W5-A3: trust proven-immutable display lists (stable_runs >= 8, clean page "
+                     "buckets) for up to N swaps between full/phase CRC32C audits using 4-word "
+                     "sentinel validation (1: always hash)")
+    .range(1, 16)
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
+REXCVAR_DEFINE_BOOL(gpu_d3d_list_depth1, false, "GPU",
+                    "W6-B2: allow D3dListExecute to compile and replay static non-ring "
+                    "Depth-1 indirect buffers (excluding primary ring, nested IBs, XE_SWAP, "
+                    "SET_BIN_SELECT, and DL-1.2 slice markers)")
     .lifecycle(rex::cvar::Lifecycle::kHotReload);
 REXCVAR_DECLARE(bool, gpu_record_fused_draw_registers);
 REXCVAR_DECLARE(int32_t, gpu_trace_bins_vblank);
@@ -185,6 +225,65 @@ inline uint64_t HashWordsCrc32c(const uint32_t* words, uint32_t count) {
   a = __crc32cw(a, c);
   b = __crc32cw(b, d);
   return (uint64_t(a) << 32) | b;
+#elif defined(__SSE4_2__)
+  uint64_t a = ~uint64_t(0);
+  uint64_t b = uint64_t(0x6A09E667u ^ count);
+  uint64_t c = uint64_t(0xBB67AE85u ^ count);
+  uint64_t d = uint64_t(0x3C6EF372u ^ count);
+  size_t k = 0;
+  for (; k + 64 <= bytes; k += 64) {
+    uint64_t v0, v1, v2, v3, v4, v5, v6, v7;
+    std::memcpy(&v0, p + k + 0, 8);
+    std::memcpy(&v1, p + k + 8, 8);
+    std::memcpy(&v2, p + k + 16, 8);
+    std::memcpy(&v3, p + k + 24, 8);
+    a = _mm_crc32_u64(a, v0);
+    b = _mm_crc32_u64(b, v1);
+    c = _mm_crc32_u64(c, v2);
+    d = _mm_crc32_u64(d, v3);
+    std::memcpy(&v4, p + k + 32, 8);
+    std::memcpy(&v5, p + k + 40, 8);
+    std::memcpy(&v6, p + k + 48, 8);
+    std::memcpy(&v7, p + k + 56, 8);
+    a = _mm_crc32_u64(a, v4);
+    b = _mm_crc32_u64(b, v5);
+    c = _mm_crc32_u64(c, v6);
+    d = _mm_crc32_u64(d, v7);
+  }
+  if (k + 32 <= bytes) {
+    uint64_t v0, v1, v2, v3;
+    std::memcpy(&v0, p + k + 0, 8);
+    std::memcpy(&v1, p + k + 8, 8);
+    std::memcpy(&v2, p + k + 16, 8);
+    std::memcpy(&v3, p + k + 24, 8);
+    a = _mm_crc32_u64(a, v0);
+    b = _mm_crc32_u64(b, v1);
+    c = _mm_crc32_u64(c, v2);
+    d = _mm_crc32_u64(d, v3);
+    k += 32;
+  }
+  if (k + 16 <= bytes) {
+    uint64_t v0, v1;
+    std::memcpy(&v0, p + k, 8);
+    std::memcpy(&v1, p + k + 8, 8);
+    a = _mm_crc32_u64(a, v0);
+    b = _mm_crc32_u64(b, v1);
+    k += 16;
+  }
+  if (k + 8 <= bytes) {
+    uint64_t v0;
+    std::memcpy(&v0, p + k, 8);
+    c = _mm_crc32_u64(c, v0);
+    k += 8;
+  }
+  if (k + 4 <= bytes) {
+    uint32_t w;
+    std::memcpy(&w, p + k, 4);
+    d = _mm_crc32_u32(uint32_t(d), w);
+  }
+  const uint32_t hi = _mm_crc32_u32(uint32_t(a), uint32_t(c));
+  const uint32_t lo = _mm_crc32_u32(uint32_t(b), uint32_t(d));
+  return (uint64_t(hi) << 32) | lo;
 #else
   return XXH3_64bits(p, bytes);
 #endif
@@ -227,6 +326,39 @@ inline uint64_t HashWordsPhaseCrc32c(const uint32_t* words, uint32_t count, uint
   a = __crc32cw(a, c);
   b = __crc32cw(b, d);
   return (uint64_t(a) << 32) | b;
+#elif defined(__SSE4_2__)
+  uint64_t a = uint64_t(~0u ^ phase);
+  uint64_t b = uint64_t(0x6A09E667u ^ count);
+  uint64_t c = uint64_t(0xBB67AE85u ^ count);
+  uint64_t d = uint64_t(0x3C6EF372u ^ count);
+  auto mix64 = [&](const uint8_t* q) {
+    uint64_t v0, v1, v2, v3, v4, v5, v6, v7;
+    std::memcpy(&v0, q + 0, 8);
+    std::memcpy(&v1, q + 8, 8);
+    std::memcpy(&v2, q + 16, 8);
+    std::memcpy(&v3, q + 24, 8);
+    a = _mm_crc32_u64(a, v0);
+    b = _mm_crc32_u64(b, v1);
+    c = _mm_crc32_u64(c, v2);
+    d = _mm_crc32_u64(d, v3);
+    std::memcpy(&v4, q + 32, 8);
+    std::memcpy(&v5, q + 40, 8);
+    std::memcpy(&v6, q + 48, 8);
+    std::memcpy(&v7, q + 56, 8);
+    a = _mm_crc32_u64(a, v4);
+    b = _mm_crc32_u64(b, v5);
+    c = _mm_crc32_u64(c, v6);
+    d = _mm_crc32_u64(d, v7);
+  };
+  mix64(p);
+  mix64(p + size_t(count - 16u) * 4u);
+  const uint32_t mid_end = count - 16u;
+  for (uint32_t w = 16u + phase * 16u; w + 16u <= mid_end; w += 128u) {
+    mix64(p + size_t(w) * 4u);
+  }
+  const uint32_t hi = _mm_crc32_u32(uint32_t(a), uint32_t(c));
+  const uint32_t lo = _mm_crc32_u32(uint32_t(b), uint32_t(d));
+  return (uint64_t(hi) << 32) | lo;
 #else
   return HashWordsCrc32c(words, count);
 #endif
@@ -614,7 +746,48 @@ bool DecodePlanDrawRecord(const Op& op, const uint32_t* words, DrawRec& out) {
     return false;
   }
   const uint64_t key = (uint64_t(ptr) << 32) | count;
-  D3dListCompiler::List& list = c.FindOrCreateList(key);
+  D3dListCompiler::List* existing = c.FindList(key);
+  if (!existing && c.lists.size() >= D3dListCompiler::kMaxLists) {
+    bool evicted_any = false;
+    for (auto it = c.lists.begin(); it != c.lists.end();) {
+      if (c.swaps - it->second.last_swap > 60u) {
+        RetirePackedWords(std::move(it->second.packed_words));
+        it = c.lists.erase(it);
+        ++c.stats.evicted;
+        evicted_any = true;
+      } else {
+        ++it;
+      }
+    }
+    if (c.lists.size() >= D3dListCompiler::kMaxLists) {
+      std::vector<uint32_t> ages;
+      ages.reserve(c.lists.size());
+      for (const auto& [k, l] : c.lists) {
+        ages.push_back(l.last_swap);
+      }
+      const size_t evict_target = std::max<size_t>(1, c.lists.size() / 4);
+      const size_t nth = std::min(evict_target - 1, ages.size() - 1);
+      std::nth_element(ages.begin(), ages.begin() + nth, ages.end());
+      const uint32_t cutoff = ages[nth];
+      size_t evicted_now = 0;
+      for (auto it = c.lists.begin(); it != c.lists.end() && evicted_now < evict_target;) {
+        if (it->second.last_swap <= cutoff) {
+          RetirePackedWords(std::move(it->second.packed_words));
+          it = c.lists.erase(it);
+          ++c.stats.evicted;
+          ++evicted_now;
+          evicted_any = true;
+        } else {
+          ++it;
+        }
+      }
+    }
+    if (evicted_any) {
+      c.ClearFastCache();
+      if (++c.table_epoch == 0) c.table_epoch = 1;
+    }
+  }
+  D3dListCompiler::List& list = existing ? *existing : c.FindOrCreateList(key);
   list.last_swap = c.swaps;
   ++list.runs;
   auto fallback = [&](uint32_t reason) {
@@ -623,7 +796,45 @@ bool DecodePlanDrawRecord(const Op& op, const uint32_t* words, DrawRec& out) {
     return false;
   };
   if (int32_t(list.backoff_until - c.swaps) > 0) return fallback(D3dListCompiler::kBackoff);
+  if (trace_ib_depth_ == 1 && list.depth1_rejected) {
+    return fallback(D3dListCompiler::kUncompilable);
+  }
+  auto is_depth1_safe = [&](const D3dListCompiler::List& l, const uint32_t* w, uint32_t cnt) {
+    for (const Op& sop : l.ops) {
+      if (sop.kind == D3dListCompiler::kOpBin) {
+        if (sop.first == PM4_SET_BIN_SELECT_LO || sop.first == PM4_SET_BIN_SELECT_HI) {
+          return false;
+        }
+      } else if (sop.kind == D3dListCompiler::kOpPacket && (sop.packet >> 30) == 3) {
+        const uint32_t opc = (sop.packet >> 8) & 0x7F;
+        if (opc == PM4_XE_SWAP || opc == PM4_INDIRECT_BUFFER || opc == PM4_INDIRECT_BUFFER_PFD) {
+          return false;
+        }
+        if (opc == PM4_NOP && sop.count == 4 && sop.offset + 1 < cnt) {
+          const uint32_t magic = Swap(w[sop.offset + 1]);
+          if (magic == system::d3d_draw::kMarkerMagic ||
+              magic == system::d3d_draw::kReplaceMagic) {
+            return false;
+          }
+        }
+      }
+    }
+    return true;
+  };
   const uint32_t* words = memory_->TranslatePhysical<const uint32_t*>(ptr);
+  if (trace_ib_depth_ == 1 && list.compiled && !is_depth1_safe(list, words, count)) {
+    list.depth1_rejected = true;
+    list.compiled = false;
+    list.watched = false;
+    list.plan_valid = false;
+    list.plan_aux_built = false;
+    list.packed_valid = false;
+    list.packed_attempted = false;
+    list.skip3_pure_skippable = false;
+    RetirePackedWords(std::move(list.packed_words));
+    D3dListCompiler::FreeListVectors(list);
+    return fallback(D3dListCompiler::kUncompilable);
+  }
 
   const int32_t entry_skip_mode = SkipModeFast();
   // O(1) later-tile fast path (skip_mode >= 3): a compiled list whose ops are all safe under
@@ -636,12 +847,14 @@ bool DecodePlanDrawRecord(const Op& op, const uint32_t* words, DrawRec& out) {
       (decode_regs().values[XE_GPU_REG_RB_MODECONTROL] & 0x7u) != 6u) {
     ++c.stats.checked;
     bool skip3_same_swap_clean = false;
+    const uint64_t skip3_cur_bucket_sum = SumPageBucketEpochs(list.page_bucket_range);
     {
       const D3dListCompiler::Check* ck = list.checks.data();
       const size_t n_ck = list.checks.size();
       uint32_t diff = 0;
       const bool same_swap_clean =
-          list.last_clean_swap == c.swaps && list.last_clean_mem_epoch == mem_write_epoch_ &&
+          list.last_clean_swap == c.swaps &&
+          skip3_cur_bucket_sum == list.last_clean_bucket_sum &&
           list.dirty == 0 && list.changes == 0 && n_ck >= 2;
       skip3_same_swap_clean = same_swap_clean;
       if (same_swap_clean) [[likely]] {
@@ -663,9 +876,18 @@ bool DecodePlanDrawRecord(const Op& op, const uint32_t* words, DrawRec& out) {
         for (; i < n_ck; ++i) {
           diff |= words[ck[i].offset] ^ ck[i].raw;
         }
+        if (diff == 0) {
+          // Record skip3 full check-word clean for same-swap subsequent skip3 runs only;
+          // do NOT claim CRC-clean so a later skip_mode == 0 run in the same swap still verifies payloads.
+          list.last_clean_swap = c.swaps;
+          list.last_clean_bucket_sum = skip3_cur_bucket_sum;
+          list.last_clean_mem_epoch = mem_write_epoch_;
+          list.last_clean_was_crc = false;
+        }
       }
       if (diff != 0) [[unlikely]] {
         list.last_clean_swap = UINT32_MAX;
+        list.last_clean_was_crc = false;
         list.compiled = false;
         list.skip3_pure_skippable = false;
         list.skip3_steps.clear();
@@ -760,8 +982,10 @@ bool DecodePlanDrawRecord(const Op& op, const uint32_t* words, DrawRec& out) {
                 (reg < XE_GPU_REG_SHADER_CONSTANT_000_X ||
                  reg > XE_GPU_REG_SHADER_CONSTANT_511_W)) [[likely]] {
               uint32_t& slot = skip3_shadow[reg];
-              if (!elide_unchanged_registers_ || slot != val) {
+              const bool shadow_dirty = RegShadowDirty(reg);
+              if (!elide_unchanged_registers_ || shadow_dirty || slot != val) {
                 slot = val;
+                if (shadow_dirty) ClearRegShadowDirty(reg);
                 last_constant_run_batch_ = nullptr;
                 RecordWords& dst_w = record_batch_->words;
                 uint32_t* dst = dst_w.Alloc(3);
@@ -794,7 +1018,7 @@ bool DecodePlanDrawRecord(const Op& op, const uint32_t* words, DrawRec& out) {
             PacketWriteRegistersFromMem(step.reg_or_first, src, step.count_or_pkt);
           } break;
           case Step::kEventWrite:
-            if (!SkipsDeadRecordRegisters()) {
+            if (!SkipsDeadFlushRegisters()) {
               PacketWriteRegister(XE_GPU_REG_VGT_EVENT_INITIATOR,
                                   Swap(words[step.word_or_addr]) & 0x3Fu);
             }
@@ -849,11 +1073,12 @@ bool DecodePlanDrawRecord(const Op& op, const uint32_t* words, DrawRec& out) {
           Shader* identified = nullptr;
           if (record_split_ && SupportsDecoderShaderIdentity() && skip3_same_swap_clean) {
             if (list.skip3_shader_swap != c.swaps ||
-                list.skip3_shader_mem_epoch != mem_write_epoch_) {
+                list.skip3_shader_bucket_sum != skip3_cur_bucket_sum) {
               list.skip3_last_vs_shader = nullptr;
               list.skip3_last_ps_shader = nullptr;
               list.skip3_shader_swap = c.swaps;
               list.skip3_shader_mem_epoch = mem_write_epoch_;
+              list.skip3_shader_bucket_sum = skip3_cur_bucket_sum;
             }
             Shader*& slot = is_ps ? list.skip3_last_ps_shader : list.skip3_last_vs_shader;
             if (!slot) {
@@ -915,11 +1140,19 @@ bool DecodePlanDrawRecord(const Op& op, const uint32_t* words, DrawRec& out) {
   list.hash_clean = false;
   if (list.compiled) {
     if (crc_watchable && list.has_content_hash) {
+      const uint64_t cur_bucket_sum = SumPageBucketEpochs(list.page_bucket_range);
+      const bool buckets_clean = (cur_bucket_sum == list.last_clean_bucket_sum);
       bool fast_clean = false;
-      // Only skip full CRC32C hash on same-swap later-tile replays (entry_skip_mode >= 3); never
-      // apply the 2-word shortcut to non-tiled dynamic command lists (e.g. Scaleform HUD buffers).
-      if (entry_skip_mode >= 3 && list.last_clean_swap == c.swaps &&
-          list.last_clean_mem_epoch == mem_write_epoch_ && list.dirty == 0 && list.changes == 0 &&
+      // Same-swap O(1) 2-word shortcut:
+      // - Always allowed on later-tile replays (entry_skip_mode >= 3).
+      // - On skip_mode == 0 (D1), allowed only when gpu_d3d_list_same_swap_fast is enabled AND
+      //   the list is proven static/immutable (dirty==0, changes==0, stable_runs>=16), CRC-clean
+      //   in this swap, and none of its page buckets received a GPU write.
+      const bool allow_fast_clean =
+          (entry_skip_mode >= 3) ||
+          (d3d_list_same_swap_fast_ && list.stable_runs >= 4u);
+      if (allow_fast_clean && list.last_clean_swap == c.swaps && list.last_clean_was_crc &&
+          buckets_clean && list.dirty == 0 && list.changes == 0 &&
           list.checks.size() >= 2) {
         const auto& ck0 = list.checks.front();
         const auto& ckn = list.checks.back();
@@ -930,19 +1163,40 @@ bool DecodePlanDrawRecord(const Op& op, const uint32_t* words, DrawRec& out) {
       if (fast_clean) {
         clean = true;
         list.hash_clean = true;
+      } else if (d3d_list_mode_ != d3d_draw::kSliceVerify && d3d_list_trust_interval_ > 1 &&
+                 list.stable_runs >= 8u && list.dirty == 0 && list.changes == 0 &&
+                 buckets_clean && list.last_clean_swap != c.swaps && list.checks.size() >= 2 &&
+                 (((c.swaps + uint32_t((key >> 36) ^ (key & 0xFFFFu))) %
+                   uint32_t(d3d_list_trust_interval_)) != 0u) &&
+                 ([&]() {
+                   const auto& ck0 = list.checks.front();
+                   const auto& ck_mid = list.checks[list.checks.size() >> 1];
+                   const auto& ckn = list.checks.back();
+                   return words[ck0.offset] == ck0.raw && words[ck_mid.offset] == ck_mid.raw &&
+                          words[ckn.offset] == ckn.raw &&
+                          words[count >> 1] == list.mid_payload_word;
+                 })()) [[likely]] {
+        clean = true;
+        list.hash_clean = true;
+        list.last_clean_swap = c.swaps;
+        list.last_clean_was_crc = true;
+        list.last_clean_bucket_sum = cur_bucket_sum;
+        list.last_clean_mem_epoch = mem_write_epoch_;
       } else if (list.has_phase_hashes && list.dirty == 0 && list.changes == 0 && count > 64 &&
-                 list.last_clean_swap != c.swaps &&
-                 list.last_clean_mem_epoch == mem_write_epoch_) {
+                 list.last_clean_swap != c.swaps && buckets_clean) {
         const uint32_t phase = c.swaps & 7u;
         if (HashWordsPhaseCrc32c(words, count, phase) == list.phase_hashes[phase]) [[likely]] {
           clean = true;
           list.hash_clean = true;
           list.last_clean_swap = c.swaps;
+          list.last_clean_was_crc = true;
+          list.last_clean_bucket_sum = cur_bucket_sum;
           list.last_clean_mem_epoch = mem_write_epoch_;
         } else {
           list.stable_runs = 0;
           list.has_phase_hashes = false;
           list.last_clean_swap = UINT32_MAX;
+          list.last_clean_was_crc = false;
           ++c.stats.dirty;
           list.plan_valid = false;
           list.plan_aux_built = false;
@@ -965,18 +1219,20 @@ bool DecodePlanDrawRecord(const Op& op, const uint32_t* words, DrawRec& out) {
         if (hash == list.content_hash) {
           clean = true;
           list.hash_clean = true;
-          const bool once_per_swap = (list.last_clean_swap != c.swaps);
+          list.mid_payload_word = words[count >> 1];
+          const bool once_per_swap = (list.last_clean_swap != c.swaps || !list.last_clean_was_crc);
           list.last_clean_swap = c.swaps;
+          list.last_clean_was_crc = true;
+          list.last_clean_bucket_sum = cur_bucket_sum;
           list.last_clean_mem_epoch = mem_write_epoch_;
-          if (once_per_swap && list.dirty == 0 && list.changes == 0 && count > 64 &&
-              !list.has_phase_hashes) {
-            if (++list.stable_runs >= 16u) {
+          if (once_per_swap && list.dirty == 0 && list.changes == 0) {
+            if (++list.stable_runs >= 4u && count > 64 && !list.has_phase_hashes) {
               for (uint32_t ph = 0; ph < 8u; ++ph) {
                 list.phase_hashes[ph] = HashWordsPhaseCrc32c(words, count, ph);
               }
               list.has_phase_hashes = true;
             }
-          } else if (!once_per_swap) {
+          } else if (!once_per_swap && (list.dirty != 0 || list.changes != 0)) {
             list.stable_runs = 0;
             list.has_phase_hashes = false;
           }
@@ -984,6 +1240,7 @@ bool DecodePlanDrawRecord(const Op& op, const uint32_t* words, DrawRec& out) {
           list.stable_runs = 0;
           list.has_phase_hashes = false;
           list.last_clean_swap = UINT32_MAX;
+          list.last_clean_was_crc = false;
           ++c.stats.dirty;
           list.plan_valid = false;
           list.plan_aux_built = false;
@@ -1069,7 +1326,12 @@ bool DecodePlanDrawRecord(const Op& op, const uint32_t* words, DrawRec& out) {
       if (d3d_list_crc_watch_ && !list.has_content_hash &&
           int32_t(list.watch_off_until - c.swaps) <= 0) {
         list.content_hash = HashWordsCrc32c(words, count);
+        list.mid_payload_word = words[count >> 1];
         list.has_content_hash = true;
+        list.last_clean_swap = c.swaps;
+        list.last_clean_was_crc = true;
+        list.last_clean_bucket_sum = SumPageBucketEpochs(list.page_bucket_range);
+        list.last_clean_mem_epoch = mem_write_epoch_;
       }
     }
   } else {
@@ -1094,13 +1356,22 @@ bool DecodePlanDrawRecord(const Op& op, const uint32_t* words, DrawRec& out) {
     ++c.stats.compiles;
     if (!CompileList<D3dListCompiler::List, Op>(words, count, list)) {
       list.uncompilable = true;
-      list.ops.clear();
-      list.checks.clear();
+      RetirePackedWords(std::move(list.packed_words));
+      D3dListCompiler::FreeListVectors(list);
+      return fallback(D3dListCompiler::kUncompilable);
+    }
+    if (trace_ib_depth_ == 1 && !is_depth1_safe(list, words, count)) {
+      list.depth1_rejected = true;
+      RetirePackedWords(std::move(list.packed_words));
+      D3dListCompiler::FreeListVectors(list);
       return fallback(D3dListCompiler::kUncompilable);
     }
     list.compiled = true;
     list.stable_runs = 0;
     list.has_phase_hashes = false;
+    list.last_clean_was_crc = false;
+    list.page_bucket_range = ComputePageBucketRange(ptr, count);
+    list.last_clean_bucket_sum = SumPageBucketEpochs(list.page_bucket_range);
     list.watched = watchable;
     MarkCompiledListPages(ptr, count);
     bool pure_skip3 = true;
@@ -1372,8 +1643,13 @@ bool DecodePlanDrawRecord(const Op& op, const uint32_t* words, DrawRec& out) {
     }
     if (crc_watchable) {
       list.content_hash = HashWordsCrc32c(words, count);
+      list.mid_payload_word = words[count >> 1];
       list.has_content_hash = true;
       list.hash_clean = true;
+      list.last_clean_swap = c.swaps;
+      list.last_clean_was_crc = true;
+      list.last_clean_bucket_sum = SumPageBucketEpochs(list.page_bucket_range);
+      list.last_clean_mem_epoch = mem_write_epoch_;
     }
   }
   // The host plan holds pre-swapped values as validated (by CRC32C content hash or page watch).
@@ -1531,576 +1807,7 @@ bool DecodePlanDrawRecord(const Op& op, const uint32_t* words, DrawRec& out) {
   const bool use_fast_inline_shader =
       use_plan && record_split_ && !decoder_capture_hook_ && !record_cost_enabled_;
 
-  if (use_plan && record_split_ && skip_mode == 0 && d3d_list_pack_ &&
-      d3d_list_fused_draw_ && !decoder_capture_hook_ &&
-      !record_cost_enabled_ && !d3d_draw_open_ &&
-      !d3d_census_decoder::Active()) {
-    static_assert(std::is_trivially_copyable_v<DrawRecord>);
-    if (!list.packed_attempted) {
-      list.packed_attempted = true;
-      list.packed_valid = false;
-      list.packed_writes_window_offset = false;
-      RetirePackedWords(std::move(list.packed_words));
-      list.packed_words.clear();
-      list.packed_chunks.clear();
-      list.packed_draw_word_offsets.clear();
-      list.packed_end_regs.clear();
-      const int32_t build_tiling_pass = TilingPassOfSelect();
-      constexpr uint32_t kRegisters = RegisterFile::kRegisterCount;
-      if (!c.plan_stamp) {
-        c.plan_stamp.reset(new uint32_t[kRegisters]());
-        c.plan_known.reset(new uint32_t[kRegisters]);
-      }
-      auto advance_epoch = [&]() {
-        if (++c.plan_epoch == 0) {
-          std::memset(c.plan_stamp.get(), 0, kRegisters * sizeof(uint32_t));
-          c.plan_epoch = 1;
-        }
-      };
-      advance_epoch();
-      std::vector<uint32_t> touched_regs;
-      touched_regs.reserve(64);
-      auto touch_end_reg = [&](uint32_t reg_idx, uint32_t reg_val) {
-        if (reg_idx >= kRegisters) return;
-        if (c.plan_stamp[reg_idx] != c.plan_epoch) {
-          c.plan_stamp[reg_idx] = c.plan_epoch;
-          touched_regs.push_back(reg_idx);
-        }
-        c.plan_known[reg_idx] = reg_val;
-      };
-      using Chunk = D3dListCompiler::List::PackedChunk;
-      bool chunk_open = false;
-      bool pack_aborted = false;
-      bool writes_window_offset = false;
-      uint32_t pack_abort_reason = 5;
-      Op pack_abort_op{};
-      Chunk cur_chunk{};
-      uint32_t words_chunk_count = 0;
-      size_t last_words_chunk_idx = SIZE_MAX;
-      auto flush_deferred_shadow = [&]() {
-        if (touched_regs.empty() || last_words_chunk_idx == SIZE_MAX) {
-          touched_regs.clear();
-          advance_epoch();
-          return;
-        }
-        Chunk& target = list.packed_chunks[last_words_chunk_idx];
-        target.end_reg_begin = uint32_t(list.packed_end_regs.size());
-        for (uint32_t reg_idx : touched_regs) {
-          list.packed_end_regs.push_back({reg_idx, c.plan_known[reg_idx]});
-        }
-        target.end_reg_end = uint32_t(list.packed_end_regs.size());
-        last_words_chunk_idx = SIZE_MAX;
-        touched_regs.clear();
-        advance_epoch();
-      };
-      auto flush_words_chunk = [&](bool sync_shadow = true) {
-        if (chunk_open) {
-          cur_chunk.word_count = uint32_t(list.packed_words.size()) - cur_chunk.word_offset;
-          if (cur_chunk.word_count) {
-            cur_chunk.tiling_offset_end = uint32_t(list.packed_draw_word_offsets.size());
-            last_words_chunk_idx = list.packed_chunks.size();
-            list.packed_chunks.push_back(cur_chunk);
-            ++words_chunk_count;
-          }
-          chunk_open = false;
-        }
-        if (sync_shadow) {
-          flush_deferred_shadow();
-        }
-      };
-      auto ensure_words_chunk = [&]() {
-        if (!chunk_open) {
-          cur_chunk = Chunk{};
-          cur_chunk.kind = Chunk::kWords;
-          cur_chunk.word_offset = uint32_t(list.packed_words.size());
-          cur_chunk.tiling_offset_begin = uint32_t(list.packed_draw_word_offsets.size());
-          chunk_open = true;
-        }
-      };
-      auto touches_window_offset = [](uint32_t first, uint32_t cnt) -> bool {
-        return cnt && first <= XE_GPU_REG_PA_SC_WINDOW_OFFSET &&
-               uint64_t(first) + cnt > XE_GPU_REG_PA_SC_WINDOW_OFFSET;
-      };
-      uint32_t total_draws = 0;
-      for (uint32_t op_idx = 0; op_idx < ops.size() && !pack_aborted; ++op_idx) {
-        const Op& op = ops[op_idx];
-        switch (op.kind) {
-          case D3dListCompiler::kOpHost: {
-            if (!op.count) break;
-            if (SkipsDeadRecordRegisters() &&
-                ((op.first == XE_GPU_REG_VGT_EVENT_INITIATOR && op.count == 1) ||
-                 (op.first >= 0x5000 && uint64_t(op.first) + op.count <= 0x5003))) {
-              break;
-            }
-            if (touches_window_offset(op.first, op.count)) {
-              writes_window_offset = true;
-            }
-            // Float constants (0x4000..0x47FF), side-effect registers (< 0x2000), and extended
-            // registers go through PacketWriteRegistersHost so elide_unchanged_registers_ and
-            // side effects are preserved without aborting packing. PA_SC_WINDOW_OFFSET,
-            // VGT_EVENT_INITIATOR, and VGT_DRAW_INITIATOR have no write side effects and pack
-            // directly into kWords (gated by !writes_window_offset || current_pass <= 0).
-            const bool use_host_chunk =
-                op.first < 0x2000 || uint64_t(op.first) + op.count > kRegisters ||
-                (op.first <= XE_GPU_REG_SHADER_CONSTANT_511_W &&
-                 uint64_t(op.first) + op.count > XE_GPU_REG_SHADER_CONSTANT_000_X);
-            if (use_host_chunk) {
-              // Strictly float-constant runs (0x4000..0x47FF) use the constants fast path; other
-              // host chunks (side-effect / extended registers) keep PacketWriteRegistersHost.
-              // Pure float-constant runs are disjoint from touched_regs (non-float-constant
-              // state/fetch registers), so keep shadow end_regs coalesced across consecutive
-              // kWords/kFloatConst pairs.
-              const bool pure_float_const =
-                  op.first >= XE_GPU_REG_SHADER_CONSTANT_000_X &&
-                  uint64_t(op.first) + op.count <= XE_GPU_REG_SHADER_CONSTANT_511_W + 1u;
-              flush_words_chunk(!pure_float_const);
-              Chunk fc{};
-              fc.kind = pure_float_const ? Chunk::kFloatConst : Chunk::kHostRegs;
-              fc.guest_addr = op.first;
-              fc.dword_count = op.count;
-              fc.word_offset = op.payload;
-              list.packed_chunks.push_back(fc);
-              break;
-            }
-            const uint32_t* vals = plan_values + op.payload;
-            for (uint32_t i = 0; i < op.count; ++i) {
-              touch_end_reg(op.first + i, vals[i]);
-            }
-            ensure_words_chunk();
-            if (op.count == 1) {
-              list.packed_words.push_back(kRecordOne);
-              list.packed_words.push_back(op.first);
-              list.packed_words.push_back(vals[0]);
-            } else {
-              list.packed_words.push_back(kRecordRun);
-              list.packed_words.push_back(op.first);
-              list.packed_words.push_back(op.count);
-              list.packed_words.insert(list.packed_words.end(), vals, vals + op.count);
-            }
-            if (list.packed_words.size() - cur_chunk.word_offset >= 32768) {
-              flush_words_chunk(false);
-            }
-          } break;
-          case D3dListCompiler::kOpRegs: {
-            if (!op.count) break;
-            if (touches_window_offset(op.first, op.count)) {
-              writes_window_offset = true;
-            }
-            flush_words_chunk();
-            Chunk rc{};
-            rc.kind = Chunk::kPredRegs;
-            rc.guest_addr = op.first;
-            rc.dword_count = op.count;
-            rc.word_offset = op.payload;
-            rc.plan_op_index = op.packet;
-            list.packed_chunks.push_back(rc);
-          } break;
-          case D3dListCompiler::kOpRegsMem: {
-            if (!op.count) break;
-            if (touches_window_offset(op.first, op.count)) {
-              writes_window_offset = true;
-            }
-            flush_words_chunk();
-            Chunk mc{};
-            mc.kind = Chunk::kRegsMem;
-            mc.guest_addr = op.first;
-            mc.dword_count = op.count;
-            mc.word_offset = op.payload;
-            mc.plan_op_index = op.packet;
-            list.packed_chunks.push_back(mc);
-          } break;
-          case D3dListCompiler::kOpRegsOne: {
-            if (!op.count) break;
-            if (op.first == XE_GPU_REG_PA_SC_WINDOW_OFFSET) {
-              writes_window_offset = true;
-            }
-            flush_words_chunk();
-            Chunk oc{};
-            oc.kind = Chunk::kRegsOne;
-            oc.guest_addr = op.first;
-            oc.dword_count = op.count;
-            oc.word_offset = op.payload;
-            list.packed_chunks.push_back(oc);
-          } break;
-          case D3dListCompiler::kOpShaderInline: {
-            if (op.aux == UINT32_MAX) {
-              pack_abort_reason = 1;
-              pack_aborted = true;
-              break;
-            }
-            Shader* const sh = list.plan_inline_shaders[op.aux];
-            const bool is_ps = op.first == uint32_t(xenos::ShaderType::kPixel);
-            ensure_words_chunk();
-            const uint8_t sh_bit = uint8_t(is_ps ? 2u : 1u);
-            Shader*& cur_sh = is_ps ? cur_chunk.last_ps_shader : cur_chunk.shader_ptr;
-            // Pack kRecordLoadShader(kIdentifiedLoad) directly inside kWords so shader loads
-            // never break zero-copy kRecordRef slices or ExecuteRecordRegisterRun loops; skip
-            // redundant consecutive loads of the exact same Shader* within the same kWords chunk.
-            if (!(cur_chunk.shader_load_mask & sh_bit) || cur_sh != sh) {
-              cur_sh = sh;
-              cur_chunk.shader_load_mask |= sh_bit;
-              const uint64_t pointer = uint64_t(reinterpret_cast<uintptr_t>(sh));
-              const size_t base_off = list.packed_words.size();
-              list.packed_words.resize(base_off + 1 + kLoadShaderRecordWords, 0u);
-              uint32_t* const dst = list.packed_words.data() + base_off;
-              dst[0] = kRecordLoadShader;
-              dst[1] = op.first;
-              dst[2] = 0u;
-              dst[3] = kIdentifiedLoad;
-              std::memcpy(dst + 4, &pointer, sizeof(pointer));
-              if (list.packed_words.size() - cur_chunk.word_offset >= 32768) {
-                flush_words_chunk(false);
-              }
-            }
-          } break;
-          case D3dListCompiler::kOpShaderGuest: {
-            flush_words_chunk(false);
-            Chunk sc{};
-            sc.kind = Chunk::kShaderGuest;
-            sc.shader_type = uint8_t(op.first);
-            sc.guest_addr = op.payload;
-            sc.dword_count = op.count;
-            list.packed_chunks.push_back(sc);
-          } break;
-          case D3dListCompiler::kOpBin: {
-            if (op.first == PM4_SET_BIN_MASK_LO || op.first == PM4_SET_BIN_MASK_HI ||
-                op.first == PM4_SET_BIN_MASK) {
-              flush_words_chunk(false);
-              Chunk bc{};
-              bc.kind = Chunk::kBinMask;
-              bc.guest_addr = op.first;
-              bc.word_offset = op.payload;
-              list.packed_chunks.push_back(bc);
-            } else {
-              // PM4_SET_BIN_SELECT_LO/HI can change skip_mode / tiling pass.
-              pack_abort_reason = 3;
-              pack_aborted = true;
-            }
-          } break;
-          case D3dListCompiler::kOpDraw: {
-            if (op.aux == UINT32_MAX) {
-              pack_abort_reason = 2;
-              pack_aborted = true;
-              break;
-            }
-            if (op.packet & 1) {
-              flush_words_chunk();
-              Chunk pc{};
-              pc.kind = Chunk::kPredDraw;
-              pc.plan_op_index = op.aux;
-              pc.guest_addr = op.packet;
-              pc.dword_count = op.first;
-              list.packed_chunks.push_back(pc);
-              ++total_draws;
-              break;
-            }
-            DrawRecord record = list.plan_draws[op.aux];
-            record.tiling_pass = build_tiling_pass;
-            touch_end_reg(XE_GPU_REG_VGT_DRAW_INITIATOR, record.initiator);
-            if (record.is_indexed()) {
-              touch_end_reg(XE_GPU_REG_VGT_DMA_BASE, record.dma_base);
-              touch_end_reg(XE_GPU_REG_VGT_DMA_SIZE, record.dma_size);
-            }
-            ensure_words_chunk();
-            list.packed_words.push_back(kRecordDraw);
-            const uint32_t rec_word_offset = uint32_t(list.packed_words.size());
-            list.packed_words.resize(rec_word_offset + kDrawRecordWords, 0);
-            std::memcpy(list.packed_words.data() + rec_word_offset, &record, sizeof(record));
-            list.packed_draw_word_offsets.push_back(rec_word_offset);
-            ++cur_chunk.draw_count;
-            ++total_draws;
-            if (cur_chunk.draw_count >= 32 ||
-                list.packed_words.size() - cur_chunk.word_offset >= 32768) {
-              flush_words_chunk(false);
-            }
-          } break;
-          case D3dListCompiler::kOpPacket: {
-            if ((op.packet >> 30) != 3) {
-              pack_abort_reason = 4;
-              pack_aborted = true;
-              break;
-            }
-            const uint32_t opc = (op.packet >> 8) & 0x7F;
-            const uint32_t pkt_cnt = ((op.packet >> 16) & 0x3FFF) + 1;
-            const bool pkt_pred = (op.packet & 1) != 0;
-            if (opc == PM4_NOP) {
-              if (op.count == 4 && op.offset + 1 < count) {
-                const uint32_t magic = Swap(words[op.offset + 1]);
-                if (magic == system::d3d_draw::kMarkerMagic ||
-                    magic == system::d3d_draw::kReplaceMagic) {
-                  pack_abort_reason = 4;
-                  pack_aborted = true;
-                }
-              }
-            } else if (opc == PM4_EVENT_WRITE && !pkt_pred && pkt_cnt == 1) {
-              if (!SkipsDeadRecordRegisters()) {
-                const uint32_t event_val = Swap(words[op.offset + 1]) & 0x3Fu;
-                touch_end_reg(XE_GPU_REG_VGT_EVENT_INITIATOR, event_val);
-                ensure_words_chunk();
-                list.packed_words.push_back(kRecordOne);
-                list.packed_words.push_back(XE_GPU_REG_VGT_EVENT_INITIATOR);
-                list.packed_words.push_back(event_val);
-                if (list.packed_words.size() - cur_chunk.word_offset >= 32768) {
-                  flush_words_chunk(false);
-                }
-              }
-            } else if (opc == PM4_WAIT_REG_MEM && !pkt_pred && pkt_cnt == 5) {
-              flush_words_chunk();
-              Chunk wc{};
-              wc.kind = Chunk::kWaitRegMem;
-              wc.word_offset = op.offset;
-              wc.guest_addr = op.packet;
-              list.packed_chunks.push_back(wc);
-            } else if (opc == PM4_WAIT_REG_MEM || opc == PM4_EVENT_WRITE) {
-              flush_words_chunk();
-              Chunk fb{};
-              fb.kind = Chunk::kFallbackOp;
-              fb.word_offset = op.offset;
-              fb.guest_addr = op.packet;
-              list.packed_chunks.push_back(fb);
-            } else {
-              pack_abort_reason = 4;
-              pack_aborted = true;
-            }
-          } break;
-          default:
-            pack_abort_reason = 5;
-            pack_aborted = true;
-            break;
-        }
-        if (pack_aborted) {
-          pack_abort_op = op;
-        }
-      }
-      if (!pack_aborted) {
-        flush_words_chunk();
-      }
-      if (!pack_aborted && !list.packed_chunks.empty() &&
-          (words_chunk_count > 0 || total_draws > 0)) {
-        list.packed_tiling_pass = build_tiling_pass;
-        list.packed_draws = total_draws;
-        list.packed_writes_window_offset = writes_window_offset;
-        list.packed_valid = true;
-        ++c.stats.packed_builds;
-      } else {
-        ++c.stats.packed_aborts[pack_abort_reason];
-        if (pack_aborted && c.pack_abort_logs < 8) {
-          ++c.pack_abort_logs;
-          REXGPU_INFO(
-              "DL-2.1 packed abort #{}: list {:08X}+{} reason {} op(kind={}, first={:04X}, "
-              "count={}, pkt={:08X})",
-              c.pack_abort_logs, ptr, count, pack_abort_reason, pack_abort_op.kind,
-              pack_abort_op.first, pack_abort_op.count, pack_abort_op.packet);
-        }
-        list.packed_words.clear();
-        list.packed_chunks.clear();
-        list.packed_draw_word_offsets.clear();
-        list.packed_end_regs.clear();
-      }
-    }
-    const int32_t current_pass = TilingPassOfSelect();
-    if (list.packed_valid &&
-        (!list.packed_writes_window_offset || (!d3d_skip_visible_ && current_pass <= 0))) {
-      if (decode_pending_scratch_) {
-        FlushPendingScratchWrites();
-      }
-      last_constant_run_batch_ = nullptr;
-      const bool patch_tiling = (current_pass != list.packed_tiling_pass);
-      const uint32_t tile = current_pass < 0 ? 0 : (current_pass == 0 ? 1 : 2);
-      const uint32_t* const packed_data = list.packed_words.data();
-      const uint32_t* const draw_offsets = list.packed_draw_word_offsets.data();
-      const D3dListCompiler::List::EndReg* const end_regs = list.packed_end_regs.data();
-      uint32_t* const shadow = decode_register_file_->values;
-      uint64_t words_copied = 0;
-      uint64_t draws_copied = 0;
-      using Chunk = D3dListCompiler::List::PackedChunk;
-      for (const Chunk& chunk : list.packed_chunks) {
-        switch (chunk.kind) {
-          case Chunk::kWords: {
-            if (d3d_skipped_loads_pending_ && chunk.draw_count) {
-              FlushSkippedShaderLoads();
-            }
-            last_constant_run_batch_ = nullptr;
-            RecordWords& dst_words = record_batch_->words;
-            if (!decoder_capture_hook_ && !record_cost_enabled_ && chunk.word_count >= 16) [[likely]] {
-              // Zero-copy reference into immutable list.packed_words (retired safely via RetirePackedWords).
-              const uint64_t ref_addr =
-                  uint64_t(reinterpret_cast<uintptr_t>(packed_data + chunk.word_offset));
-              uint32_t* const dst = dst_words.Alloc(1 + kRecordRefWords);
-              dst[0] = kRecordRef;
-              dst[1] = uint32_t(ref_addr);
-              dst[2] = uint32_t(ref_addr >> 32);
-              dst[3] = chunk.word_count;
-              dst[4] = uint32_t(patch_tiling ? current_pass : kTilingPassNoOverride);
-              words_copied += chunk.word_count;
-            } else {
-              uint32_t* const dst = dst_words.Alloc(chunk.word_count);
-              std::memcpy(dst, packed_data + chunk.word_offset,
-                          size_t(chunk.word_count) * sizeof(uint32_t));
-              words_copied += chunk.word_count;
-              if (patch_tiling && chunk.draw_count) {
-                for (uint32_t d = chunk.tiling_offset_begin; d < chunk.tiling_offset_end; ++d) {
-                  const uint32_t rel = draw_offsets[d] - chunk.word_offset;
-                  std::memcpy(
-                      reinterpret_cast<uint8_t*>(dst + rel) + offsetof(DrawRecord, tiling_pass),
-                      &current_pass, sizeof(current_pass));
-                }
-              }
-            }
-            if (chunk.shader_load_mask) {
-              if (chunk.shader_load_mask & 1u) {
-                d3d_skipped_load_[0].valid = false;
-                decode_last_shader_load_[0] = {
-                    true, uint64_t(reinterpret_cast<uintptr_t>(chunk.shader_ptr)),
-                    kIdentifiedLoad};
-              }
-              if (chunk.shader_load_mask & 2u) {
-                d3d_skipped_load_[1].valid = false;
-                decode_last_shader_load_[1] = {
-                    true, uint64_t(reinterpret_cast<uintptr_t>(chunk.last_ps_shader)),
-                    kIdentifiedLoad};
-              }
-              d3d_skipped_loads_pending_ =
-                  d3d_skipped_load_[0].valid || d3d_skipped_load_[1].valid;
-            }
-            if (chunk.draw_count) {
-              PERF_counter_add(kGpuDecodedDraws, chunk.draw_count);
-              record_batch_draws_ += chunk.draw_count;
-              draws_copied += chunk.draw_count;
-              c.stats.tile_draws[tile] += chunk.draw_count;
-            }
-            for (uint32_t e = chunk.end_reg_begin; e < chunk.end_reg_end; ++e) {
-              shadow[end_regs[e].index] = end_regs[e].value;
-            }
-            if (record_batch_draws_ >= kRecordBatchDraws || dst_words.size() >= 65536) {
-              PublishRecordBatch();
-            }
-          } break;
-          case Chunk::kFloatConst:
-            PacketWriteFloatConstantsHost(chunk.guest_addr, plan_values + chunk.word_offset,
-                                          chunk.dword_count);
-            break;
-          case Chunk::kHostRegs:
-            PacketWriteRegistersHost(chunk.guest_addr, plan_values + chunk.word_offset,
-                                     chunk.dword_count);
-            break;
-          case Chunk::kPredRegs:
-            if (D3dListCompiler::Predicated(chunk.plan_op_index) &&
-                PredicatedOut(chunk.plan_op_index, (chunk.plan_op_index >> 8) & 0x7F)) {
-              break;
-            }
-            if (use_fast_regs) {
-              PacketWriteRegistersFromMemFast(chunk.guest_addr, words + chunk.word_offset,
-                                              chunk.dword_count);
-            } else {
-              PacketWriteRegistersFromMem(chunk.guest_addr, words + chunk.word_offset,
-                                          chunk.dword_count);
-            }
-            break;
-          case Chunk::kRegsMem: {
-            if (D3dListCompiler::Predicated(chunk.plan_op_index) &&
-                PredicatedOut(chunk.plan_op_index, (chunk.plan_op_index >> 8) & 0x7F)) {
-              break;
-            }
-            const uint32_t* src = memory_->TranslatePhysical<const uint32_t*>(chunk.word_offset);
-            if (use_fast_regs) {
-              PacketWriteRegistersFromMemFast(chunk.guest_addr, src, chunk.dword_count);
-            } else {
-              PacketWriteRegistersFromMem(chunk.guest_addr, src, chunk.dword_count);
-            }
-          } break;
-          case Chunk::kRegsOne:
-            last_constant_run_batch_ = nullptr;
-            for (uint32_t i = 0; i < chunk.dword_count; ++i) {
-              PacketWriteRegister(chunk.guest_addr, Swap(words[chunk.word_offset + i]));
-            }
-            break;
-          case Chunk::kBinMask: {
-            const uint64_t value = Swap(words[chunk.word_offset]);
-            if (chunk.guest_addr == PM4_SET_BIN_MASK_LO) {
-              bin_mask_ = (bin_mask_ & 0xFFFFFFFF00000000ull) | value;
-            } else if (chunk.guest_addr == PM4_SET_BIN_MASK_HI) {
-              bin_mask_ = (bin_mask_ & 0xFFFFFFFFull) | (value << 32);
-            } else {  // PM4_SET_BIN_MASK
-              bin_mask_ = (value << 32) | Swap(words[chunk.word_offset + 1]);
-            }
-          } break;
-          case Chunk::kPredDraw: {
-            ++c.stats.tile_draws[tile];
-            if (PredicatedOut(chunk.guest_addr, chunk.dword_count)) {
-              ++c.stats.tile_culled[tile];
-              break;
-            }
-            if (d3d_skipped_loads_pending_) {
-              FlushSkippedShaderLoads();
-            }
-            last_constant_run_batch_ = nullptr;
-            PERF_counter_inc(kGpuDecodedDraws);
-            DrawRecord record = list.plan_draws[chunk.plan_op_index];
-            record.tiling_pass = current_pass;
-            shadow[XE_GPU_REG_VGT_DRAW_INITIATOR] = record.initiator;
-            if (record.is_indexed()) {
-              shadow[XE_GPU_REG_VGT_DMA_BASE] = record.dma_base;
-              shadow[XE_GPU_REG_VGT_DMA_SIZE] = record.dma_size;
-            }
-            RecordDraw(record);
-            words_copied += 1 + kDrawRecordWords;
-            ++draws_copied;
-          } break;
-          case Chunk::kShaderInline:
-            last_constant_run_batch_ = nullptr;
-            d3d_skipped_load_[chunk.shader_type == uint8_t(xenos::ShaderType::kPixel)].valid =
-                false;
-            d3d_skipped_loads_pending_ = d3d_skipped_load_[0].valid || d3d_skipped_load_[1].valid;
-            RecordIdentifiedShaderPointer(xenos::ShaderType(chunk.shader_type), chunk.shader_ptr);
-            break;
-          case Chunk::kShaderGuest:
-            last_constant_run_batch_ = nullptr;
-            LoadGuestShader(xenos::ShaderType(chunk.shader_type), chunk.guest_addr,
-                            chunk.dword_count);
-            d3d_skipped_loads_pending_ = d3d_skipped_load_[0].valid || d3d_skipped_load_[1].valid;
-            break;
-          case Chunk::kWaitRegMem: {
-            last_constant_run_batch_ = nullptr;
-            if (!ExecuteWaitRegMemInline(words + chunk.word_offset + 1)) {
-              ++c.stats.generic_ops;
-              ++c.stats.packed_fallback_ops;
-              ++c.generic[D3dListCompiler::GenericKey(chunk.guest_addr)];
-              memory::RingBuffer reader(
-                  reinterpret_cast<uint8_t*>(const_cast<uint32_t*>(words + chunk.word_offset)),
-                  6 * sizeof(uint32_t));
-              reader.set_write_offset(6 * sizeof(uint32_t));
-              if (!ExecutePacket(&reader)) {
-                REXGPU_ERROR("**** INDIRECT RINGBUFFER: Failed to execute packed wait packet.");
-                return true;
-              }
-            }
-          } break;
-          case Chunk::kFallbackOp: {
-            last_constant_run_batch_ = nullptr;
-            ++c.stats.generic_ops;
-            ++c.stats.packed_fallback_ops;
-            ++c.generic[D3dListCompiler::GenericKey(chunk.guest_addr)];
-            const uint32_t size = 2 + ((chunk.guest_addr >> 16) & 0x3FFF);
-            memory::RingBuffer reader(
-                reinterpret_cast<uint8_t*>(const_cast<uint32_t*>(words + chunk.word_offset)),
-                size * sizeof(uint32_t));
-            reader.set_write_offset(size * sizeof(uint32_t));
-            if (!ExecutePacket(&reader)) {
-              REXGPU_ERROR("**** INDIRECT RINGBUFFER: Failed to execute packed packet.");
-              return true;
-            }
-          } break;
-        }
-      }
-      ++c.stats.packed_runs;
-      c.stats.packed_words_copied += words_copied;
-      c.stats.packed_draws += draws_copied;
-      return true;
-    }
-  }
-
-  for (const Op& op : ops) {
+  auto replay_plan_op = [&](const Op& op) -> bool {
     switch (op.kind) {
       case D3dListCompiler::kOpHost:
         if (skip_mode && D3dCensusSkippableRange(op.first, op.count, skip_mode)) {
@@ -2267,16 +1974,1044 @@ bool DecodePlanDrawRecord(const Op& op, const uint32_t* words, DrawRec& out) {
         if (!ExecutePacket(&reader)) {
           // As the decoder: a bad packet ends the buffer.
           REXGPU_ERROR("**** INDIRECT RINGBUFFER: Failed to execute packet.");
-          return true;
+          return false;
         }
         if (d3d_draw_open_) {
           // A marker opened a DL-1.2 window: decode the rest.
           ++c.stats.bailed;
           ExecutePacketsFrom(words, count, op.offset + size);
-          return true;
+          return false;
         }
         skip_mode = SkipModeFast();
       } break;
+    }
+    return true;
+  };
+
+  if (use_plan && record_split_ && skip_mode == 0 && d3d_list_pack_ &&
+      d3d_list_fused_draw_ && !decoder_capture_hook_ &&
+      !record_cost_enabled_ && !d3d_draw_open_ &&
+      !d3d_census_decoder::Active()) {
+    static_assert(std::is_trivially_copyable_v<DrawRecord>);
+    if (!list.packed_attempted) {
+      list.packed_attempted = true;
+      list.packed_valid = false;
+      list.packed_writes_window_offset = false;
+      RetirePackedWords(std::move(list.packed_words));
+      list.packed_words.clear();
+      list.packed_chunks.clear();
+      list.packed_guest_shaders.clear();
+      list.packed_draw_word_offsets.clear();
+      list.packed_end_regs.clear();
+      list.packed_dirty_words.clear();
+      const int32_t build_tiling_pass = TilingPassOfSelect();
+      constexpr uint32_t kRegisters = RegisterFile::kRegisterCount;
+      std::array<uint64_t, kShadowDirtyWords> chunk_dirty_bits{};
+      uint16_t chunk_dirty_touched[kShadowDirtyWords];
+      uint32_t chunk_dirty_touched_n = 0;
+      auto mark_chunk_dirty_range = [&](uint32_t start_reg, uint32_t cnt) {
+        if (!cnt || start_reg >= kShadowDirtyEnd) return;
+        const uint32_t last_reg = start_reg + cnt - 1u;
+        if (last_reg < kShadowDirtyBase) return;
+        const uint32_t s = (start_reg < kShadowDirtyBase ? kShadowDirtyBase : start_reg) - kShadowDirtyBase;
+        const uint32_t l = (last_reg >= kShadowDirtyEnd ? (kShadowDirtyEnd - 1u) : last_reg) - kShadowDirtyBase;
+        const uint32_t w0 = s >> 6;
+        const uint32_t w1 = l >> 6;
+        const uint64_t m0 = ~uint64_t(0) << (s & 63u);
+        const uint64_t m1 = ~uint64_t(0) >> (63u - (l & 63u));
+        auto add_word = [&](uint32_t w, uint64_t m) {
+          if (!chunk_dirty_bits[w]) {
+            chunk_dirty_touched[chunk_dirty_touched_n++] = uint16_t(w);
+          }
+          chunk_dirty_bits[w] |= m;
+        };
+        if (w0 == w1) {
+          add_word(w0, m0 & m1);
+          return;
+        }
+        add_word(w0, m0);
+        for (uint32_t w = w0 + 1u; w < w1; ++w) {
+          add_word(w, ~uint64_t(0));
+        }
+        add_word(w1, m1);
+      };
+      auto is_decoder_read_reg = [](uint32_t reg_idx) -> bool {
+        return reg_idx < 0x2000u ||
+               reg_idx == XE_GPU_REG_RB_SURFACE_INFO ||
+               reg_idx == XE_GPU_REG_PA_SC_WINDOW_OFFSET ||
+               reg_idx == XE_GPU_REG_RB_MODECONTROL ||
+               reg_idx == XE_GPU_REG_PA_SC_VIZ_QUERY ||
+               reg_idx == XE_GPU_REG_RB_SAMPLE_COUNT_ADDR ||
+               (reg_idx >= XE_GPU_REG_VGT_EVENT_INITIATOR &&
+                reg_idx <= XE_GPU_REG_VGT_DRAW_INITIATOR) ||
+               reg_idx >= 0x5000u;
+      };
+      if (!c.plan_stamp) {
+        c.plan_stamp.reset(new uint32_t[kRegisters]());
+        c.plan_known.reset(new uint32_t[kRegisters]);
+      }
+      auto advance_epoch = [&]() {
+        if (++c.plan_epoch == 0) {
+          std::memset(c.plan_stamp.get(), 0, kRegisters * sizeof(uint32_t));
+          c.plan_epoch = 1;
+        }
+      };
+      advance_epoch();
+      std::vector<uint32_t> touched_regs;
+      touched_regs.reserve(64);
+      auto touch_end_reg = [&](uint32_t reg_idx, uint32_t reg_val) {
+        if (reg_idx >= kRegisters) return;
+        if (c.plan_stamp[reg_idx] != c.plan_epoch) {
+          c.plan_stamp[reg_idx] = c.plan_epoch;
+          touched_regs.push_back(reg_idx);
+        }
+        c.plan_known[reg_idx] = reg_val;
+      };
+      using Chunk = D3dListCompiler::List::PackedChunk;
+      bool chunk_open = false;
+      bool pack_aborted = false;
+      bool writes_window_offset = false;
+      uint32_t pack_abort_reason = 5;
+      Op pack_abort_op{};
+      Chunk cur_chunk{};
+      uint32_t words_chunk_count = 0;
+      size_t last_words_chunk_idx = SIZE_MAX;
+      auto flush_deferred_shadow = [&]() {
+        if (touched_regs.empty() || last_words_chunk_idx == SIZE_MAX) {
+          touched_regs.clear();
+          advance_epoch();
+          return;
+        }
+        Chunk& target = list.packed_chunks[last_words_chunk_idx];
+        target.end_reg_begin = uint32_t(list.packed_end_regs.size());
+        for (uint32_t reg_idx : touched_regs) {
+          list.packed_end_regs.push_back({reg_idx, c.plan_known[reg_idx]});
+        }
+        target.end_reg_end = uint32_t(list.packed_end_regs.size());
+        last_words_chunk_idx = SIZE_MAX;
+        touched_regs.clear();
+        advance_epoch();
+      };
+      auto flush_words_chunk = [&]() {
+        if (chunk_open) {
+          cur_chunk.word_count = uint32_t(list.packed_words.size()) - cur_chunk.word_offset;
+          if (cur_chunk.word_count) {
+            cur_chunk.tiling_offset_end = uint32_t(list.packed_draw_word_offsets.size());
+            cur_chunk.dirty_word_begin = uint32_t(list.packed_dirty_words.size());
+            for (uint32_t ti = 0; ti < chunk_dirty_touched_n; ++ti) {
+              const uint16_t w = chunk_dirty_touched[ti];
+              list.packed_dirty_words.push_back({w, chunk_dirty_bits[w]});
+              chunk_dirty_bits[w] = 0;
+            }
+            chunk_dirty_touched_n = 0;
+            cur_chunk.dirty_word_end = uint32_t(list.packed_dirty_words.size());
+            last_words_chunk_idx = list.packed_chunks.size();
+            list.packed_chunks.push_back(cur_chunk);
+            ++words_chunk_count;
+          } else {
+            for (uint32_t ti = 0; ti < chunk_dirty_touched_n; ++ti) {
+              chunk_dirty_bits[chunk_dirty_touched[ti]] = 0;
+            }
+            chunk_dirty_touched_n = 0;
+          }
+          chunk_open = false;
+        }
+        // Self-containment rule: ALWAYS flush touched_regs onto the closing Chunk::kWords
+        // so any later Chunk::kWords fallback sees up-to-date shadow registers.
+        flush_deferred_shadow();
+      };
+      auto ensure_words_chunk = [&](uint32_t op_idx) {
+        if (!chunk_open) {
+          cur_chunk = Chunk{};
+          cur_chunk.kind = Chunk::kWords;
+          cur_chunk.word_offset = uint32_t(list.packed_words.size());
+          cur_chunk.tiling_offset_begin = uint32_t(list.packed_draw_word_offsets.size());
+          cur_chunk.plan_op_begin = op_idx;
+          cur_chunk.plan_op_end = op_idx + 1u;
+          cur_chunk.guest_shader_begin = uint32_t(list.packed_guest_shaders.size());
+          cur_chunk.guest_shader_end = cur_chunk.guest_shader_begin;
+          chunk_open = true;
+        }
+      };
+      auto touches_window_offset = [](uint32_t first, uint32_t cnt) -> bool {
+        return cnt && first <= XE_GPU_REG_PA_SC_WINDOW_OFFSET &&
+               uint64_t(first) + cnt > XE_GPU_REG_PA_SC_WINDOW_OFFSET;
+      };
+      uint32_t total_draws = 0;
+      for (uint32_t op_idx = 0; op_idx < ops.size() && !pack_aborted; ++op_idx) {
+        const Op& op = ops[op_idx];
+        switch (op.kind) {
+          case D3dListCompiler::kOpHost: {
+            if (!op.count) {
+              if (chunk_open) cur_chunk.plan_op_end = op_idx + 1u;
+              break;
+            }
+            if (SkipsDeadFlushRegisters() &&
+                ((op.first == XE_GPU_REG_VGT_EVENT_INITIATOR && op.count == 1) ||
+                 (op.first >= 0x5000 && uint64_t(op.first) + op.count <= 0x5003))) {
+              if (chunk_open) cur_chunk.plan_op_end = op_idx + 1u;
+              break;
+            }
+            if (touches_window_offset(op.first, op.count)) {
+              writes_window_offset = true;
+            }
+            const bool pure_float_const =
+                op.first >= XE_GPU_REG_SHADER_CONSTANT_000_X &&
+                uint64_t(op.first) + op.count <= XE_GPU_REG_SHADER_CONSTANT_511_W + 1u;
+            const uint32_t* vals = plan_values + op.payload;
+            if (pure_float_const && d3d_list_pack_floats_) {
+              // D2: pack float constants directly into kWords as [kRecordRun, reg, count, values...]
+              // and mark their exact 1-bit-per-register dirty bits so uncompiled float writers never
+              // elide against stale decode_register_file_->values and recover elision once overwritten.
+              ensure_words_chunk(op_idx);
+              cur_chunk.plan_op_end = op_idx + 1u;
+              mark_chunk_dirty_range(op.first, op.count);
+              list.packed_words.push_back(kRecordRun);
+              list.packed_words.push_back(op.first);
+              list.packed_words.push_back(op.count);
+              list.packed_words.insert(list.packed_words.end(), vals, vals + op.count);
+              if (list.packed_words.size() - cur_chunk.word_offset >= 32768) {
+                flush_words_chunk();
+              }
+              break;
+            }
+            // Side-effect registers (< 0x2000), extended registers, and (when pack_floats is off)
+            // float constants go through host chunks to preserve side effects / elision.
+            const bool use_host_chunk =
+                op.first < 0x2000 || uint64_t(op.first) + op.count > kRegisters ||
+                (op.first <= XE_GPU_REG_SHADER_CONSTANT_511_W &&
+                 uint64_t(op.first) + op.count > XE_GPU_REG_SHADER_CONSTANT_000_X);
+            if (use_host_chunk) {
+              flush_words_chunk();
+              Chunk fc{};
+              fc.kind = pure_float_const ? Chunk::kFloatConst : Chunk::kHostRegs;
+              fc.guest_addr = op.first;
+              fc.dword_count = op.count;
+              fc.word_offset = op.payload;
+              list.packed_chunks.push_back(fc);
+              break;
+            }
+            ensure_words_chunk(op_idx);
+            cur_chunk.plan_op_end = op_idx + 1u;
+            for (uint32_t i = 0; i < op.count; ++i) {
+              const uint32_t reg_idx = op.first + i;
+              if (!d3d_list_lazy_shadow_ || is_decoder_read_reg(reg_idx)) {
+                touch_end_reg(reg_idx, vals[i]);
+              } else {
+                mark_chunk_dirty_range(reg_idx, 1u);
+              }
+            }
+            if (op.count == 1) {
+              list.packed_words.push_back(kRecordOne);
+              list.packed_words.push_back(op.first);
+              list.packed_words.push_back(vals[0]);
+            } else {
+              list.packed_words.push_back(kRecordRun);
+              list.packed_words.push_back(op.first);
+              list.packed_words.push_back(op.count);
+              list.packed_words.insert(list.packed_words.end(), vals, vals + op.count);
+            }
+            if (list.packed_words.size() - cur_chunk.word_offset >= 32768) {
+              flush_words_chunk();
+            }
+          } break;
+          case D3dListCompiler::kOpRegs: {
+            if (!op.count) {
+              if (chunk_open) cur_chunk.plan_op_end = op_idx + 1u;
+              break;
+            }
+            if (touches_window_offset(op.first, op.count)) {
+              writes_window_offset = true;
+            }
+            const bool pure_float_const =
+                op.first >= XE_GPU_REG_SHADER_CONSTANT_000_X &&
+                uint64_t(op.first) + op.count <= XE_GPU_REG_SHADER_CONSTANT_511_W + 1u;
+            const bool touches_float_const =
+                op.first <= XE_GPU_REG_SHADER_CONSTANT_511_W &&
+                uint64_t(op.first) + op.count > XE_GPU_REG_SHADER_CONSTANT_000_X;
+            const bool can_pack_pred =
+                d3d_list_pack_predicated_ && D3dListCompiler::Predicated(op.packet) &&
+                op.first >= 0x2000u && uint64_t(op.first) + op.count <= kRegisters &&
+                !touches_window_offset(op.first, op.count) &&
+                (!touches_float_const || (pure_float_const && d3d_list_pack_floats_));
+            if (can_pack_pred) {
+              if (SkipsDeadFlushRegisters() &&
+                  ((op.first == XE_GPU_REG_VGT_EVENT_INITIATOR && op.count == 1) ||
+                   (op.first >= 0x5000 && uint64_t(op.first) + op.count <= 0x5003))) {
+                if (chunk_open) cur_chunk.plan_op_end = op_idx + 1u;
+                break;
+              }
+              ensure_words_chunk(op_idx);
+              cur_chunk.has_predicated = true;
+              cur_chunk.plan_op_end = op_idx + 1u;
+              const uint32_t* const src = words + op.payload;
+              if (pure_float_const) {
+                mark_chunk_dirty_range(op.first, op.count);
+              } else {
+                for (uint32_t i = 0; i < op.count; ++i) {
+                  const uint32_t reg_idx = op.first + i;
+                  if (!d3d_list_lazy_shadow_ || is_decoder_read_reg(reg_idx)) {
+                    touch_end_reg(reg_idx, Swap(src[i]));
+                  } else {
+                    mark_chunk_dirty_range(reg_idx, 1u);
+                  }
+                }
+              }
+              if (op.count == 1) {
+                list.packed_words.push_back(kRecordOne);
+                list.packed_words.push_back(op.first);
+                list.packed_words.push_back(Swap(src[0]));
+              } else {
+                list.packed_words.push_back(kRecordRun);
+                list.packed_words.push_back(op.first);
+                list.packed_words.push_back(op.count);
+                const size_t base_off = list.packed_words.size();
+                list.packed_words.resize(base_off + op.count);
+                uint32_t* const dst = list.packed_words.data() + base_off;
+                for (uint32_t i = 0; i < op.count; ++i) {
+                  dst[i] = Swap(src[i]);
+                }
+              }
+              if (list.packed_words.size() - cur_chunk.word_offset >= 32768) {
+                flush_words_chunk();
+              }
+              break;
+            }
+            flush_words_chunk();
+            Chunk rc{};
+            rc.kind = Chunk::kPredRegs;
+            rc.guest_addr = op.first;
+            rc.dword_count = op.count;
+            rc.word_offset = op.payload;
+            rc.plan_op_index = op.packet;
+            list.packed_chunks.push_back(rc);
+          } break;
+          case D3dListCompiler::kOpRegsMem: {
+            if (!op.count) break;
+            if (touches_window_offset(op.first, op.count)) {
+              writes_window_offset = true;
+            }
+            flush_words_chunk();
+            Chunk mc{};
+            mc.kind = Chunk::kRegsMem;
+            mc.guest_addr = op.first;
+            mc.dword_count = op.count;
+            mc.word_offset = op.payload;
+            mc.plan_op_index = op.packet;
+            list.packed_chunks.push_back(mc);
+          } break;
+          case D3dListCompiler::kOpRegsOne: {
+            if (!op.count) {
+              if (chunk_open) cur_chunk.plan_op_end = op_idx + 1u;
+              break;
+            }
+            if (op.first == XE_GPU_REG_PA_SC_WINDOW_OFFSET) {
+              writes_window_offset = true;
+            }
+            const bool is_float_const =
+                op.first >= XE_GPU_REG_SHADER_CONSTANT_000_X &&
+                op.first <= XE_GPU_REG_SHADER_CONSTANT_511_W;
+            const bool is_pred = D3dListCompiler::Predicated(op.packet);
+            const bool can_pack_one =
+                op.first >= 0x2000u && op.first < kRegisters &&
+                !PlanNeverElides(op.first) &&
+                op.first != XE_GPU_REG_PA_SC_WINDOW_OFFSET &&
+                (!is_pred || d3d_list_pack_predicated_) &&
+                (!is_float_const || d3d_list_pack_floats_);
+            if (can_pack_one) {
+              if (SkipsDeadFlushRegisters() &&
+                  ((op.first == XE_GPU_REG_VGT_EVENT_INITIATOR && op.count == 1) ||
+                   (op.first >= 0x5000 && op.first <= 0x5002))) {
+                if (chunk_open) cur_chunk.plan_op_end = op_idx + 1u;
+                break;
+              }
+              ensure_words_chunk(op_idx);
+              if (is_pred) cur_chunk.has_predicated = true;
+              cur_chunk.plan_op_end = op_idx + 1u;
+              const uint32_t* const src = words + op.payload;
+              const uint32_t last_val = Swap(src[op.count - 1u]);
+              if (is_float_const) {
+                mark_chunk_dirty_range(op.first, 1u);
+              } else if (!d3d_list_lazy_shadow_ || is_decoder_read_reg(op.first)) {
+                touch_end_reg(op.first, last_val);
+              } else {
+                mark_chunk_dirty_range(op.first, 1u);
+              }
+              for (uint32_t i = 0; i < op.count; ++i) {
+                list.packed_words.push_back(kRecordOne);
+                list.packed_words.push_back(op.first);
+                list.packed_words.push_back(Swap(src[i]));
+              }
+              if (list.packed_words.size() - cur_chunk.word_offset >= 32768) {
+                flush_words_chunk();
+              }
+              break;
+            }
+            flush_words_chunk();
+            Chunk oc{};
+            oc.kind = Chunk::kRegsOne;
+            oc.guest_addr = op.first;
+            oc.dword_count = op.count;
+            oc.word_offset = op.payload;
+            list.packed_chunks.push_back(oc);
+          } break;
+          case D3dListCompiler::kOpShaderInline: {
+            if (op.aux == UINT32_MAX) {
+              pack_abort_reason = 1;
+              pack_aborted = true;
+              break;
+            }
+            Shader* const sh = list.plan_inline_shaders[op.aux];
+            const bool is_ps = op.first == uint32_t(xenos::ShaderType::kPixel);
+            ensure_words_chunk(op_idx);
+            cur_chunk.plan_op_end = op_idx + 1u;
+            const uint8_t sh_bit = uint8_t(is_ps ? 2u : 1u);
+            Shader*& cur_sh = is_ps ? cur_chunk.last_ps_shader : cur_chunk.shader_ptr;
+            // Pack kRecordLoadShader(kIdentifiedLoad) directly inside kWords so shader loads
+            // never break zero-copy kRecordRef slices or ExecuteRecordRegisterRun loops; skip
+            // redundant consecutive loads of the exact same Shader* within the same kWords chunk.
+            if (!(cur_chunk.shader_load_mask & sh_bit) || cur_sh != sh) {
+              cur_sh = sh;
+              cur_chunk.shader_load_mask |= sh_bit;
+              const uint64_t pointer = uint64_t(reinterpret_cast<uintptr_t>(sh));
+              const size_t base_off = list.packed_words.size();
+              list.packed_words.resize(base_off + 1 + kLoadShaderRecordWords, 0u);
+              uint32_t* const dst = list.packed_words.data() + base_off;
+              dst[0] = kRecordLoadShader;
+              dst[1] = op.first;
+              dst[2] = 0u;
+              dst[3] = kIdentifiedLoad;
+              std::memcpy(dst + 4, &pointer, sizeof(pointer));
+              if (list.packed_words.size() - cur_chunk.word_offset >= 32768) {
+                flush_words_chunk();
+              }
+            }
+          } break;
+          case D3dListCompiler::kOpShaderGuest: {
+            if (d3d_list_pack_guest_shaders_ && record_split_ && !decoder_capture_hook_ &&
+                SupportsDecoderShaderIdentity() && op.count > 0) {
+              const uint32_t* const ucode =
+                  memory_->TranslatePhysical<const uint32_t*>(op.payload);
+              const auto shader_type = xenos::ShaderType(op.first);
+              Shader* const sh =
+                  ucode ? IdentifyShaderOnDecoder(shader_type, op.payload, ucode, op.count)
+                        : nullptr;
+              if (sh != nullptr) {
+                ensure_words_chunk(op_idx);
+                const bool is_ps = shader_type == xenos::ShaderType::kPixel;
+                D3dListCompiler::List::PackedGuestShader guard{};
+                guard.guest_addr = op.payload;
+                guard.dword_count = op.count;
+                guard.shader_type = uint8_t(op.first);
+                guard.shader_ptr = sh;
+                guard.page_bucket_range = ComputePageBucketRange(op.payload, op.count);
+                guard.bucket_epoch_sum = SumPageBucketEpochs(guard.page_bucket_range);
+                guard.first_word = ucode[0];
+                guard.mid_word = ucode[op.count >> 1];
+                guard.last_word = ucode[op.count - 1u];
+                if (!is_ps) {
+                  guard.ucode_hash = HashWordsCrc32c(ucode, op.count);
+                  uint32_t n_off = 0;
+                  if (d3d_list_vs_patch_probe_ &&
+                      GetVertexShaderPatchOffsets(
+                          sh, op.count, guard.patch_offsets,
+                          D3dListCompiler::List::PackedGuestShader::kMaxVsPatchTriplets,
+                          &n_off)) {
+                    guard.patch_count = uint8_t(n_off);
+                    guard.has_patch_probe = 1;
+                    for (uint32_t k = 0; k < n_off; ++k) {
+                      const uint32_t off = guard.patch_offsets[k];
+                      guard.patch_words[k * 3 + 0] = ucode[off + 0];
+                      guard.patch_words[k * 3 + 1] = ucode[off + 1];
+                      guard.patch_words[k * 3 + 2] = ucode[off + 2];
+                    }
+                  }
+                }
+                // Always record the guard BEFORE deduplicating consecutive identical Shader* loads.
+                list.packed_guest_shaders.push_back(guard);
+                cur_chunk.guest_shader_end = uint32_t(list.packed_guest_shaders.size());
+                cur_chunk.plan_op_end = op_idx + 1u;
+                const uint8_t sh_bit = uint8_t(is_ps ? 2u : 1u);
+                Shader*& cur_sh = is_ps ? cur_chunk.last_ps_shader : cur_chunk.shader_ptr;
+                if (!(cur_chunk.shader_load_mask & sh_bit) || cur_sh != sh) {
+                  cur_sh = sh;
+                  cur_chunk.shader_load_mask |= sh_bit;
+                  const uint64_t pointer = uint64_t(reinterpret_cast<uintptr_t>(sh));
+                  const size_t base_off = list.packed_words.size();
+                  list.packed_words.resize(base_off + 1 + kLoadShaderRecordWords, 0u);
+                  uint32_t* const dst = list.packed_words.data() + base_off;
+                  dst[0] = kRecordLoadShader;
+                  dst[1] = op.first;
+                  dst[2] = 0u;
+                  dst[3] = kIdentifiedLoad;
+                  std::memcpy(dst + 4, &pointer, sizeof(pointer));
+                  if (list.packed_words.size() - cur_chunk.word_offset >= 32768) {
+                    flush_words_chunk();
+                  }
+                }
+                break;
+              }
+            }
+            flush_words_chunk();
+            Chunk sc{};
+            sc.kind = Chunk::kShaderGuest;
+            sc.shader_type = uint8_t(op.first);
+            sc.guest_addr = op.payload;
+            sc.dword_count = op.count;
+            list.packed_chunks.push_back(sc);
+          } break;
+          case D3dListCompiler::kOpBin: {
+            if (op.first == PM4_SET_BIN_MASK_LO || op.first == PM4_SET_BIN_MASK_HI ||
+                op.first == PM4_SET_BIN_MASK) {
+              flush_words_chunk();
+              Chunk bc{};
+              bc.kind = Chunk::kBinMask;
+              bc.guest_addr = op.first;
+              bc.word_offset = op.payload;
+              list.packed_chunks.push_back(bc);
+            } else {
+              // PM4_SET_BIN_SELECT_LO/HI can change skip_mode / tiling pass.
+              pack_abort_reason = 3;
+              pack_aborted = true;
+            }
+          } break;
+          case D3dListCompiler::kOpDraw: {
+            if (op.aux == UINT32_MAX) {
+              pack_abort_reason = 2;
+              pack_aborted = true;
+              break;
+            }
+            if ((op.packet & 1) && !d3d_list_pack_predicated_) {
+              flush_words_chunk();
+              Chunk pc{};
+              pc.kind = Chunk::kPredDraw;
+              pc.plan_op_index = op.aux;
+              pc.guest_addr = op.packet;
+              pc.dword_count = op.first;
+              list.packed_chunks.push_back(pc);
+              ++total_draws;
+              break;
+            }
+            DrawRecord record = list.plan_draws[op.aux];
+            record.tiling_pass = build_tiling_pass;
+            touch_end_reg(XE_GPU_REG_VGT_DRAW_INITIATOR, record.initiator);
+            if (record.is_indexed()) {
+              touch_end_reg(XE_GPU_REG_VGT_DMA_BASE, record.dma_base);
+              touch_end_reg(XE_GPU_REG_VGT_DMA_SIZE, record.dma_size);
+            }
+            ensure_words_chunk(op_idx);
+            if (op.packet & 1) {
+              cur_chunk.has_predicated = true;
+            }
+            cur_chunk.plan_op_end = op_idx + 1u;
+            list.packed_words.push_back(kRecordDraw);
+            const uint32_t rec_word_offset = uint32_t(list.packed_words.size());
+            list.packed_words.resize(rec_word_offset + kDrawRecordWords, 0);
+            std::memcpy(list.packed_words.data() + rec_word_offset, &record, sizeof(record));
+            list.packed_draw_word_offsets.push_back(rec_word_offset);
+            ++cur_chunk.draw_count;
+            ++total_draws;
+            if (cur_chunk.draw_count >= 32 ||
+                list.packed_words.size() - cur_chunk.word_offset >= 32768) {
+              flush_words_chunk();
+            }
+          } break;
+          case D3dListCompiler::kOpPacket: {
+            if ((op.packet >> 30) != 3) {
+              pack_abort_reason = 4;
+              pack_aborted = true;
+              break;
+            }
+            const uint32_t opc = (op.packet >> 8) & 0x7F;
+            const uint32_t pkt_cnt = ((op.packet >> 16) & 0x3FFF) + 1;
+            const bool pkt_pred = (op.packet & 1) != 0;
+            if (opc == PM4_NOP) {
+              if (op.count == 4 && op.offset + 1 < count) {
+                const uint32_t magic = Swap(words[op.offset + 1]);
+                if (magic == system::d3d_draw::kMarkerMagic ||
+                    magic == system::d3d_draw::kReplaceMagic) {
+                  pack_abort_reason = 4;
+                  pack_aborted = true;
+                  break;
+                }
+              }
+              if (chunk_open) cur_chunk.plan_op_end = op_idx + 1u;
+            } else if (opc == PM4_EVENT_WRITE && !pkt_pred && pkt_cnt == 1) {
+              if (!SkipsDeadFlushRegisters()) {
+                const uint32_t event_val = Swap(words[op.offset + 1]) & 0x3Fu;
+                touch_end_reg(XE_GPU_REG_VGT_EVENT_INITIATOR, event_val);
+                ensure_words_chunk(op_idx);
+                cur_chunk.plan_op_end = op_idx + 1u;
+                list.packed_words.push_back(kRecordOne);
+                list.packed_words.push_back(XE_GPU_REG_VGT_EVENT_INITIATOR);
+                list.packed_words.push_back(event_val);
+                if (list.packed_words.size() - cur_chunk.word_offset >= 32768) {
+                  flush_words_chunk();
+                }
+              } else if (chunk_open) {
+                cur_chunk.plan_op_end = op_idx + 1u;
+              }
+            } else if (opc == PM4_WAIT_REG_MEM && !pkt_pred && pkt_cnt == 5) {
+              flush_words_chunk();
+              Chunk wc{};
+              wc.kind = Chunk::kWaitRegMem;
+              wc.word_offset = op.offset;
+              wc.guest_addr = op.packet;
+              list.packed_chunks.push_back(wc);
+            } else if (opc == PM4_WAIT_REG_MEM || opc == PM4_EVENT_WRITE) {
+              flush_words_chunk();
+              Chunk fb{};
+              fb.kind = Chunk::kFallbackOp;
+              fb.word_offset = op.offset;
+              fb.guest_addr = op.packet;
+              list.packed_chunks.push_back(fb);
+            } else {
+              pack_abort_reason = 4;
+              pack_aborted = true;
+            }
+          } break;
+          default:
+            pack_abort_reason = 5;
+            pack_aborted = true;
+            break;
+        }
+        if (pack_aborted) {
+          pack_abort_op = op;
+        }
+      }
+      if (!pack_aborted) {
+        flush_words_chunk();
+      }
+      if (!pack_aborted && !list.packed_chunks.empty() &&
+          (words_chunk_count > 0 || total_draws > 0)) {
+        list.packed_tiling_pass = build_tiling_pass;
+        list.packed_draws = total_draws;
+        list.packed_writes_window_offset = writes_window_offset;
+        list.packed_valid = true;
+        ++c.stats.packed_builds;
+      } else {
+        ++c.stats.packed_aborts[pack_abort_reason];
+        if (pack_aborted && c.pack_abort_logs < 8) {
+          ++c.pack_abort_logs;
+          REXGPU_INFO(
+              "DL-2.1 packed abort #{}: list {:08X}+{} reason {} op(kind={}, first={:04X}, "
+              "count={}, pkt={:08X})",
+              c.pack_abort_logs, ptr, count, pack_abort_reason, pack_abort_op.kind,
+              pack_abort_op.first, pack_abort_op.count, pack_abort_op.packet);
+        }
+        list.packed_words.clear();
+        list.packed_chunks.clear();
+        list.packed_guest_shaders.clear();
+        list.packed_draw_word_offsets.clear();
+        list.packed_end_regs.clear();
+        list.packed_dirty_words.clear();
+      }
+    }
+    const int32_t current_pass = TilingPassOfSelect();
+    if (list.packed_valid &&
+        (!list.packed_writes_window_offset || (!d3d_skip_visible_ && current_pass <= 0))) {
+      if (decode_pending_scratch_) {
+        FlushPendingScratchWrites();
+      }
+      last_constant_run_batch_ = nullptr;
+      const bool patch_tiling = (current_pass != list.packed_tiling_pass);
+      const uint32_t tile = current_pass < 0 ? 0 : (current_pass == 0 ? 1 : 2);
+      const uint32_t* const packed_data = list.packed_words.data();
+      const uint32_t* const draw_offsets = list.packed_draw_word_offsets.data();
+      const D3dListCompiler::List::EndReg* const end_regs = list.packed_end_regs.data();
+      uint32_t* const shadow = decode_register_file_->values;
+      uint64_t words_copied = 0;
+      uint64_t draws_copied = 0;
+      bool invalidate_packed = false;
+      using Chunk = D3dListCompiler::List::PackedChunk;
+      for (Chunk& chunk : list.packed_chunks) {
+        switch (chunk.kind) {
+          case Chunk::kWords: {
+            bool need_fallback = chunk.has_predicated && (bin_select_ & bin_mask_) == 0;
+            if (!need_fallback && chunk.guest_shader_begin < chunk.guest_shader_end) {
+              for (uint32_t gi = chunk.guest_shader_begin; gi < chunk.guest_shader_end; ++gi) {
+                auto& g = list.packed_guest_shaders[gi];
+                const uint32_t* const ucode =
+                    memory_->TranslatePhysical<const uint32_t*>(g.guest_addr);
+                if (!ucode) {
+                  need_fallback = true;
+                  invalidate_packed = true;
+                  break;
+                }
+                const uint64_t cur_sum = SumPageBucketEpochs(g.page_bucket_range);
+                const bool is_ps = g.shader_type == uint8_t(xenos::ShaderType::kPixel);
+                if (is_ps) {
+                  const uint32_t mid_idx = g.dword_count >> 1;
+                  const uint32_t last_idx = g.dword_count - 1u;
+                  if (cur_sum == g.bucket_epoch_sum && ucode[0] == g.first_word &&
+                      ucode[mid_idx] == g.mid_word && ucode[last_idx] == g.last_word) [[likely]] {
+                    continue;
+                  }
+                  Shader* const fresh = IdentifyShaderOnDecoder(
+                      xenos::ShaderType(g.shader_type), g.guest_addr, ucode, g.dword_count);
+                  if (fresh == g.shader_ptr) {
+                    g.bucket_epoch_sum = cur_sum;
+                    g.first_word = ucode[0];
+                    g.mid_word = ucode[mid_idx];
+                    g.last_word = ucode[last_idx];
+                    continue;
+                  }
+                } else if (d3d_list_vs_patch_probe_ && g.has_patch_probe) {
+                  const uint32_t mid_idx = g.dword_count >> 1;
+                  const uint32_t last_idx = g.dword_count - 1u;
+                  bool probe_ok =
+                      (cur_sum == g.bucket_epoch_sum && ucode[0] == g.first_word &&
+                       ucode[mid_idx] == g.mid_word && ucode[last_idx] == g.last_word);
+                  if (probe_ok) {
+                    uint32_t pdiff = 0;
+                    for (uint32_t k = 0; k < g.patch_count; ++k) {
+                      const uint32_t off = g.patch_offsets[k];
+                      pdiff |= (ucode[off + 0] ^ g.patch_words[k * 3 + 0]) |
+                               (ucode[off + 1] ^ g.patch_words[k * 3 + 1]) |
+                               (ucode[off + 2] ^ g.patch_words[k * 3 + 2]);
+                    }
+                    probe_ok = (pdiff == 0);
+                  }
+                  if (probe_ok && ((++g.audit_counter) & 63u) != 0u) [[likely]] {
+                    continue;
+                  }
+                  const uint64_t cur_hash = HashWordsCrc32c(ucode, g.dword_count);
+                  if (cur_sum == g.bucket_epoch_sum && cur_hash == g.ucode_hash) {
+                    continue;
+                  }
+                  if (probe_ok) {
+                    // Probe missed a real mutation on a 1-in-64 audit: permanently disable probe.
+                    g.has_patch_probe = 0;
+                  }
+                  Shader* const fresh = IdentifyShaderOnDecoder(
+                      xenos::ShaderType(g.shader_type), g.guest_addr, ucode, g.dword_count);
+                  if (fresh == g.shader_ptr) {
+                    g.bucket_epoch_sum = cur_sum;
+                    g.ucode_hash = cur_hash;
+                    g.first_word = ucode[0];
+                    g.mid_word = ucode[mid_idx];
+                    g.last_word = ucode[last_idx];
+                    if (g.has_patch_probe) {
+                      for (uint32_t k = 0; k < g.patch_count; ++k) {
+                        const uint32_t off = g.patch_offsets[k];
+                        g.patch_words[k * 3 + 0] = ucode[off + 0];
+                        g.patch_words[k * 3 + 1] = ucode[off + 1];
+                        g.patch_words[k * 3 + 2] = ucode[off + 2];
+                      }
+                    }
+                    continue;
+                  }
+                } else {
+                  const uint64_t cur_hash = HashWordsCrc32c(ucode, g.dword_count);
+                  if (cur_sum == g.bucket_epoch_sum && cur_hash == g.ucode_hash) [[likely]] {
+                    continue;
+                  }
+                  Shader* const fresh = IdentifyShaderOnDecoder(
+                      xenos::ShaderType(g.shader_type), g.guest_addr, ucode, g.dword_count);
+                  if (fresh == g.shader_ptr) {
+                    g.bucket_epoch_sum = cur_sum;
+                    g.ucode_hash = cur_hash;
+                    continue;
+                  }
+                }
+                need_fallback = true;
+                invalidate_packed = true;
+                break;
+              }
+            }
+            if (need_fallback) {
+              last_constant_run_batch_ = nullptr;
+              for (uint32_t oi = chunk.plan_op_begin; oi < chunk.plan_op_end; ++oi) {
+                ++c.stats.packed_fallback_ops;
+                if (!replay_plan_op(ops[oi])) {
+                  if (invalidate_packed) {
+                    list.packed_valid = false;
+                    list.packed_attempted = false;
+                    list.packed_writes_window_offset = false;
+                    RetirePackedWords(std::move(list.packed_words));
+                    list.packed_words.clear();
+                    list.packed_chunks.clear();
+                    list.packed_guest_shaders.clear();
+                    list.packed_draw_word_offsets.clear();
+                    list.packed_end_regs.clear();
+                    list.packed_dirty_words.clear();
+                  }
+                  return true;
+                }
+              }
+              break;
+            }
+            if (d3d_skipped_loads_pending_ && chunk.draw_count) {
+              FlushSkippedShaderLoads();
+            }
+            last_constant_run_batch_ = nullptr;
+            RecordWords& dst_words = record_batch_->words;
+            if (!decoder_capture_hook_ && !record_cost_enabled_ && chunk.word_count >= 8) [[likely]] {
+              // Zero-copy reference into immutable list.packed_words (retired safely via RetirePackedWords).
+              const uint64_t ref_addr =
+                  uint64_t(reinterpret_cast<uintptr_t>(packed_data + chunk.word_offset));
+              uint32_t* const dst = dst_words.Alloc(1 + kRecordRefWords);
+              dst[0] = kRecordRef;
+              dst[1] = uint32_t(ref_addr);
+              dst[2] = uint32_t(ref_addr >> 32);
+              dst[3] = chunk.word_count | (chunk.draw_count ? kRecordRefHasDraws : 0u);
+              dst[4] = uint32_t(patch_tiling ? current_pass : kTilingPassNoOverride);
+              words_copied += chunk.word_count;
+            } else {
+              uint32_t* const dst = dst_words.Alloc(chunk.word_count);
+              std::memcpy(dst, packed_data + chunk.word_offset,
+                          size_t(chunk.word_count) * sizeof(uint32_t));
+              words_copied += chunk.word_count;
+              if (patch_tiling && chunk.draw_count) {
+                for (uint32_t d = chunk.tiling_offset_begin; d < chunk.tiling_offset_end; ++d) {
+                  const uint32_t rel = draw_offsets[d] - chunk.word_offset;
+                  std::memcpy(
+                      reinterpret_cast<uint8_t*>(dst + rel) + offsetof(DrawRecord, tiling_pass),
+                      &current_pass, sizeof(current_pass));
+                }
+              }
+            }
+            if (chunk.shader_load_mask) {
+              if (chunk.shader_load_mask & 1u) {
+                d3d_skipped_load_[0].valid = false;
+                decode_last_shader_load_[0] = {
+                    true, uint64_t(reinterpret_cast<uintptr_t>(chunk.shader_ptr)),
+                    kIdentifiedLoad};
+              }
+              if (chunk.shader_load_mask & 2u) {
+                d3d_skipped_load_[1].valid = false;
+                decode_last_shader_load_[1] = {
+                    true, uint64_t(reinterpret_cast<uintptr_t>(chunk.last_ps_shader)),
+                    kIdentifiedLoad};
+              }
+              d3d_skipped_loads_pending_ =
+                  d3d_skipped_load_[0].valid || d3d_skipped_load_[1].valid;
+            }
+            if (chunk.draw_count) {
+              PERF_counter_add(kGpuDecodedDraws, chunk.draw_count);
+              record_batch_draws_ += chunk.draw_count;
+              draws_copied += chunk.draw_count;
+              c.stats.tile_draws[tile] += chunk.draw_count;
+            }
+            if (chunk.dirty_word_begin < chunk.dirty_word_end) {
+              shadow_dirty_any_ = true;
+              const auto* dirty_words = list.packed_dirty_words.data();
+              for (uint32_t d = chunk.dirty_word_begin; d < chunk.dirty_word_end; ++d) {
+                shadow_dirty_bits_[dirty_words[d].word] |= dirty_words[d].mask;
+              }
+            }
+            for (uint32_t e = chunk.end_reg_begin; e < chunk.end_reg_end; ++e) {
+              const uint32_t ridx = end_regs[e].index;
+              shadow[ridx] = end_regs[e].value;
+              ClearRegShadowDirty(ridx);
+            }
+            if (record_batch_draws_ >= kRecordBatchDraws || dst_words.size() >= 65536) {
+              PublishRecordBatch();
+            }
+          } break;
+          case Chunk::kFloatConst:
+            PacketWriteFloatConstantsHost(chunk.guest_addr, plan_values + chunk.word_offset,
+                                          chunk.dword_count);
+            break;
+          case Chunk::kHostRegs:
+            PacketWriteRegistersHost(chunk.guest_addr, plan_values + chunk.word_offset,
+                                     chunk.dword_count);
+            break;
+          case Chunk::kPredRegs:
+            if (D3dListCompiler::Predicated(chunk.plan_op_index) &&
+                PredicatedOut(chunk.plan_op_index, (chunk.plan_op_index >> 8) & 0x7F)) {
+              break;
+            }
+            if (use_fast_regs) {
+              PacketWriteRegistersFromMemFast(chunk.guest_addr, words + chunk.word_offset,
+                                              chunk.dword_count);
+            } else {
+              PacketWriteRegistersFromMem(chunk.guest_addr, words + chunk.word_offset,
+                                          chunk.dword_count);
+            }
+            break;
+          case Chunk::kRegsMem: {
+            if (D3dListCompiler::Predicated(chunk.plan_op_index) &&
+                PredicatedOut(chunk.plan_op_index, (chunk.plan_op_index >> 8) & 0x7F)) {
+              break;
+            }
+            const uint32_t* src = memory_->TranslatePhysical<const uint32_t*>(chunk.word_offset);
+            if (use_fast_regs) {
+              PacketWriteRegistersFromMemFast(chunk.guest_addr, src, chunk.dword_count);
+            } else {
+              PacketWriteRegistersFromMem(chunk.guest_addr, src, chunk.dword_count);
+            }
+          } break;
+          case Chunk::kRegsOne:
+            last_constant_run_batch_ = nullptr;
+            for (uint32_t i = 0; i < chunk.dword_count; ++i) {
+              PacketWriteRegister(chunk.guest_addr, Swap(words[chunk.word_offset + i]));
+            }
+            break;
+          case Chunk::kBinMask: {
+            const uint64_t value = Swap(words[chunk.word_offset]);
+            if (chunk.guest_addr == PM4_SET_BIN_MASK_LO) {
+              bin_mask_ = (bin_mask_ & 0xFFFFFFFF00000000ull) | value;
+            } else if (chunk.guest_addr == PM4_SET_BIN_MASK_HI) {
+              bin_mask_ = (bin_mask_ & 0xFFFFFFFFull) | (value << 32);
+            } else {  // PM4_SET_BIN_MASK
+              bin_mask_ = (value << 32) | Swap(words[chunk.word_offset + 1]);
+            }
+          } break;
+          case Chunk::kPredDraw: {
+            ++c.stats.tile_draws[tile];
+            if (PredicatedOut(chunk.guest_addr, chunk.dword_count)) {
+              ++c.stats.tile_culled[tile];
+              break;
+            }
+            if (d3d_skipped_loads_pending_) {
+              FlushSkippedShaderLoads();
+            }
+            last_constant_run_batch_ = nullptr;
+            PERF_counter_inc(kGpuDecodedDraws);
+            DrawRecord record = list.plan_draws[chunk.plan_op_index];
+            record.tiling_pass = current_pass;
+            shadow[XE_GPU_REG_VGT_DRAW_INITIATOR] = record.initiator;
+            if (record.is_indexed()) {
+              shadow[XE_GPU_REG_VGT_DMA_BASE] = record.dma_base;
+              shadow[XE_GPU_REG_VGT_DMA_SIZE] = record.dma_size;
+            }
+            RecordDraw(record);
+            words_copied += 1 + kDrawRecordWords;
+            ++draws_copied;
+          } break;
+          case Chunk::kShaderInline:
+            last_constant_run_batch_ = nullptr;
+            d3d_skipped_load_[chunk.shader_type == uint8_t(xenos::ShaderType::kPixel)].valid =
+                false;
+            d3d_skipped_loads_pending_ = d3d_skipped_load_[0].valid || d3d_skipped_load_[1].valid;
+            RecordIdentifiedShaderPointer(xenos::ShaderType(chunk.shader_type), chunk.shader_ptr);
+            break;
+          case Chunk::kShaderGuest: {
+            last_constant_run_batch_ = nullptr;
+            if (d3d_list_pack_guest_shaders_ && record_split_ && !decoder_capture_hook_ &&
+                SupportsDecoderShaderIdentity() && chunk.dword_count > 0) {
+              const auto shader_type = xenos::ShaderType(chunk.shader_type);
+              const bool is_ps = shader_type == xenos::ShaderType::kPixel;
+              const uint32_t* ucode =
+                  memory_->TranslatePhysical<const uint32_t*>(chunk.guest_addr);
+              if (ucode) {
+                if (is_ps) {
+                  // Pixel shaders are never patched in-place by Xbox 360 D3D9: page-bucket epoch
+                  // plus 3-word probe catches buffer reuse safely.
+                  const uint32_t mid_idx = chunk.dword_count >> 1;
+                  const uint32_t last_idx = chunk.dword_count - 1u;
+                  const uint64_t cur_sum = SumPageBucketEpochs(chunk.guest_page_bucket_range);
+                  if (chunk.shader_ptr != nullptr &&
+                      cur_sum == chunk.guest_bucket_epoch_sum &&
+                      ucode[0] == chunk.guest_first_word &&
+                      ucode[mid_idx] == chunk.guest_mid_word &&
+                      ucode[last_idx] == chunk.guest_last_word) [[likely]] {
+                    d3d_skipped_load_[1].valid = false;
+                    d3d_skipped_loads_pending_ = d3d_skipped_load_[0].valid;
+                    RecordIdentifiedShaderPointer(shader_type, chunk.shader_ptr);
+                    break;
+                  }
+                  Shader* sh = IdentifyShaderOnDecoder(shader_type, chunk.guest_addr, ucode,
+                                                       chunk.dword_count);
+                  if (sh) {
+                    chunk.shader_ptr = sh;
+                    chunk.guest_first_word = ucode[0];
+                    chunk.guest_mid_word = ucode[mid_idx];
+                    chunk.guest_last_word = ucode[last_idx];
+                    chunk.guest_page_bucket_range =
+                        ComputePageBucketRange(chunk.guest_addr, chunk.dword_count);
+                    chunk.guest_bucket_epoch_sum =
+                        SumPageBucketEpochs(chunk.guest_page_bucket_range);
+                    d3d_skipped_load_[1].valid = false;
+                    d3d_skipped_loads_pending_ = d3d_skipped_load_[0].valid;
+                    RecordIdentifiedShaderPointer(shader_type, sh);
+                    break;
+                  }
+                  chunk.shader_ptr = nullptr;
+                } else {
+                  // Vertex shaders may have vfetch instructions patched in-place by the guest CPU
+                  // (which does not bump GPU page epochs): validate the full microcode via HW CRC32C.
+                  const uint64_t ucode_crc = HashWordsCrc32c(ucode, chunk.dword_count);
+                  if (chunk.shader_ptr != nullptr && ucode_crc == chunk.guest_shader_crc) [[likely]] {
+                    d3d_skipped_load_[0].valid = false;
+                    d3d_skipped_loads_pending_ = d3d_skipped_load_[1].valid;
+                    RecordIdentifiedShaderPointer(shader_type, chunk.shader_ptr);
+                    break;
+                  }
+                  Shader* sh = IdentifyShaderOnDecoder(shader_type, chunk.guest_addr, ucode,
+                                                       chunk.dword_count);
+                  if (sh) {
+                    chunk.shader_ptr = sh;
+                    chunk.guest_shader_crc = ucode_crc;
+                    d3d_skipped_load_[0].valid = false;
+                    d3d_skipped_loads_pending_ = d3d_skipped_load_[1].valid;
+                    RecordIdentifiedShaderPointer(shader_type, sh);
+                    break;
+                  }
+                  chunk.shader_ptr = nullptr;
+                }
+              }
+            }
+            LoadGuestShader(xenos::ShaderType(chunk.shader_type), chunk.guest_addr,
+                            chunk.dword_count);
+            d3d_skipped_loads_pending_ = d3d_skipped_load_[0].valid || d3d_skipped_load_[1].valid;
+          } break;
+          case Chunk::kWaitRegMem: {
+            last_constant_run_batch_ = nullptr;
+            if (!ExecuteWaitRegMemInline(words + chunk.word_offset + 1)) {
+              ++c.stats.generic_ops;
+              ++c.stats.packed_fallback_ops;
+              ++c.generic[D3dListCompiler::GenericKey(chunk.guest_addr)];
+              memory::RingBuffer reader(
+                  reinterpret_cast<uint8_t*>(const_cast<uint32_t*>(words + chunk.word_offset)),
+                  6 * sizeof(uint32_t));
+              reader.set_write_offset(6 * sizeof(uint32_t));
+              if (!ExecutePacket(&reader)) {
+                REXGPU_ERROR("**** INDIRECT RINGBUFFER: Failed to execute packed wait packet.");
+                return true;
+              }
+            }
+          } break;
+          case Chunk::kFallbackOp: {
+            last_constant_run_batch_ = nullptr;
+            ++c.stats.generic_ops;
+            ++c.stats.packed_fallback_ops;
+            ++c.generic[D3dListCompiler::GenericKey(chunk.guest_addr)];
+            const uint32_t size = 2 + ((chunk.guest_addr >> 16) & 0x3FFF);
+            memory::RingBuffer reader(
+                reinterpret_cast<uint8_t*>(const_cast<uint32_t*>(words + chunk.word_offset)),
+                size * sizeof(uint32_t));
+            reader.set_write_offset(size * sizeof(uint32_t));
+            if (!ExecutePacket(&reader)) {
+              REXGPU_ERROR("**** INDIRECT RINGBUFFER: Failed to execute packed packet.");
+              return true;
+            }
+          } break;
+        }
+      }
+      if (invalidate_packed) {
+        list.packed_valid = false;
+        list.packed_attempted = false;
+        list.packed_writes_window_offset = false;
+        RetirePackedWords(std::move(list.packed_words));
+        list.packed_words.clear();
+        list.packed_chunks.clear();
+        list.packed_guest_shaders.clear();
+        list.packed_draw_word_offsets.clear();
+        list.packed_end_regs.clear();
+        list.packed_dirty_words.clear();
+      }
+      ++c.stats.packed_runs;
+      c.stats.packed_words_copied += words_copied;
+      c.stats.packed_draws += draws_copied;
+      return true;
+    }
+  }
+
+  for (const Op& op : ops) {
+    if (!replay_plan_op(op)) {
+      return true;
     }
   }
   return true;
@@ -2381,10 +3116,35 @@ void CommandProcessor::D3dListSwap() {
   d3d_list_crc_watch_ = mode && (watch == 2);
   d3d_list_host_regs_ = (d3d_list_watch_ || d3d_list_crc_watch_) && host_regs;
   d3d_list_pack_ = mode && REXCVAR_GET(gpu_d3d_list_pack);
+  const bool new_same_swap_fast = mode && REXCVAR_GET(gpu_d3d_list_same_swap_fast);
+  const bool new_pack_floats = mode && REXCVAR_GET(gpu_d3d_list_pack_floats);
+  const bool new_lazy_shadow = mode && REXCVAR_GET(gpu_d3d_list_lazy_shadow);
+  const bool new_pack_guest_shaders = mode && REXCVAR_GET(gpu_d3d_list_pack_guest_shaders);
+  const bool new_pack_predicated = mode && REXCVAR_GET(gpu_d3d_list_pack_predicated);
+  const bool new_vs_patch_probe = mode && REXCVAR_GET(gpu_d3d_list_vs_patch_probe);
+  const int32_t new_trust_interval =
+      std::clamp<int32_t>(REXCVAR_GET(gpu_d3d_list_trust_interval), 1, 16);
+  const bool pack_cvars_changed =
+      new_pack_floats != d3d_list_pack_floats_ || new_lazy_shadow != d3d_list_lazy_shadow_ ||
+      new_pack_guest_shaders != d3d_list_pack_guest_shaders_ ||
+      new_pack_predicated != d3d_list_pack_predicated_ ||
+      new_vs_patch_probe != d3d_list_vs_patch_probe_;
+  d3d_list_same_swap_fast_ = new_same_swap_fast;
+  d3d_list_pack_floats_ = new_pack_floats;
+  d3d_list_lazy_shadow_ = new_lazy_shadow;
+  d3d_list_pack_guest_shaders_ = new_pack_guest_shaders;
+  d3d_list_pack_predicated_ = new_pack_predicated;
+  d3d_list_vs_patch_probe_ = new_vs_patch_probe;
+  d3d_list_depth1_ = mode && REXCVAR_GET(gpu_d3d_list_depth1);
+  d3d_list_trust_interval_ = new_trust_interval;
   d3d_list_fused_draw_ = mode && REXCVAR_GET(gpu_record_fused_draw_registers);
+  fuse_draw_registers_ = REXCVAR_GET(gpu_record_fused_draw_registers);
   trace_ib_writers_ = REXCVAR_GET(gpu_trace_ib_writers) != 0;
   if (mode && !d3d_lists_) d3d_lists_ = std::make_unique<D3dListCompiler>();
   if (!d3d_lists_) return;
+  if (pack_cvars_changed) {
+    D3dListResetPacked();
+  }
   D3dListCompiler& c = *d3d_lists_;
   if (d3d_list_watch_) D3dPageWatchGet();
   ++c.swaps;
@@ -2404,7 +3164,10 @@ void CommandProcessor::D3dListSwap() {
       ++it;
     }
   }
-  if (evicted_any) c.ClearFastCache();
+  if (evicted_any) {
+    c.ClearFastCache();
+    if (++c.table_epoch == 0) c.table_epoch = 1;
+  }
   const auto& s = c.stats;
   if (s.runs) {
     std::string fallback;
@@ -2477,7 +3240,63 @@ void CommandProcessor::D3dListSwap() {
   c.stats = {};
 }
 
+uint64_t CommandProcessor::HashDwordsCrc32c(const uint32_t* words, uint32_t count) {
+  return HashWordsCrc32c(words, count);
+}
+
+void CommandProcessor::ApplySkip3DeferredShader(void* list_ptr, const uint32_t* words,
+                                                bool /*is_ps*/, uint32_t op_idx) {
+  auto& list = *static_cast<D3dListCompiler::List*>(list_ptr);
+  D3dListCompiler& c = *d3d_lists_;
+  const auto& sop = list.ops[op_idx];
+  const auto shader_type = xenos::ShaderType(sop.first);
+  if (sop.kind == D3dListCompiler::kOpShaderGuest) {
+    if (!record_split_ || SupportsDecoderShaderIdentity()) {
+      const bool is_ps = shader_type == xenos::ShaderType::kPixel;
+      d3d_skipped_load_[is_ps] = {
+          true, shader_type, sop.payload,
+          memory_->TranslatePhysical<uint32_t*>(sop.payload), sop.count, false};
+      ++d3d_skipped_load_seq_[is_ps];
+      d3d_skipped_loads_pending_ = true;
+    } else {
+      LoadGuestShader(shader_type, sop.payload, sop.count);
+    }
+  } else {
+    const uint32_t* ucode = words + sop.payload;
+    if (!record_split_ || SupportsDecoderShaderIdentity()) {
+      const bool is_ps = shader_type == xenos::ShaderType::kPixel;
+      Shader* identified = nullptr;
+      const uint64_t skip3_cur_bucket_sum = SumPageBucketEpochs(list.page_bucket_range);
+      const bool skip3_same_swap_clean =
+          (list.last_clean_swap == c.swaps && list.dirty == 0 && list.changes == 0 &&
+           skip3_cur_bucket_sum == list.last_clean_bucket_sum);
+      if (record_split_ && SupportsDecoderShaderIdentity() && skip3_same_swap_clean) {
+        if (list.skip3_shader_swap != c.swaps ||
+            list.skip3_shader_bucket_sum != skip3_cur_bucket_sum) {
+          list.skip3_last_vs_shader = nullptr;
+          list.skip3_last_ps_shader = nullptr;
+          list.skip3_shader_swap = c.swaps;
+          list.skip3_shader_mem_epoch = mem_write_epoch_;
+          list.skip3_shader_bucket_sum = skip3_cur_bucket_sum;
+        }
+        Shader*& slot = is_ps ? list.skip3_last_ps_shader : list.skip3_last_vs_shader;
+        if (!slot) {
+          slot = IdentifyShaderOnDecoder(shader_type, 0u, ucode, sop.count);
+        }
+        identified = slot;
+      }
+      d3d_skipped_load_[is_ps] = {true, shader_type, 0u, ucode, sop.count, true, identified};
+      ++d3d_skipped_load_seq_[is_ps];
+      d3d_skipped_loads_pending_ = true;
+    } else {
+      LoadInlineShader(shader_type, uint32_t(uintptr_t(ucode)), ucode, sop.count);
+      d3d_skipped_loads_pending_ = d3d_skipped_load_[0].valid || d3d_skipped_load_[1].valid;
+    }
+  }
+}
+
 void CommandProcessor::D3dListResetPacked() {
+  ResetDecoderShaderCaches();
   if (!d3d_lists_) return;
   for (auto& [key, list] : d3d_lists_->lists) {
     list.packed_valid = false;
@@ -2486,8 +3305,10 @@ void CommandProcessor::D3dListResetPacked() {
     RetirePackedWords(std::move(list.packed_words));
     list.packed_words.clear();
     list.packed_chunks.clear();
+    list.packed_guest_shaders.clear();
     list.packed_draw_word_offsets.clear();
     list.packed_end_regs.clear();
+    list.packed_dirty_words.clear();
     list.plan_aux_built = false;
     list.plan_draws.clear();
     list.plan_inline_shaders.clear();

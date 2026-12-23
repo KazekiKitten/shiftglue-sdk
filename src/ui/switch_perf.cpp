@@ -92,6 +92,7 @@ Result __real_bqDequeueBuffer(Binder* b, bool async, u32 width, u32 height, s32 
 void __real_svcSleepThread(s64 nano);
 void RexSwitchPerfPresentQuiesce(NWindow* nw);
 void RexSwitchPerfSetThreadName(u32 handle, const char* name);
+int RexSwitchSystemCore(void);
 }
 
 namespace {
@@ -136,6 +137,8 @@ struct Slot {
   u64 ui_ticks = 0;
 };
 Slot g_slots[kMaxThreads];
+extern "C" void RexSpecLoadReport(FILE* f);
+
 // Exclusive core for the hottest guest thread (the game's main thread): -1 = off. See ApplyExclusiveCore.
 std::atomic<int> g_exclusive_core{-1};
 std::atomic<bool> g_light_core{false};
@@ -164,7 +167,24 @@ std::atomic<u32> g_num_hitches{0};
 Sample g_samples[kMaxSamples];
 size_t g_sample_count = 0;
 
-std::atomic<u64> g_counters[kCounterCount];
+constexpr unsigned kCounterShards = 8;
+struct alignas(64) CounterShard {
+  std::atomic<u64> c[kCounterCount];
+};
+CounterShard g_counter_shards[kCounterShards];
+
+inline std::atomic<u64>& CounterOf(unsigned id) {
+  const uintptr_t tls = reinterpret_cast<uintptr_t>(armGetTls());
+  return g_counter_shards[(tls >> 9) & (kCounterShards - 1)].c[id];
+}
+
+inline u64 CounterRead(unsigned id) {
+  u64 sum = 0;
+  for (const CounterShard& shard : g_counter_shards) {
+    sum += shard.c[id].load(std::memory_order_relaxed);
+  }
+  return sum;
+}
 
 /*
  * Wrapped libnx calls (see the file header): how many, how much time inside and, where it makes
@@ -249,6 +269,7 @@ constexpr size_t kModeCount = sizeof(kModes) / sizeof(kModes[0]);
  */
 std::atomic<bool> g_ab_active{false};
 std::atomic<u32> g_skip_mask{0};
+std::atomic<bool> g_perf_count_calls{false};
 
 extern "C" void RexSwitchPerfToggleAb(void) {
   const bool new_value = !g_ab_active.load(std::memory_order_relaxed);
@@ -421,13 +442,18 @@ void ApplyExclusiveCore(FILE* f, const std::vector<size_t>& order) {
   }
 }
 
-void Report(u64 elapsed_ticks, u64 tick_freq, u64 counters_last[kCounterCount],
+void Report(u64& report_start, u64 tick_freq, u64 counters_last[kCounterCount],
             const char* mode) {
+  // Snapshot wall tick, counters and thread ticks together inside Report() so any scheduler delay
+  // before Report() runs never skews the wall-clock denominator against the counter deltas.
+  const u64 snap_now = armGetSystemTick();
+  const u64 elapsed_ticks = snap_now > report_start ? (snap_now - report_start) : 1;
+  report_start = snap_now;
   const double seconds = double(elapsed_ticks) / double(tick_freq);
 
   u64 counters_now[kCounterCount];
   for (unsigned i = 0; i < kCounterCount; ++i) {
-    counters_now[i] = g_counters[i].load(std::memory_order_relaxed);
+    counters_now[i] = CounterRead(i);
   }
 
   // CPU of each thread over the interval, as % of one core.
@@ -507,7 +533,7 @@ void Report(u64 elapsed_ticks, u64 tick_freq, u64 counters_last[kCounterCount],
   // Mix clipping before conversion to 16 bits (21 samples above 1.0, 22 buffers with a peak of 0.98 or
   // more, 23 maximum peak of the interval in ten-thousandths) and the console mode, for the crackling
   // in handheld mode.
-  const u64 audio_peak = g_counters[23].exchange(0, std::memory_order_relaxed);
+  const u64 audio_peak = g_counter_shards[0].c[23].exchange(0, std::memory_order_relaxed);
   std::fprintf(f,
                "     audio: %.0f client blocks mixed, %.0f requests without data, "
                "%.0f/%.0f audout buffers with non-zero PCM, %.0f saturated samples (above 1.0 before clipping), "
@@ -858,6 +884,7 @@ void Report(u64 elapsed_ticks, u64 tick_freq, u64 counters_last[kCounterCount],
       }
     }
   }
+  RexSpecLoadReport(f);
   std::fputc('\n', f);
   std::fclose(f);
 }
@@ -881,7 +908,7 @@ struct TicOverlay {
 
   void Boot(u64 now) {
     tic = now;
-    presented = g_counters[0].load(std::memory_order_relaxed);
+    presented = CounterRead(0);
     // Publish what is known right away: the resolution is valid from the first instant (g_resolution
     // starts at 1280x720 and the game corrects it when choosing the video mode), so the overlay's RES
     // row can show up even before the first frame.
@@ -896,7 +923,7 @@ struct TicOverlay {
       return;
     }
     const double seconds = double(now - tic) / double(freq);
-    const u64 presented_now = g_counters[0].load(std::memory_order_relaxed);
+    const u64 presented_now = CounterRead(0);
     const double fps = seconds > 0.0 ? double(presented_now - presented) / seconds : 0.0;
     media[pos] = fps;
     pos = (pos + 1) % 10;
@@ -1018,6 +1045,14 @@ void ProfilerMain(void*) {
   const bool report = rex::cvar::GetFlagByName("switch_profile_report") != "false";
   if (!report) sample_stacks = false;
 
+  // W6-B4: gate per-call cross-core atomic fetch_add counters behind switch_perf_count_calls
+  // (off by default; automatically enabled when stack sampling is active).
+  {
+    const std::string cc_v = rex::cvar::GetFlagByName("switch_perf_count_calls");
+    const bool count_calls = (cc_v == "true" || cc_v == "1") || sample_stacks;
+    g_perf_count_calls.store(count_calls, std::memory_order_relaxed);
+  }
+
   // blur-nx (2026-11-16, #197): the sampler pauses a thread, reads its context and stack and resumes it every tick, and its own
   // cost appears in no CPU table; the title's switch_profile_stacks_ms (read by name, 1 to 100) sets the tick. 5 to 10 ms keeps a
   // usable profile with a fifth to a tenth of the pauses.
@@ -1030,7 +1065,7 @@ void ProfilerMain(void*) {
 
   u64 counters_last[kCounterCount]{};
   for (unsigned i = 0; i < kCounterCount; ++i) {
-    counters_last[i] = g_counters[i].load(std::memory_order_relaxed);
+    counters_last[i] = CounterRead(i);
   }
   if (report) RexSwitchEnsureLogDir();
   if (FILE* f = report ? std::fopen(ReportPath().c_str(), "w") : nullptr) {
@@ -1040,6 +1075,18 @@ void ProfilerMain(void*) {
       std::fprintf(f, "Stack sampling: active (%" PRIu64 " ms)\n", sample_interval_ns / 1000000ULL);
     } else {
       std::fprintf(f, "Stack sampling: disabled\n");
+    }
+    {
+      const std::string stack_v = rex::cvar::GetFlagByName("switch_profile_stacks");
+      const std::string stack_ms = rex::cvar::GetFlagByName("switch_profile_stacks_ms");
+      const int stack_src = static_cast<int>(rex::cvar::GetFlagSource("switch_profile_stacks"));
+      bool flag_exists = false;
+      if (FILE* fl = std::fopen(StackFlagPath().c_str(), "r")) {
+        flag_exists = true;
+        std::fclose(fl);
+      }
+      std::fprintf(f, "Stack sampling config: switch_profile_stacks='%s' (source %d), switch_profile_stacks_ms='%s', flag file %s\n",
+                   stack_v.c_str(), stack_src, stack_ms.c_str(), flag_exists ? "present" : "absent");
     }
     const FpcrCost fpcr = MeasureFpcrCost(tick_freq);
     std::fprintf(f,
@@ -1057,7 +1104,11 @@ void ProfilerMain(void*) {
   // snapshotted (before SD card I/O), and schedule the next report separately
   // so SD write stalls never shrink the denominator of the next interval.
   u64 report_start = armGetSystemTick();
-  if (report) Report(1, tick_freq, counters_last, "startup");
+  if (report) {
+    u64 startup_start = report_start > 1 ? report_start - 1 : 0;
+    Report(startup_start, tick_freq, counters_last, "startup");
+    report_start = startup_start;
+  }
   u64 next_report_due = armGetSystemTick() + kReportSeconds * tick_freq;
 
   size_t rr = 0;
@@ -1113,7 +1164,22 @@ void ProfilerMain(void*) {
     // Once per second, FPS and resolution for the overlay (the profile report runs every 10 s).
     overlay.Step(now, tick_freq, true);
     if (report && now >= next_report_due) {
-      Report(now - report_start, tick_freq, counters_last, kModes[mode_index].name);
+      // Lower priority below GPU/Audio/game threads (0x2B..0x30) while sorting samples and writing SD I/O,
+      // but keep all cores eligible (mask unchanged, preferring system_core if present) and stay above
+      // idle priority 0x3B so a saturated Core 3 never starves Report() for tens of seconds.
+      s32 report_core = -2;
+      u64 report_mask = 0;
+      const int system_core = RexSwitchSystemCore();
+      const bool moved = system_core >= 0 &&
+                         R_SUCCEEDED(svcGetThreadCoreMask(&report_core, &report_mask, CUR_THREAD_HANDLE)) &&
+                         R_SUCCEEDED(svcSetThreadCoreMask(CUR_THREAD_HANDLE, system_core,
+                                                          report_mask | (1ull << system_core)));
+      svcSetThreadPriority(CUR_THREAD_HANDLE, 0x34);
+      Report(report_start, tick_freq, counters_last, kModes[mode_index].name);
+      if (moved) {
+        svcSetThreadCoreMask(CUR_THREAD_HANDLE, report_core, report_mask);
+      }
+      svcSetThreadPriority(CUR_THREAD_HANDLE, 0x2A);
       if (g_ab_active.load(std::memory_order_relaxed)) {
         mode_index = (mode_index + 1) % kModeCount;
         g_skip_mask.store(kModes[mode_index].mask, std::memory_order_relaxed);
@@ -1122,7 +1188,6 @@ void ProfilerMain(void*) {
           g_ab_active.store(false, std::memory_order_relaxed);
         }
       }
-      report_start = now;
       next_report_due = armGetSystemTick() + kReportSeconds * tick_freq;
     }
   }
@@ -1169,6 +1234,9 @@ Result __wrap_threadClose(Thread* t) {
 
 /* libnx calls that cost IPC or walk memory. See g_calls. */
 Result __wrap_nvFenceWait(NvFence* f, s32 timeout_us) {
+  if (!g_perf_count_calls.load(std::memory_order_relaxed)) [[likely]] {
+    return __real_nvFenceWait(f, timeout_us);
+  }
   const u64 from = armGetSystemTick();
   const Result rc = __real_nvFenceWait(f, timeout_us);
   Note(timeout_us == 0 ? kFenceQuery : kFenceWait, from);
@@ -1176,6 +1244,9 @@ Result __wrap_nvFenceWait(NvFence* f, s32 timeout_us) {
 }
 
 Result __wrap_nvGpuChannelKickoff(NvGpuChannel* c) {
+  if (!g_perf_count_calls.load(std::memory_order_relaxed)) [[likely]] {
+    return __real_nvGpuChannelKickoff(c);
+  }
   const u64 from = armGetSystemTick();
   const Result rc = __real_nvGpuChannelKickoff(c);
   Note(kKickoff, from);
@@ -1204,7 +1275,8 @@ static bool IsTransientNvResult(Result rc) {
 }
 
 Result __wrap_nvMapCreate(NvMap* m, void* cpu_addr, u32 size, u32 align, NvKind kind, bool is_cpu_cacheable) {
-  const u64 from = armGetSystemTick();
+  const bool count = g_perf_count_calls.load(std::memory_order_relaxed);
+  const u64 from = count ? armGetSystemTick() : 0;
   Result rc = __real_nvMapCreate(m, cpu_addr, size, align, kind, is_cpu_cacheable);
   if (R_FAILED(rc) && IsTransientNvResult(rc)) {
     const u64 budget = NvMapRetryBudgetNs();
@@ -1217,11 +1289,16 @@ Result __wrap_nvMapCreate(NvMap* m, void* cpu_addr, u32 size, u32 align, NvKind 
       rc = __real_nvMapCreate(m, cpu_addr, size, align, kind, is_cpu_cacheable);
     }
   }
-  Note(is_cpu_cacheable ? kNvMapCached : kNvMapNoCache, from, size);
+  if (count) {
+    Note(is_cpu_cacheable ? kNvMapCached : kNvMapNoCache, from, size);
+  }
   return rc;
 }
 
 Result __wrap_nvAddressSpaceAllocFixed(NvAddressSpace* a, bool sparse, u64 size, iova_t iova) {
+  if (!g_perf_count_calls.load(std::memory_order_relaxed)) [[likely]] {
+    return __real_nvAddressSpaceAllocFixed(a, sparse, size, iova);
+  }
   const u64 from = armGetSystemTick();
   const Result rc = __real_nvAddressSpaceAllocFixed(a, sparse, size, iova);
   Note(kReserveAddress, from, size);
@@ -1230,7 +1307,8 @@ Result __wrap_nvAddressSpaceAllocFixed(NvAddressSpace* a, bool sparse, u64 size,
 
 Result __wrap_nvioctlNvhostAsGpu_MapBufferEx(u32 fd, u32 flags, u32 kind, u32 nvmap_handle, u32 page_size,
                                              u64 buffer_offset, u64 mapping_size, u64 input_offset, u64* offset) {
-  const u64 from = armGetSystemTick();
+  const bool count = g_perf_count_calls.load(std::memory_order_relaxed);
+  const u64 from = count ? armGetSystemTick() : 0;
   Result rc = __real_nvioctlNvhostAsGpu_MapBufferEx(fd, flags, kind, nvmap_handle, page_size, buffer_offset,
                                                     mapping_size, input_offset, offset);
   if (R_FAILED(rc) && IsTransientNvResult(rc)) {
@@ -1245,11 +1323,17 @@ Result __wrap_nvioctlNvhostAsGpu_MapBufferEx(u32 fd, u32 flags, u32 kind, u32 nv
                                                  mapping_size, input_offset, offset);
     }
   }
-  Note(kMappingGpu, from, mapping_size);
+  if (count) {
+    Note(kMappingGpu, from, mapping_size);
+  }
   return rc;
 }
 
 void __wrap_armDCacheClean(void* addr, size_t size) {
+  if (!g_perf_count_calls.load(std::memory_order_relaxed)) [[likely]] {
+    __real_armDCacheClean(addr, size);
+    return;
+  }
   const u64 from = armGetSystemTick();
   __real_armDCacheClean(addr, size);
   Note(kCacheClean, from, size);
@@ -1310,9 +1394,12 @@ static void AsyncPresentMain(void*) {
     if (request != 0 && nw != nullptr && nw->swap_interval != request) {
       nwindowSetSwapInterval(nw, request);
     }
-    const u64 from = armGetSystemTick();
+    const bool count = g_perf_count_calls.load(std::memory_order_relaxed);
+    const u64 from = count ? armGetSystemTick() : 0;
     __real_nwindowQueueBuffer(nw, slot, has_fence ? &fence : nullptr);
-    Note(kQueueBuffer, from);
+    if (count) {
+      Note(kQueueBuffer, from);
+    }
     s32 next = -1;
     NvMultiFence next_fence{};
     const Result rc = __real_nwindowDequeueBuffer(nw, &next, &next_fence);
@@ -1419,18 +1506,24 @@ Result __wrap_nwindowQueueBuffer(NWindow* nw, s32 slot, const NvMultiFence* fenc
   if (AsyncPresentOn() && AsyncPresentQueue(nw, slot, fence)) {
     return 0;
   }
-  const u64 from = armGetSystemTick();
+  const bool count = g_perf_count_calls.load(std::memory_order_relaxed);
+  const u64 from = count ? armGetSystemTick() : 0;
   const unsigned request = g_interval_swap.load(std::memory_order_relaxed);
   if (request != 0 && nw != nullptr && nw->swap_interval != request) {
     nwindowSetSwapInterval(nw, request);
   }
   const Result rc = __real_nwindowQueueBuffer(nw, slot, fence);
-  Note(kQueueBuffer, from);
+  if (count) {
+    Note(kQueueBuffer, from);
+  }
   return rc;
 }
 
 Result __wrap_bqDequeueBuffer(Binder* b, bool async, u32 width, u32 height, s32 format, u32 usage, s32* buf,
                               NvMultiFence* fence) {
+  if (!g_perf_count_calls.load(std::memory_order_relaxed)) [[likely]] {
+    return __real_bqDequeueBuffer(b, async, width, height, format, usage, buf, fence);
+  }
   const u64 from = armGetSystemTick();
   const Result rc = __real_bqDequeueBuffer(b, async, width, height, format, usage, buf, fence);
   Note(kDequeueBuffer, from);
@@ -1438,6 +1531,10 @@ Result __wrap_bqDequeueBuffer(Binder* b, bool async, u32 width, u32 height, s32 
 }
 
 void __wrap_svcSleepThread(s64 nano) {
+  if (!g_perf_count_calls.load(std::memory_order_relaxed)) [[likely]] {
+    __real_svcSleepThread(nano);
+    return;
+  }
   const u64 from = armGetSystemTick();
   __real_svcSleepThread(nano);
   Note(nano == 0 ? kSleep0 : nano < 0 ? kSleepYield : nano <= 1000000 ? kSleepShort : kSleepLong, from);
@@ -1477,15 +1574,15 @@ void RexSwitchPerfIntervalSwap(unsigned vblanks) {
 }
 
 void RexSwitchPerfCount(unsigned id) {
-  if (id < kCounterCount) {
-    g_counters[id].fetch_add(1, std::memory_order_relaxed);
-  }
   if (id == 0) {
-    // Counter 0 is presents. The console overlay clears the "alive" mark and the resolution mark and
-    // only waits 100 ms, so it has to be answered on every frame, not once per second. It is writing a
-    // few bytes to shared memory.
+    // Counter 0 is presents: always counted for FPS reporting (Report + TicOverlay) and SaltyNX Beat().
+    CounterOf(0).fetch_add(1, std::memory_order_relaxed);
     const uint32_t res = g_resolution.load(std::memory_order_relaxed);
     rex::ui::switch_saltynx::Beat(res >> 16, res & 0xFFFF);
+    return;
+  }
+  if (id < kCounterCount && g_perf_count_calls.load(std::memory_order_relaxed)) {
+    CounterOf(id).fetch_add(1, std::memory_order_relaxed);
   }
 }
 
@@ -1498,8 +1595,8 @@ void RexSwitchPerfCount(unsigned id) {
  * 21 clipped audio samples, 22 audio buffers with a peak of 0.98 or more.
  */
 void RexSwitchPerfAdd(unsigned id, u64 value) {
-  if (id < kCounterCount) {
-    g_counters[id].fetch_add(value, std::memory_order_relaxed);
+  if (id < kCounterCount && g_perf_count_calls.load(std::memory_order_relaxed)) {
+    CounterOf(id).fetch_add(value, std::memory_order_relaxed);
   }
 }
 
@@ -1508,8 +1605,9 @@ void RexSwitchPerfMax(unsigned id, u64 value) {
   if (id >= kCounterCount) {
     return;
   }
-  u64 actual = g_counters[id].load(std::memory_order_relaxed);
-  while (value > actual && !g_counters[id].compare_exchange_weak(actual, value, std::memory_order_relaxed)) {
+  std::atomic<u64>& slot = g_counter_shards[0].c[id];
+  u64 actual = slot.load(std::memory_order_relaxed);
+  while (value > actual && !slot.compare_exchange_weak(actual, value, std::memory_order_relaxed)) {
   }
 }
 

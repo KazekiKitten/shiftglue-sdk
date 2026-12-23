@@ -95,12 +95,18 @@ class ObjectTable {
   }
   X_STATUS FindFreeSlot(uint32_t* out_slot);
   bool Resize(uint32_t new_capacity);
+  X_STATUS RemoveHandleLocked(X_HANDLE handle, XObject** out_release);
 
   rex::thread::global_critical_region global_critical_region_;
   std::mutex name_mutex_;
+  // Dedicated handle-lookup lock (Blur #56): LookupObject takes only table_mutex_
+  // (never global_critical_region_). Writers hold global_critical_region_ -> table_mutex_
+  // around mutations to table_, table_capacity_, or entry.object (never calling Release() under it).
+  std::mutex table_mutex_;
   uint32_t table_capacity_ = 0;
   ObjectTableEntry* table_ = nullptr;
   uint32_t last_free_entry_ = 0;
+  uint32_t scan_from_ = 0;  // Port 588: free-slot scan hint
   // Session probes never recycle a published identity within one capture.
   std::unordered_set<uint32_t> session_slots_;
   std::unordered_map<string::string_key_case, X_HANDLE> name_table_;

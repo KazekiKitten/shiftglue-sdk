@@ -12,12 +12,27 @@
 #include <algorithm>
 #include <cstring>
 
+#include <rex/cvar.h>
 #include <rex/logging.h>
 #include <rex/session_probe.h>
 #include <rex/stream.h>
+#include <rex/system/util/object_slot_scan.h>
 #include <rex/system/util/object_table.h>
 #include <rex/system/xobject.h>
 #include <rex/system/xthread.h>
+#include <rex/thread.h>
+
+REXCVAR_DEFINE_BOOL(kernel_handle_lookup_own_lock, true, "Kernel",
+                    "ObjectTable::LookupObject uses dedicated table_mutex_ instead of global_critical_region_");
+REXCVAR_DEFINE_INT32(kernel_handle_lookup_spin, 64, "Kernel",
+                     "Bounded CPU-relax spin iterations on table_mutex_ before blocking (0 = off)")
+    .range(0, 4096);
+REXCVAR_DEFINE_BOOL(kernel_handle_scan_hint, true, "Kernel",
+                    "Port 588 (renut-ultimate, exact): resume ObjectTable::FindFreeSlot from last found slot")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+REXCVAR_DEFINE_BOOL(kernel_handle_release_unlocked, true, "Kernel",
+                    "Port 589 (renut-ultimate): run XObject::Release() after leaving global_critical_region_")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 
 namespace rex::system::util {
 
@@ -30,27 +45,48 @@ ObjectTable::~ObjectTable() {
 void ObjectTable::Reset() {
   auto global_lock = global_critical_region_.Acquire();
 
-  // Release all objects.
-  for (uint32_t n = 0; n < table_capacity_; n++) {
-    ObjectTableEntry& entry = table_[n];
+  ObjectTableEntry* old_table = nullptr;
+  uint32_t old_capacity = 0;
+  {
+    std::lock_guard<std::mutex> table_lock(table_mutex_);
+    old_table = table_;
+    old_capacity = table_capacity_;
+    table_ = nullptr;
+    table_capacity_ = 0;
+    last_free_entry_ = 0;
+    scan_from_ = 0;
+  }
+
+  // Release all objects outside table_mutex_.
+  for (uint32_t n = 0; n < old_capacity; n++) {
+    ObjectTableEntry& entry = old_table[n];
     if (entry.object) {
       entry.object->Release();
     }
   }
-
-  table_capacity_ = 0;
-  last_free_entry_ = 0;
-  free(table_);
-  table_ = nullptr;
+  free(old_table);
 }
 
 X_STATUS ObjectTable::FindFreeSlot(uint32_t* out_slot) {
-  // Find a free slot.
+  // Find a free slot (Port 588 + 638: resume from scan_from_ hint).
   uint32_t slot = last_free_entry_;
   uint32_t scan_count = 0;
+  static const bool use_hint = REXCVAR_GET(kernel_handle_scan_hint);
+  const bool hint_active = use_hint && !session_probe::Enabled();
+  if (hint_active) {
+    const uint32_t start = ObjectSlotScanStart(scan_from_, last_free_entry_, table_capacity_);
+    const uint32_t rank = ObjectSlotScanRank(start, last_free_entry_, table_capacity_);
+    if (rank != UINT32_MAX) {
+      slot = start;
+      scan_count = rank;
+    }
+  }
   while (scan_count < table_capacity_) {
     ObjectTableEntry& entry = table_[slot];
     if (!entry.object && (!session_probe::Enabled() || !session_slots_.contains(slot))) {
+      if (hint_active) {
+        scan_from_ = slot;
+      }
       *out_slot = slot;
       return X_STATUS_SUCCESS;
     }
@@ -77,6 +113,7 @@ X_STATUS ObjectTable::FindFreeSlot(uint32_t* out_slot) {
 }
 
 bool ObjectTable::Resize(uint32_t new_capacity) {
+  std::lock_guard<std::mutex> table_lock(table_mutex_);
   uint32_t new_size = new_capacity * sizeof(ObjectTableEntry);
   uint32_t old_size = table_capacity_ * sizeof(ObjectTableEntry);
   auto new_table = reinterpret_cast<ObjectTableEntry*>(realloc(table_, new_size));
@@ -90,6 +127,7 @@ bool ObjectTable::Resize(uint32_t new_capacity) {
   }
 
   last_free_entry_ = table_capacity_;
+  scan_from_ = 0;
   table_capacity_ = new_capacity;
   table_ = new_table;
 
@@ -129,15 +167,18 @@ X_STATUS ObjectTable::AddHandle(XObject* object, X_HANDLE* out_handle) {
 
     // Stash.
     if (XSUCCEEDED(result)) {
-      ObjectTableEntry& entry = table_[slot];
       if (session_probe::Enabled()) session_slots_.insert(slot);
-      entry.object = object;
-      entry.handle_ref_count = 1;
       handle = XObject::kHandleBase + (slot << 2);
       object->handles().push_back(handle);
 
-      // Retain so long as the object is in the table.
+      // Retain so long as the object is in the table, then publish under table_mutex_.
       object->Retain();
+      {
+        std::lock_guard<std::mutex> table_lock(table_mutex_);
+        ObjectTableEntry& entry = table_[slot];
+        entry.object = object;
+        entry.handle_ref_count = 1;
+      }
 
       REXSYS_NOISY_DEBUG("Added handle:{:08X} for {}", handle, typeid(*object).name());
     }
@@ -189,7 +230,19 @@ X_STATUS ObjectTable::ReleaseHandle(X_HANDLE handle) {
 
   if (--entry->handle_ref_count == 0) {
     // No more references. Remove it from the table.
-    return RemoveHandle(handle);
+    // Port 589: release XObject outside global_critical_region_ so slow destructors (SD file close)
+    // do not stall other threads.
+    static const bool release_unlocked = REXCVAR_GET(kernel_handle_release_unlocked);
+    if (!release_unlocked) {
+      return RemoveHandle(handle);
+    }
+    XObject* released = nullptr;
+    const X_STATUS result = RemoveHandleLocked(handle, &released);
+    global_lock.unlock();
+    if (released) {
+      released->Release();
+    }
+    return result;
   }
 
   // FIXME: Return a status code telling the caller it wasn't released
@@ -198,26 +251,50 @@ X_STATUS ObjectTable::ReleaseHandle(X_HANDLE handle) {
 }
 
 X_STATUS ObjectTable::RemoveHandle(X_HANDLE handle) {
-  X_STATUS result = X_STATUS_SUCCESS;
+  static const bool release_unlocked = REXCVAR_GET(kernel_handle_release_unlocked);
+  XObject* released = nullptr;
+  X_STATUS result;
+  {
+    auto global_lock = global_critical_region_.Acquire();
+    result = RemoveHandleLocked(handle, &released);
+    if (released && !release_unlocked) {
+      released->Release();
+      released = nullptr;
+    }
+  }
+  if (released) {
+    released->Release();
+  }
+  return result;
+}
+
+X_STATUS ObjectTable::RemoveHandleLocked(X_HANDLE handle, XObject** out_release) {
+  *out_release = nullptr;
 
   handle = TranslateHandle(handle);
   if (!handle) {
     return X_STATUS_INVALID_HANDLE;
   }
 
-  // The global lock first: the entry pointer stays valid only while it is
-  // held (Resize moves the table).
-  auto global_lock = global_critical_region_.Acquire();
   ObjectTableEntry* entry = LookupTable(handle);
   if (!entry) {
     return X_STATUS_INVALID_HANDLE;
   }
 
   if (entry->object) {
-    auto object = entry->object;
-    entry->object = nullptr;
-    assert_zero(entry->handle_ref_count);
-    entry->handle_ref_count = 0;
+    XObject* object = nullptr;
+    {
+      std::lock_guard<std::mutex> table_lock(table_mutex_);
+      object = entry->object;
+      entry->object = nullptr;
+      assert_zero(entry->handle_ref_count);
+      entry->handle_ref_count = 0;
+    }
+    scan_from_ =
+        ObjectSlotScanHintAfterFree(scan_from_, GetHandleSlot(handle), last_free_entry_, table_capacity_);
+    if (!object) {
+      return X_STATUS_SUCCESS;
+    }
 
     // Walk the object's handles and remove this one.
     auto handle_entry = std::find(object->handles().begin(), object->handles().end(), handle);
@@ -231,8 +308,7 @@ X_STATUS ObjectTable::RemoveHandle(X_HANDLE handle) {
     if (!object->name().empty()) {
       RemoveNameMapping(object->name());
     }
-    // Release now that the object has been removed from the table.
-    object->Release();
+    *out_release = object;
   }
 
   return X_STATUS_SUCCESS;
@@ -255,14 +331,21 @@ std::vector<object_ref<XObject>> ObjectTable::GetAllObjects() {
 
 void ObjectTable::PurgeAllObjects() {
   auto lock = global_critical_region_.Acquire();
-  for (uint32_t slot = 0; slot < table_capacity_; slot++) {
-    auto& entry = table_[slot];
-    if (entry.object && !entry.object->is_host_object()) {
-      entry.handle_ref_count = 0;
-      entry.object->Release();
-
-      entry.object = nullptr;
+  std::vector<XObject*> to_release;
+  {
+    std::lock_guard<std::mutex> table_lock(table_mutex_);
+    for (uint32_t slot = 0; slot < table_capacity_; slot++) {
+      auto& entry = table_[slot];
+      if (entry.object && !entry.object->is_host_object()) {
+        entry.handle_ref_count = 0;
+        to_release.push_back(entry.object);
+        entry.object = nullptr;
+      }
     }
+    scan_from_ = 0;
+  }
+  for (XObject* obj : to_release) {
+    obj->Release();
   }
 }
 
@@ -298,6 +381,31 @@ XObject* ObjectTable::LookupObject(X_HANDLE handle, bool already_locked) {
   }
 
   XObject* object = nullptr;
+  static const bool own_lock = REXCVAR_GET(kernel_handle_lookup_own_lock);
+  if (own_lock) {
+    std::unique_lock<std::mutex> table_lock(table_mutex_, std::try_to_lock);
+    if (!table_lock.owns_lock()) {
+      const int32_t spin = REXCVAR_GET(kernel_handle_lookup_spin);
+      bool got = false;
+      for (int32_t i = 0; i < spin && !got; ++i) {
+        rex::thread::SpinPause();
+        got = table_lock.try_lock();
+      }
+      if (!got) {
+        table_lock.lock();
+      }
+    }
+    uint32_t slot = GetHandleSlot(handle);
+    if (slot < table_capacity_) {
+      ObjectTableEntry& entry = table_[slot];
+      if (entry.object) {
+        object = entry.object;
+        object->Retain();
+      }
+    }
+    return object;
+  }
+
   if (!already_locked) {
     global_critical_region_.LockCounted(rex::thread::LockSource::kObjectLookup);
   }
@@ -419,6 +527,7 @@ bool ObjectTable::Restore(stream::ByteStream* stream) {
 }
 
 X_STATUS ObjectTable::RestoreHandle(X_HANDLE handle, XObject* object) {
+  std::lock_guard<std::mutex> table_lock(table_mutex_);
   uint32_t slot = GetHandleSlot(handle);
   assert_true(table_capacity_ > slot);
 

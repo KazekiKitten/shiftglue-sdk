@@ -52,7 +52,7 @@ namespace rex::memory::detail {
 ///                     distributions and devices) do. A build with
 ///                     REX_PHYSICAL_HEAP_4K_PAGES assumes 4KB and refuses to
 ///                     run on anything else.
-#if REX_PLATFORM_WIN32 || REX_PLATFORM_MAC || defined(REX_PHYSICAL_HEAP_4K_PAGES)
+#if REX_PLATFORM_WIN32 || REX_PLATFORM_MAC || REX_PLATFORM_SWITCH || defined(REX_PHYSICAL_HEAP_4K_PAGES)
 constexpr u32 PhysicalHostOffset([[maybe_unused]] u32 guest_addr) noexcept {
 #if REX_PLATFORM_MAC && defined(__aarch64__)
   return (guest_addr >= 0xE0000000u) ? 0x1000u : 0u;
@@ -317,6 +317,8 @@ class BaseHeap {
   void Initialize(memory::Memory* memory, uint8_t* membase, HeapType heap_type, uint32_t heap_base,
                   uint32_t heap_size, uint32_t page_size, uint32_t host_address_offset = 0);
 
+  void RebuildUsedBits();
+
   memory::Memory* memory_;
   uint8_t* membase_;
   HeapType heap_type_;
@@ -329,6 +331,7 @@ class BaseHeap {
   rex::thread::global_critical_region global_critical_region_;
   std::recursive_mutex heap_mutex_;
   std::vector<PageEntry> page_table_;
+  std::vector<uint64_t> used_bits_;  // Port 474 + 616: 1 bit per page_table_ entry (state != 0)
 };
 
 // Normal heap allowing allocations from guest virtual address ranges.

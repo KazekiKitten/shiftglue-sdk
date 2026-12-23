@@ -752,26 +752,29 @@ struct host_set {
   uint32_t count;
   object_ref<XSocket> sockets[64];
 
-  void Load(const x_fd_set* guest_set) {
-    assert_true(guest_set->fd_count < 64);
-    this->count = guest_set->fd_count;
-    for (uint32_t i = 0; i < this->count; ++i) {
+  bool Load(const x_fd_set* guest_set) {
+    const uint32_t raw_count = std::min<uint32_t>(guest_set->fd_count, 64u);
+    this->count = 0;
+    for (uint32_t i = 0; i < raw_count; ++i) {
       auto socket_handle = static_cast<X_HANDLE>(guest_set->fd_array[i]);
       if (socket_handle == -1) {
-        this->count = i;
         break;
       }
-      // Convert from Xenia -> native
+      // Convert from Xenia -> native; guard null (closed/foreign handle) so Release builds never deref NULL+0x60.
       auto socket = REX_KERNEL_OBJECTS()->LookupObject<XSocket>(socket_handle);
-      assert_not_null(socket);
-      this->sockets[i] = socket;
+      if (!socket) {
+        return false;
+      }
+      this->sockets[this->count++] = std::move(socket);
     }
+    return true;
   }
 
   void Store(x_fd_set* guest_set) {
     guest_set->fd_count = 0;
     for (uint32_t i = 0; i < this->count; ++i) {
       auto socket = this->sockets[i];
+      if (!socket) continue;
       guest_set->fd_array[guest_set->fd_count++] = socket->handle();
     }
   }
@@ -779,7 +782,11 @@ struct host_set {
   void Store(fd_set* native_set) {
     FD_ZERO(native_set);
     for (uint32_t i = 0; i < this->count; ++i) {
-      FD_SET(this->sockets[i]->native_handle(), native_set);
+      if (!this->sockets[i]) continue;
+      const auto nh = this->sockets[i]->native_handle();
+      if (nh >= 0 && nh < FD_SETSIZE) {
+        FD_SET(nh, native_set);
+      }
     }
   }
 
@@ -787,7 +794,9 @@ struct host_set {
     uint32_t new_count = 0;
     for (uint32_t i = 0; i < this->count; ++i) {
       auto socket = this->sockets[i];
-      if (FD_ISSET(socket->native_handle(), native_set)) {
+      if (!socket) continue;
+      const auto nh = socket->native_handle();
+      if (nh >= 0 && nh < FD_SETSIZE && FD_ISSET(nh, native_set)) {
         this->sockets[new_count++] = socket;
       }
     }
@@ -801,19 +810,28 @@ i32 NetDll_select_entry(i32 caller, i32 nfds, ppc_ptr_t<x_fd_set> readfds,
   host_set host_readfds = {};
   fd_set native_readfds = {};
   if (readfds) {
-    host_readfds.Load(readfds);
+    if (!host_readfds.Load(readfds)) {
+      XThread::SetLastError(0x2736);  // WSAENOTSOCK
+      return -1;
+    }
     host_readfds.Store(&native_readfds);
   }
   host_set host_writefds = {};
   fd_set native_writefds = {};
   if (writefds) {
-    host_writefds.Load(writefds);
+    if (!host_writefds.Load(writefds)) {
+      XThread::SetLastError(0x2736);  // WSAENOTSOCK
+      return -1;
+    }
     host_writefds.Store(&native_writefds);
   }
   host_set host_exceptfds = {};
   fd_set native_exceptfds = {};
   if (exceptfds) {
-    host_exceptfds.Load(exceptfds);
+    if (!host_exceptfds.Load(exceptfds)) {
+      XThread::SetLastError(0x2736);  // WSAENOTSOCK
+      return -1;
+    }
     host_exceptfds.Store(&native_exceptfds);
   }
   timeval* timeout_in = nullptr;

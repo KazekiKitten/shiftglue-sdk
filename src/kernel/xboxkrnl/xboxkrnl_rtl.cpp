@@ -391,7 +391,7 @@ constexpr int32_t kBeOne =
     (std::endian::native == std::endian::big) ? int32_t{1} : rex::byte_swap(int32_t{1});
 
 [[gnu::always_inline]] inline void CriticalSectionLegacyBarrier() {
-#if !defined(_WIN32)
+#if !defined(_WIN32) && !REX_PLATFORM_SWITCH
   rex::thread::detail::LegacyBarrier();
 #endif
 }
@@ -769,7 +769,7 @@ REX_EXPORT(__imp__RtlInitializeCriticalSectionAndSpinCount,
            rex::kernel::xboxkrnl::RtlInitializeCriticalSectionAndSpinCount_entry)
 // Raw hooks: avoid REX_EXPORT/MappedPtr marshaling overhead and read the
 // calling guest thread directly from r13 in big-endian wire format.
-extern "C" REX_FUNC(__imp__RtlEnterCriticalSection) {
+extern "C" [[gnu::hot]] REX_FUNC(__imp__RtlEnterCriticalSection) {
   rex::cs_scheduler::Kernel scheduled(reinterpret_cast<uintptr_t>(&__imp__RtlEnterCriticalSection));
   REX_TRACE_IMPORT_REACH(__imp__RtlEnterCriticalSection);
   using namespace rex::kernel::xboxkrnl;
@@ -780,7 +780,7 @@ extern "C" REX_FUNC(__imp__RtlEnterCriticalSection) {
 }
 static rex::ppc::detail::PPCFuncRegistrar _ppc_reg___imp__RtlEnterCriticalSection(
     "__imp__RtlEnterCriticalSection", &__imp__RtlEnterCriticalSection);
-extern "C" REX_FUNC(__imp__RtlTryEnterCriticalSection) {
+extern "C" [[gnu::hot]] REX_FUNC(__imp__RtlTryEnterCriticalSection) {
   rex::cs_scheduler::Kernel scheduled(reinterpret_cast<uintptr_t>(&__imp__RtlTryEnterCriticalSection));
   REX_TRACE_IMPORT_REACH(__imp__RtlTryEnterCriticalSection);
   using namespace rex::kernel::xboxkrnl;
@@ -790,7 +790,7 @@ extern "C" REX_FUNC(__imp__RtlTryEnterCriticalSection) {
 }
 static rex::ppc::detail::PPCFuncRegistrar _ppc_reg___imp__RtlTryEnterCriticalSection(
     "__imp__RtlTryEnterCriticalSection", &__imp__RtlTryEnterCriticalSection);
-extern "C" REX_FUNC(__imp__RtlLeaveCriticalSection) {
+extern "C" [[gnu::hot]] REX_FUNC(__imp__RtlLeaveCriticalSection) {
   REX_TRACE_IMPORT_REACH(__imp__RtlLeaveCriticalSection);
   using namespace rex::kernel::xboxkrnl;
   RtlLeaveCriticalSectionFast(rex::memory::GuestPtr<X_RTL_CRITICAL_SECTION*>(base, ctx.r3.u32));

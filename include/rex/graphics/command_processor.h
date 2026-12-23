@@ -427,6 +427,16 @@ class CommandProcessor {
   // touch only state no recorder-side function uses. nullptr: not identified. The recorder then gets the Shader:
   // OnIdentifiedShaderLoaded runs there, in order with the draws, before it becomes the active shader.
   virtual bool SupportsDecoderShaderIdentity() const { return false; }
+  virtual bool GetVertexShaderPatchOffsets(Shader* shader, uint32_t dword_count,
+                                           uint16_t* out_offsets, uint32_t max_offsets,
+                                           uint32_t* out_count) const {
+    (void)shader;
+    (void)dword_count;
+    (void)out_offsets;
+    (void)max_offsets;
+    (void)out_count;
+    return false;
+  }
   virtual Shader* IdentifyShaderOnDecoder(xenos::ShaderType shader_type, uint32_t guest_address,
                                           const uint32_t* host_address, uint32_t dword_count) {
     (void)shader_type; (void)guest_address; (void)host_address; (void)dword_count;
@@ -439,6 +449,13 @@ class CommandProcessor {
   // registers the recorder never reads (0x21F9 VGT_EVENT_INITIATOR, 0x5000..0x5002 fetch flushes,
   // and non-DC_LUT < 0x2000 registers whose side effects already ran on the decoder).
   virtual bool SkipsDeadRecordRegisters() const { return false; }
+  // Decoupled flush-register stripping (0x21F9 VGT_EVENT_INITIATOR, 0x5000..0x5002): safe whenever
+  // record_split() is true on backends that never read them, even without decode_time_callbacks().
+  virtual bool SkipsDeadFlushRegisters() const { return SkipsDeadRecordRegisters(); }
+  // Whether ExecutePrimaryBuffer must enqueue a RecordCall(FlushCpuVisibleResults + OnPrimaryBufferEnd)
+  // at the end of every primary buffer burst. Backends with empty overrides return false to avoid
+  // allocating/dispatching no-op closures.
+  virtual bool NeedsPrimaryBufferEndCall() const { return true; }
   // Recorder-ordered occlusion queries (PM4_EVENT_WRITE_ZPD): when true, ReplayEventWriteZpd
   // enqueues a plain-data kRecordEventWriteZpd record (with record_split_) or invokes
   // ExecuteEventWriteZpd directly so the backend brackets draws with host GPU counters on the
@@ -719,9 +736,16 @@ class CommandProcessor {
  protected:
   static constexpr uint32_t kRecordRun = 0;
   static constexpr uint32_t kRecordOne = 1;
+  static constexpr uint32_t kRecordDraw = 3;
   static constexpr uint32_t kRecordLoadShader = 4;
+  static constexpr size_t kDrawRecordWords = 12;
   static constexpr size_t kLoadShaderRecordWords = 7;
   static constexpr uint32_t kIdentifiedLoad = 0xFFFFFFFFu;
+  static constexpr int32_t kTilingPassNoOverride = INT32_MIN;
+  void ExecuteRecordLoadShaderWords(const uint32_t* load_words) {
+    ExecuteLoadShaderRecord(load_words);
+  }
+  void ExecuteRecordDrawWords(const uint32_t* draw_words, int32_t tiling_override);
   // Optional fast path for backends to process consecutive kRecordRun / kRecordOne /
   // kRecordLoadShader(kIdentifiedLoad) ops inline without per-op virtual dispatch.
   // Returns number of words consumed, or 0 to fall back.
@@ -730,6 +754,39 @@ class CommandProcessor {
     (void)count;
     return 0;
   }
+  // Optional fast path for backends to process consecutive kRecordRun / kRecordOne /
+  // kRecordLoadShader(kIdentifiedLoad) / kRecordDraw ops inline without per-op virtual dispatch.
+  // Returns number of words consumed, or 0 to fall back.
+  virtual size_t ExecuteRecordWordSliceFast(const uint32_t* words, size_t count,
+                                            int32_t tiling_override) {
+    (void)words;
+    (void)count;
+    (void)tiling_override;
+    return 0;
+  }
+  virtual bool WantsRecordRefFast() const { return false; }
+  void SetWantsRecordRefFast(bool enabled) { wants_record_ref_fast_ = enabled; }
+  // Optional fast path for backends to compile/replay immutable kRecordRef slices directly
+  // without per-op software dispatch. Returns true if the slice was completely executed
+  // (including updating register_file_ and active shader pointers).
+  virtual bool TryExecuteRecordRefFast(const uint32_t* slice, uint32_t word_count,
+                                       int32_t tiling_override) {
+    (void)slice;
+    (void)word_count;
+    (void)tiling_override;
+    return false;
+  }
+  // Called immediately before a retired packed_words buffer is freed/reclaimed so backends
+  // can invalidate any cached entries keyed on addresses inside [base, base + word_count).
+  virtual void OnPackedWordsRetired(const uint32_t* base, size_t word_count) {
+    (void)base;
+    (void)word_count;
+  }
+  bool HasDebugDrawHooksActive() const {
+    return debug_draw_hooks_active_.load(std::memory_order_relaxed);
+  }
+  static inline std::atomic<bool> debug_draw_hooks_active_{true};
+  static inline std::atomic<bool> debug_draw_hooks_dirty_{true};
 
  private:
   // Pre-reserved flat append buffer for record batches: avoids std::vector's resize growth checks
@@ -838,7 +895,6 @@ class CommandProcessor {
     }
   };
   static_assert(sizeof(DrawRecord) == 48, "DrawRecord must stay 12 words");
-  static constexpr uint32_t kRecordDraw = 3;
   // Draws per record batch. 32 keeps the recorder close behind the decoder (half
   // the latency of 64 to the recorder and to the fence/swap that publishes it)
   // while keeping batch dispatch amortized; the probe and call paths use 32 too.
@@ -864,10 +920,10 @@ class CommandProcessor {
   static constexpr size_t kXeSwapRecordWords = 3;         // frontbuffer_ptr, width, height
   static constexpr uint32_t kRecordEventWriteZpd = 7;
   static constexpr size_t kEventWriteZpdRecordWords = 2;  // sample_count_addr, later_tile (0/1)
-  // Zero-copy reference to an immutable compiled packed_words slice (ptr_lo, ptr_hi, word_count, tiling_override).
+  // Zero-copy reference to an immutable compiled packed_words slice (ptr_lo, ptr_hi, word_count|has_draws, tiling_override).
   static constexpr uint32_t kRecordRef = 8;
   static constexpr size_t kRecordRefWords = 4;
-  static constexpr int32_t kTilingPassNoOverride = INT32_MIN;
+  static constexpr uint32_t kRecordRefHasDraws = 0x80000000u;
   void RetirePackedWords(std::vector<uint32_t>&& words);
   void ReclaimRetiredPackedWords();
   void ExecuteEventWriteShdRecord(const uint32_t* words);
@@ -994,13 +1050,175 @@ class CommandProcessor {
   bool d3d_list_crc_watch_ = false;
   bool d3d_list_host_regs_ = false;
   bool d3d_list_pack_ = false;
+  bool d3d_list_same_swap_fast_ = true;
+  bool d3d_list_pack_floats_ = true;
+  bool d3d_list_lazy_shadow_ = true;
+  bool d3d_list_pack_guest_shaders_ = true;
+  bool d3d_list_pack_predicated_ = true;
+  bool d3d_list_vs_patch_probe_ = true;
+  bool d3d_list_depth1_ = true;
+  int32_t d3d_list_trust_interval_ = 4;
   bool d3d_list_fused_draw_ = false;
+  bool fuse_draw_registers_ = false;
   bool trace_ib_writers_ = false;
   bool d3d_list_already_tried_ = false;
+  // Exact 1-bit-per-register shadow-dirty bitmap over 0x2000..0x4FFF (12,288 regs = 192 u64 words)
+  // for D2/D3 lazy decoder shadow updates during packed DL-2.1 replay.
+  // Packed kWords chunks set bits for registers emitted without updating decode_register_file_->values;
+  // uncompiled writers clear the exact written register bit(s) when updating decode_register_file_->values
+  // so elision and constant-run gap merging recover immediately on the next draw.
+  static constexpr uint32_t kShadowDirtyBase = 0x2000u;
+  static constexpr uint32_t kShadowDirtyEnd = 0x5000u;
+  static constexpr uint32_t kShadowDirtyWords = (kShadowDirtyEnd - kShadowDirtyBase) >> 6;
+  std::array<uint64_t, kShadowDirtyWords> shadow_dirty_bits_{};
+  bool shadow_dirty_any_ = false;
+  [[gnu::always_inline]] void ClearAllShadowDirty() noexcept {
+    shadow_dirty_bits_.fill(0);
+    shadow_dirty_any_ = false;
+  }
+  [[gnu::always_inline]] bool RegShadowDirty(uint32_t reg) const noexcept {
+    if (!shadow_dirty_any_ || reg < kShadowDirtyBase || reg >= kShadowDirtyEnd) [[likely]] {
+      return false;
+    }
+    const uint32_t rel = reg - kShadowDirtyBase;
+    return (shadow_dirty_bits_[rel >> 6] & (uint64_t(1) << (rel & 63u))) != 0;
+  }
+  [[gnu::always_inline]] void ClearRegShadowDirty(uint32_t reg) noexcept {
+    if (!shadow_dirty_any_ || reg < kShadowDirtyBase || reg >= kShadowDirtyEnd) [[likely]] {
+      return;
+    }
+    const uint32_t rel = reg - kShadowDirtyBase;
+    shadow_dirty_bits_[rel >> 6] &= ~(uint64_t(1) << (rel & 63u));
+  }
+  [[gnu::always_inline]] bool RangeShadowDirty(uint32_t start, uint32_t count) const noexcept {
+    if (!count || !shadow_dirty_any_ || start >= kShadowDirtyEnd) [[likely]] return false;
+    const uint32_t last = start + count - 1u;
+    if (last < kShadowDirtyBase) return false;
+    const uint32_t s = (start < kShadowDirtyBase ? kShadowDirtyBase : start) - kShadowDirtyBase;
+    const uint32_t l = (last >= kShadowDirtyEnd ? (kShadowDirtyEnd - 1u) : last) - kShadowDirtyBase;
+    const uint32_t w0 = s >> 6;
+    const uint32_t w1 = l >> 6;
+    const uint64_t m0 = ~uint64_t(0) << (s & 63u);
+    const uint64_t m1 = ~uint64_t(0) >> (63u - (l & 63u));
+    if (w0 == w1) return (shadow_dirty_bits_[w0] & (m0 & m1)) != 0;
+    if (shadow_dirty_bits_[w0] & m0) return true;
+    for (uint32_t w = w0 + 1u; w < w1; ++w) {
+      if (shadow_dirty_bits_[w]) return true;
+    }
+    return (shadow_dirty_bits_[w1] & m1) != 0;
+  }
+  [[gnu::always_inline]] void ClearRangeShadowDirty(uint32_t start, uint32_t count) noexcept {
+    if (!count || !shadow_dirty_any_ || start >= kShadowDirtyEnd) [[likely]] return;
+    const uint32_t last = start + count - 1u;
+    if (last < kShadowDirtyBase) return;
+    const uint32_t s = (start < kShadowDirtyBase ? kShadowDirtyBase : start) - kShadowDirtyBase;
+    const uint32_t l = (last >= kShadowDirtyEnd ? (kShadowDirtyEnd - 1u) : last) - kShadowDirtyBase;
+    const uint32_t w0 = s >> 6;
+    const uint32_t w1 = l >> 6;
+    const uint64_t m0 = ~uint64_t(0) << (s & 63u);
+    const uint64_t m1 = ~uint64_t(0) >> (63u - (l & 63u));
+    if (w0 == w1) {
+      shadow_dirty_bits_[w0] &= ~(m0 & m1);
+      return;
+    }
+    shadow_dirty_bits_[w0] &= ~m0;
+    for (uint32_t w = w0 + 1u; w < w1; ++w) {
+      shadow_dirty_bits_[w] = 0;
+    }
+    shadow_dirty_bits_[w1] &= ~m1;
+  }
   // Bumped on PM4_MEM_WRITE / PM4_COND_WRITE / PM4_REG_TO_MEM only when writing a guest physical
   // page touched by a compiled DL-2.1 list or Depth-1 tile tape (16 KB bitset over 512 MB RAM).
+  // mem_write_page_epochs_[256] (1 KB = 16 cache lines) tracks fine-grained 4 KB page buckets
+  // ((phys >> 12) & 255) so unrelated GPU writes rarely alias. PageBucketRange encodes any
+  // contiguous physical range in 4 bytes with O(1) 1-load / 2-load fast paths (zero bitscans).
+  struct PageBucketRange {
+    uint16_t first_bucket = 0;
+    uint16_t bucket_count = 0;
+  };
+  struct Depth1PageBuckets {
+    PageBucketRange base{};
+    uint8_t extra[8] = {};
+    uint8_t extra_count = 0;
+    bool overflow = false;
+  };
   uint32_t mem_write_epoch_ = 0;
+  std::array<uint32_t, 256> mem_write_page_epochs_{};
   std::array<uint64_t, 2048> compiled_list_pages_{};
+  static uint64_t HashDwordsCrc32c(const uint32_t* words, uint32_t count);
+  [[gnu::always_inline]] static PageBucketRange ComputePageBucketRange(
+      uint32_t phys_addr, uint32_t dword_count) noexcept {
+    if (!dword_count) return {};
+    const uint32_t base = phys_addr & 0x1FFFFFFFu;
+    const uint32_t first_page = base >> 12;
+    const uint32_t last_page = std::min<uint32_t>((base + dword_count * 4u - 1u) >> 12, 131071u);
+    const uint32_t span = last_page - first_page + 1u;
+    if (span >= 256u) {
+      return PageBucketRange{0u, 256u};
+    }
+    return PageBucketRange{uint16_t(first_page & 255u), uint16_t(span)};
+  }
+  [[gnu::always_inline]] uint64_t SumPageBucketEpochs(PageBucketRange r) const noexcept {
+    if (r.bucket_count == 1u) [[likely]] {
+      return mem_write_page_epochs_[r.first_bucket];
+    }
+    if (r.bucket_count == 2u) [[likely]] {
+      return uint64_t(mem_write_page_epochs_[r.first_bucket]) +
+             uint64_t(mem_write_page_epochs_[(r.first_bucket + 1u) & 255u]);
+    }
+    uint64_t sum = 0;
+    for (uint32_t i = 0; i < r.bucket_count; ++i) {
+      sum += mem_write_page_epochs_[(r.first_bucket + i) & 255u];
+    }
+    return sum;
+  }
+  [[gnu::always_inline]] bool Depth1PageBucketsContains(const Depth1PageBuckets& db,
+                                                        uint8_t b) const noexcept {
+    if (db.overflow || db.base.bucket_count >= 256u) return true;
+    const uint32_t dist = (uint32_t(b) - uint32_t(db.base.first_bucket)) & 255u;
+    if (dist < db.base.bucket_count) return true;
+    for (uint32_t i = 0; i < db.extra_count; ++i) {
+      if (db.extra[i] == b) return true;
+    }
+    return false;
+  }
+  [[gnu::always_inline]] uint64_t AddDepth1PageBuckets(Depth1PageBuckets& db,
+                                                       PageBucketRange add) const noexcept {
+    if (db.overflow) return 0;
+    uint64_t added_sum = 0;
+    for (uint32_t i = 0; i < add.bucket_count; ++i) {
+      const uint8_t b = uint8_t((add.first_bucket + i) & 255u);
+      if (Depth1PageBucketsContains(db, b)) continue;
+      if (db.extra_count < 8u) {
+        db.extra[db.extra_count++] = b;
+        added_sum += mem_write_page_epochs_[b];
+      } else {
+        const uint64_t prev = SumDepth1PageBuckets(db);
+        db.overflow = true;
+        return SumDepth1PageBuckets(db) - prev;
+      }
+    }
+    return added_sum;
+  }
+  [[gnu::always_inline]] uint64_t SumDepth1PageBuckets(const Depth1PageBuckets& db) const noexcept {
+    if (db.overflow) [[unlikely]] {
+      return SumPageBucketEpochs(PageBucketRange{0u, 256u});
+    }
+    uint64_t sum = SumPageBucketEpochs(db.base);
+    for (uint32_t i = 0; i < db.extra_count; ++i) {
+      sum += mem_write_page_epochs_[db.extra[i]];
+    }
+    return sum;
+  }
+  [[gnu::always_inline]] bool IsPrimaryRingAddress(uint32_t phys_addr,
+                                                   uint32_t dword_count) const noexcept {
+    if (!primary_buffer_size_ || !dword_count) return false;
+    const uint64_t a_start = phys_addr & 0x1FFFFFFFu;
+    const uint64_t a_end = a_start + uint64_t(dword_count) * 4u;
+    const uint64_t r_start = primary_buffer_ptr_ & 0x1FFFFFFFu;
+    const uint64_t r_end = r_start + uint64_t(primary_buffer_size_);
+    return a_start < r_end && r_start < a_end;
+  }
   [[gnu::always_inline]] void MarkCompiledListPages(uint32_t phys_addr, uint32_t dword_count) noexcept {
     if (!dword_count) return;
     const uint32_t base = phys_addr & 0x1FFFFFFFu;
@@ -1015,6 +1233,13 @@ class CommandProcessor {
     const uint32_t base = phys_addr & 0x1FFFFFFFu;
     const uint32_t first_page = base >> 12;
     const uint32_t last_page = std::min<uint32_t>((base + bytes - 1u) >> 12, 131071u);
+    if (last_page - first_page >= 255u) [[unlikely]] {
+      for (uint32_t b = 0; b < 256u; ++b) ++mem_write_page_epochs_[b];
+    } else {
+      for (uint32_t p = first_page; p <= last_page; ++p) {
+        ++mem_write_page_epochs_[p & 255u];
+      }
+    }
     for (uint32_t p = first_page; p <= last_page; ++p) {
       if (compiled_list_pages_[p >> 6] & (uint64_t(1) << (p & 63u))) [[unlikely]] {
         ++mem_write_epoch_;
@@ -1023,7 +1248,36 @@ class CommandProcessor {
     }
   }
 
-  // Per-frame Depth-1 later-tile fast-skip tape: records the compact non-skippable ops
+  // Cached decoder-side Shader* identity (W6-B3): PS uses 3-word probe + size + addr;
+  // VS uses exact vfetch patch offsets (GetVertexShaderPatchOffsets) + 3-word probe + 1-in-64 audit.
+  struct CachedShaderIdentity {
+    static constexpr uint32_t kMaxVsPatchTriplets = 12;
+    Shader* shader = nullptr;
+    uint64_t key_addr = 0;
+    uint32_t dword_count = 0;
+    uint32_t first_word = 0;
+    uint32_t q1_word = 0;
+    uint32_t mid_word = 0;
+    uint32_t q3_word = 0;
+    uint32_t last_word = 0;
+    uint8_t shader_type = 0;
+    uint8_t patch_count = 0;
+    uint8_t has_patch_probe = 0;
+    uint8_t audit_counter = 0;
+    uint16_t patch_offsets[kMaxVsPatchTriplets] = {};
+    uint32_t patch_words[kMaxVsPatchTriplets * 3] = {};
+  };
+  static constexpr size_t kDecoderInlineShaderCacheSize = 32;
+  std::array<CachedShaderIdentity, kDecoderInlineShaderCacheSize> decoder_inline_shader_cache_{};
+  // 128-entry direct-mapped filter preventing one-shot dynamic Depth-1 IBs from polluting
+  // D3dListCompiler::lists / fast_cache until a (ptr, count) key is seen at least twice.
+  std::array<uint64_t, 128> depth1_list_seen_{};
+  Shader* IdentifyShaderCached(CachedShaderIdentity& slot, xenos::ShaderType shader_type,
+                               uint32_t guest_addr, uint64_t key_addr, const uint32_t* ucode,
+                               uint32_t size_dwords);
+  void ResetDecoderShaderCaches();
+
+  // Cross-frame Depth-1 later-tile fast-skip tape: records the compact non-skippable ops
   // of a Depth-1 tiling IB during Tile 0 (or Tile 1) so Tile 1 & Tile 2 replay only kept
   // state/nested-IB ops without re-walking hundreds of thousands of skippable dwords.
   struct Depth1TapeOp {
@@ -1045,6 +1299,11 @@ class CommandProcessor {
     uint8_t opcode = 0;
     uint32_t offset = 0;
     uint32_t raw_header = 0;
+    void* cached_list = nullptr;
+    uint32_t cached_list_epoch = 0;
+    uint32_t nested_ptr = 0;
+    uint32_t nested_count = 0;
+    int32_t shader_id_idx = -1;
   };
   struct Depth1TapeCheck {
     uint32_t offset = 0;
@@ -1068,8 +1327,14 @@ class CommandProcessor {
   struct Depth1TileTapeEntry {
     uint64_t key = 0;
     uint32_t swap_id = UINT32_MAX;
+    uint32_t last_used_swap = UINT32_MAX;
     uint32_t mem_epoch = 0;
     uint32_t self_mem_writes = 0;
+    Depth1PageBuckets page_buckets{};
+    uint64_t page_bucket_epoch_sum = 0;
+    uint64_t self_bucket_delta = 0;
+    uint64_t content_hash = 0;
+    bool has_content_hash = false;
     uint32_t skipped_draws = 0;
     uint32_t skipped_const_packets = 0;
     uint32_t last_vs_im_offset = UINT32_MAX;
@@ -1080,16 +1345,25 @@ class CommandProcessor {
     bool last_ps_im_inline = false;
     Shader* last_vs_im_shader = nullptr;
     Shader* last_ps_im_shader = nullptr;
+    int32_t last_vs_shader_id_idx = -1;
+    int32_t last_ps_shader_id_idx = -1;
     bool valid = false;
     bool aborted = false;
     bool requires_non_copy_entry = false;
     std::vector<Depth1TapeOp> ops;
     std::vector<Depth1TapeCheck> sample_checks;
     std::vector<Depth1WindowGuard> window_guards;
+    std::vector<CachedShaderIdentity> shader_identities;
   };
-  static constexpr size_t kMaxDepth1Tapes = 32;
+  static constexpr size_t kDepth1TapeSets = 16;
+  static constexpr size_t kDepth1TapeWays = 2;
+  static constexpr size_t kMaxDepth1Tapes = kDepth1TapeSets * kDepth1TapeWays;
+  [[gnu::always_inline]] static size_t Depth1TapeSetIndex(uint64_t key) noexcept {
+    return size_t(((key ^ (key >> 30)) * 0xBF58476D1CE4E5B9ull) >> 60) & (kDepth1TapeSets - 1);
+  }
   std::array<Depth1TileTapeEntry, kMaxDepth1Tapes> depth1_tapes_{};
-  uint32_t depth1_tape_next_ = 0;
+  std::array<uint8_t, kDepth1TapeSets> depth1_tape_lru_way_{};
+  std::vector<Depth1WindowGuard> rec_pending_bin_guards_;
   uint64_t depth1_tape_replays_ = 0;
   uint64_t depth1_tape_recorded_ = 0;
   uint64_t depth1_tape_aborted_ = 0;
@@ -1099,6 +1373,10 @@ class CommandProcessor {
   uint64_t depth1_tape_abort_cap_ = 0;
   uint64_t depth1_tape_abort_epoch_ = 0;
   uint64_t depth1_tape_abort_other_ = 0;
+  uint64_t depth1_tape_fail_rb_copy_ = 0;
+  uint64_t depth1_tape_fail_diff_ = 0;
+  uint64_t depth1_tape_fail_window_ = 0;
+  uint64_t depth1_tape_bucket_refreshed_ = 0;
   uint64_t depth1_tape_dwords_skipped_ = 0;
   bool ReplayDepth1TileTape(Depth1TileTapeEntry& entry, const uint32_t* ib_words,
                             uint32_t count, memory::RingBuffer& reader);
@@ -1141,6 +1419,7 @@ class CommandProcessor {
   void D3dListVerifyEnd();
   void D3dListSwap();
   void D3dListResetPacked();
+  void ApplySkip3DeferredShader(void* list_ptr, const uint32_t* words, bool is_ps, uint32_t op_idx);
   // Runs packets of [base, base + count words) from word `offset` on.
   void ExecutePacketsFrom(const uint32_t* base, uint32_t count, uint32_t offset);
   // PD-1.6: scratch registers whose writes do not write back (their
@@ -1148,7 +1427,7 @@ class CommandProcessor {
   // before anything that could observe them.
   uint32_t decode_pending_scratch_ = 0;
   void FlushPendingScratchWrites();
-  static constexpr size_t kDrawRecordWords = (sizeof(DrawRecord) + 3) / 4;
+  static_assert(kDrawRecordWords == (sizeof(DrawRecord) + 3) / 4, "kDrawRecordWords mismatch");
   // The draw half of a draw packet (registers already written): the backend
   // draw and its failure reporting.
   void ExecuteDrawRecord(const DrawRecord& record);
@@ -1170,6 +1449,7 @@ class CommandProcessor {
   bool compare_runs_wide_ = true;
   bool merge_constant_runs_ = true;
   bool coalesce_scratch_ = true;
+  bool wants_record_ref_fast_ = false;
   // Appends a register run to the record batch. The values are already in host
   // byte order in decode_register_file_ at start_index (the decoder swapped
   // them when comparing with the shadow), so no second swap is needed here.
@@ -1191,6 +1471,8 @@ class CommandProcessor {
   // gpu_decode_time_callbacks, read when the record thread starts; and what the decoder did with it (for a report).
   bool decode_time_callbacks_ = false;
   uint32_t decode_time_max_lag_ = 0;
+  // gpu_decode_time_break_linear: read at StartRecordThread (diagnostics only).
+  bool gpu_decode_time_break_linear_ = false;
  public:
   uint64_t decode_time_writebacks_ = 0, decode_time_interrupts_ = 0;
   // The recorder's lag (published batches not yet recorded) seen at the write-backs, its largest since the report

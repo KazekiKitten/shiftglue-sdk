@@ -292,7 +292,9 @@ uint64_t UpdateGuestClock() {
     return host_tick_count * guest_tick_ratio_.first / guest_tick_ratio_.second;
   }
 
+#if !defined(__SWITCH__)
   REX_SYS_COUNT(rex::syscount::kClockCall, 1);
+#endif
   for (;;) {
     const uint64_t s1 = guest_clock_epoch_.seq.load(std::memory_order_acquire);
     if (s1 & 1u) [[unlikely]] {
@@ -325,7 +327,9 @@ inline uint64_t QueryGuestSystemTimeOffset() {
     return Clock::QueryHostSystemTime() - guest_system_time_base_;
   }
 
+#if !defined(__SWITCH__)
   REX_SYS_COUNT(rex::syscount::kClockCall, 1);
+#endif
   for (;;) {
     const uint64_t s1 = guest_clock_epoch_.seq.load(std::memory_order_acquire);
     if (s1 & 1u) [[unlikely]] {

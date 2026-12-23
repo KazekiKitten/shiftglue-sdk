@@ -16,6 +16,7 @@
 #include <mutex>
 #include <string>
 
+#include <rex/memory/utils.h>
 #include <rex/platform.h>
 #include <rex/thread/fiber.h>
 #include <rex/system/thread_state.h>
@@ -324,7 +325,17 @@ class XThread : public XObject {
 
   // If the title is terminating and this is a running guest thread, self-exits
   // via Exit(0) and DOES NOT RETURN. Called from the kernel wait primitives.
-  static void CheckTitleTermination();
+  static inline std::atomic<bool> title_terminating_fast_{false};
+  static void SetTitleTerminatingFast(bool v) noexcept {
+    title_terminating_fast_.store(v, std::memory_order_release);
+  }
+  [[gnu::noinline, gnu::cold]] static void CheckTitleTerminationSlow();
+  [[gnu::always_inline]] static inline void CheckTitleTermination() {
+    if (!title_terminating_fast_.load(std::memory_order_relaxed)) [[likely]] {
+      return;
+    }
+    CheckTitleTerminationSlow();
+  }
 
   static uint32_t GetLastError();
   static void SetLastError(uint32_t error_code);
@@ -384,6 +395,13 @@ class XThread : public XObject {
 
   bool GetTLSValue(uint32_t slot, uint32_t* value_out);
   bool SetTLSValue(uint32_t slot, uint32_t value);
+  // Port 615 (renut-ultimate, kernel_tls_get_value_fast): read TLS slot straight from guest memory base.
+  uint32_t GetTLSValueFast(uint32_t slot, const uint8_t* base) const {
+    if (uint64_t(slot) * 4 > tls_total_size_) {
+      return 0;
+    }
+    return rex::memory::load_and_swap<uint32_t>(base + uint32_t(tls_dynamic_address_ + slot * 4));
+  }
 
   uint32_t suspend_count();
   X_STATUS Resume(uint32_t* out_suspend_count = nullptr);
