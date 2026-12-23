@@ -194,7 +194,7 @@ void HoldWatchdog(int32_t log_ms) {
 #endif
 
 int32_t global_critical_region::guest_hold_log_ms_ = -1;
-std::atomic<bool> global_critical_region::reservation_sections_unlocked_{true};
+std::atomic<bool> global_critical_region::reservation_sections_unlocked_{false};
 std::atomic<bool> global_critical_region::census_enabled_{false};
 
 void global_critical_region::GuestHoldLogInit() {
@@ -217,9 +217,7 @@ void global_critical_region::GuestHoldLogInit() {
 
 void global_critical_region::CountReservationSection() {
   PERF_counter_inc(kCriticalRegionUnlockedSections);
-  if (census_enabled_.load(std::memory_order_relaxed)) {
-    census::NoteUnlockedReservation();
-  }
+  census::NoteUnlockedReservation();
 }
 
 #if defined(__clang__) || defined(__GNUC__)
