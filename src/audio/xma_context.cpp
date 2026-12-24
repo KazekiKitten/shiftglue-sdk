@@ -84,7 +84,9 @@ REXCVAR_DEFINE_BOOL(banjo_xma_frame_cache_chain_verify, false, "Banjo/Debug",
 REXCVAR_DEFINE_BOOL(banjo_xma_frame_cache_hash_only, false, "Banjo/Audio",
                     "XMA frame cache: match nodes on the 64-bit key, format and sizes without comparing the packets' "
                     "bytes (near-exact #12; a key collision would answer another frame's samples)");
-REXCVAR_DEFINE_INT32(banjo_xma_frame_cache_mb, 12, "Banjo/Audio",
+// 32: the open world's ambience plays as pairs of 25 to 49 s stereo loops (6 to 12 MB each). At 12 MB a frame left the
+// cache after 8 to 15 s of a race, so those loops never found one of theirs.
+REXCVAR_DEFINE_INT32(banjo_xma_frame_cache_mb, 32, "Banjo/Audio",
                      "XMA frame cache: memory for the decoded frames (about 2 KB each); full, the frames least "
                      "answered make room (a clock).")
     .range(1, 512);
