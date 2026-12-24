@@ -6,6 +6,7 @@
  *              See LICENSE file in the project root for full license text.
  */
 
+#include <rex/input/switch/stick_triggers.h>
 #include <rex/input/switch/switch_input_driver.h>
 
 #include <algorithm>
@@ -35,10 +36,17 @@ REXCVAR_DEFINE_BOOL(input_xbox_layout, true, "Input",
                     "Face buttons by position, as on an Xbox 360 pad (the bottom button, B, acts as A). "
                     "false = by letter: the Switch's A acts as A");
 
+// ZL and ZR are digital: with this the right stick's vertical axis is the triggers, with everything in between. It
+// applies at once; L + R + right stick click presses F8, which the application binds to the toggle.
+REXCVAR_DEFINE_BOOL(input_right_stick_triggers, false, "Input",
+                    "The right stick gives analog triggers: up the right one, down the left one. ZL and ZR still work; "
+                    "the stick's vertical axis then does nothing else");
+
 // Remapping, per player: which Switch buttons press each Xbox 360 button, read at start (sa2.toml sections
 // [input_p1] and [input_p2]: a = "B, ZR" there is input_p1_a). Empty = the default (the layout above for A/B/X/Y; for
 // the rest, the button in the same place). A comma-separated list of: A B X Y L R ZL ZR PLUS MINUS LSTICK RSTICK UP
-// DOWN LEFT RIGHT SL SR, or NONE. Player 1's map also serves players 3 and 4. Single Joy-Cons held sideways name their
+// DOWN LEFT RIGHT SL SR, or NONE. Player 1's map also serves players 3 and 4, and every controller when the title gives
+// them all to player 1 (SharedAssignment). Single Joy-Cons held sideways name their
 // four face buttons by the place they take there (the right one is A, the bottom one B, the top one X, the left one Y),
 // as two-handed controllers do.
 #define REX_INPUT_MAP_CVARS(P, WHO)                                                                                 \
@@ -96,6 +104,8 @@ constexpr uint32_t kRepeatRateMs = 100;
 // Low byte of a DeviceId is the slot, the upper half a per-run connection
 // counter, so a pad that reconnects never gets an id it had before.
 constexpr uint64_t kDeviceIdTag = 0x4E5800;  // "NX"
+
+constexpr uint64_t kFaceButtons = HidNpadButton_A | HidNpadButton_B | HidNpadButton_X | HidNpadButton_Y;
 
 // Which Switch buttons press each Xbox 360 button: per player (1, and 2; players 3-4 use player 1's), one table per
 // face-button layout (input_xbox_layout), that player's overrides (input_p1_* / input_p2_*) applied to both. Built
@@ -360,6 +370,7 @@ struct SwitchInputDriver::Slot {
   // The guest player this controller is (0 = player 1), as the input system assigned it (OnDevicesAssigned): picks
   // the button table (player 2's map for player 2, player 1's for the others).
   uint32_t ordinal = 0;
+  bool by_position = false;  // the face-button layout in use (input_xbox_layout; see Poll)
 
   X_INPUT_STATE state{};
   bool state_changed = false;
@@ -563,6 +574,7 @@ void SwitchInputDriver::Poll(size_t index) {
       slot.key_buttons = 0;
       slot.repeat_state = RepeatState::kIdle;
       slot.vibration_count = 0;
+      slot.by_position = REXCVAR_GET(input_xbox_layout);
     } else {
       slot.id = DeviceId::kInvalid;
     }
@@ -594,7 +606,11 @@ void SwitchInputDriver::Poll(size_t index) {
   }
   DispatchMenuShortcuts(slot, held);
   X_INPUT_GAMEPAD gamepad{};
-  const ButtonTable& table = g_tables[slot.ordinal == 1 ? 1 : 0][REXCVAR_GET(input_xbox_layout) ? 1 : 0];
+  // A new layout waits until no face button is held: the A that chose it in the settings menu would turn into a B.
+  if (!(held & kFaceButtons)) {
+    slot.by_position = REXCVAR_GET(input_xbox_layout);
+  }
+  const ButtonTable& table = g_tables[slot.ordinal == 1 ? 1 : 0][slot.by_position ? 1 : 0];
   uint16_t buttons = 0;
   for (int i = 0; i < 16; ++i) {
     if (held & table.buttons[i]) {
@@ -623,6 +639,12 @@ void SwitchInputDriver::Poll(size_t index) {
     gamepad.thumb_rx = static_cast<int16_t>(0);
     gamepad.thumb_ry = static_cast<int16_t>(0);
   }
+  if (REXCVAR_GET(input_right_stick_triggers)) {
+    const StickTriggers stick = TriggersFromStick(static_cast<int16_t>(gamepad.thumb_ry));
+    gamepad.left_trigger = std::max(gamepad.left_trigger, stick.left);
+    gamepad.right_trigger = std::max(gamepad.right_trigger, stick.right);
+    gamepad.thumb_ry = static_cast<int16_t>(0);
+  }
 
   if (std::memcmp(&gamepad, &slot.state.gamepad, sizeof(gamepad)) != 0) {
     slot.state.gamepad = gamepad;
@@ -645,6 +667,7 @@ extern "C" void RexSwitchPerfToggleAb(void);
  *   L + R + Right -> settings
  *   L + R + Down  -> log console
  *   L + R + Left  -> achievements
+ *   L + R + right stick click -> F8: the application's toggle for input_right_stick_triggers
  *   L + R + ZL    -> GPU A/B test lap (for measuring, not for playing)
  *   L + R + right stick -> moves the debug overlay if it is open
  *                          (its position is saved; see Poll and debug_overlay.cpp)
@@ -663,6 +686,7 @@ void SwitchInputDriver::DispatchMenuShortcuts(Slot& slot, uint64_t held) {
       {HidNpadButton_Right, rex::ui::VirtualKey::kF4},
       {HidNpadButton_Down, rex::ui::VirtualKey::kOem3},
       {HidNpadButton_Left, rex::ui::VirtualKey::kF7},
+      {HidNpadButton_StickR, rex::ui::VirtualKey::kF8},
   };
 
   const bool modifier = (held & kModifier) == kModifier;

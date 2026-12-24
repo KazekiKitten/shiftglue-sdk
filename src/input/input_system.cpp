@@ -246,9 +246,20 @@ void InputSystem::RefreshDevices() {
     assignment_->OnDevicesChanged(devices_);
   }
   // sa2-nx: drivers with per-player settings (the Switch's per-player button maps) learn each device's player.
+  // The player is the assignment's: with SharedAssignment every device is player 1, whatever its ordinal.
   if (changed) {
+    std::vector<DeviceInfo> assigned = devices_;
+    std::vector<DeviceId> ids;
+    for (uint32_t user = 0; assignment_ && user < kMaxGuestUsers; ++user) {
+      assignment_->DevicesForUser(user, ids);
+      for (DeviceInfo& device : assigned) {
+        if (std::find(ids.begin(), ids.end(), device.id) != ids.end()) {
+          device.ordinal = user;
+        }
+      }
+    }
     for (auto& driver : drivers_) {
-      driver->OnDevicesAssigned(devices_);
+      driver->OnDevicesAssigned(assigned);
     }
   }
 }
@@ -771,13 +782,24 @@ X_RESULT InputSystem::SetState(uint32_t user_index, X_INPUT_VIBRATION* vibration
                                         uint32_t(strength) / 100);
     vibration = &scaled;
   }
+#if REX_PLATFORM_SWITCH
+  // Except here: the Joy-Cons left on the console would buzz along with the Pro Controller in the player's hands. Only
+  // the pad used last rumbles, and the others are told to stop; all of them until one is used.
+  const DeviceId in_use = active_devices_.Active(user_index);
+  X_INPUT_VIBRATION stopped = {};
+#endif
   for (DeviceId id : ids) {
     auto* driver = DriverForDevice(id);
     const DeviceInfo* info = DeviceInfoFor(id);
     if (!driver || !info) {
       continue;
     }
+#if REX_PLATFORM_SWITCH
+    X_RESULT result = driver->SetDeviceVibration(
+        id, in_use == DeviceId::kInvalid || id == in_use ? vibration : &stopped);
+#else
     X_RESULT result = driver->SetDeviceVibration(id, vibration);
+#endif
     if (info->synthetic) {
       any_synthetic = true;
       continue;

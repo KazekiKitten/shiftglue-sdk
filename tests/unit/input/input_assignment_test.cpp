@@ -74,6 +74,12 @@ class FakeDriver final : public InputDriver {
 
   void EnumerateDevices(std::vector<DeviceInfo>& out) override { out = devices_; }
 
+  void OnDevicesAssigned(const std::vector<DeviceInfo>& devices) override {
+    players.clear();
+    for (const DeviceInfo& device : devices) players[device.id] = device.ordinal;
+  }
+  std::map<DeviceId, uint32_t> players;
+
   X_RESULT GetDeviceState(DeviceId id, X_INPUT_STATE* out_state) override {
     auto it = states_.find(id);
     if (it == states_.end()) {
@@ -155,6 +161,35 @@ TEST_CASE("Both controllers reach one guest user", "[input]") {
   X_INPUT_STATE state = {};
   REQUIRE(system->GetState(0, &state) == X_ERROR_SUCCESS);
   REQUIRE(static_cast<uint16_t>(state.gamepad.buttons) == (X_INPUT_GAMEPAD_A | X_INPUT_GAMEPAD_B));
+}
+
+TEST_CASE("A press on either controller changes the merged packet number", "[input]") {
+  X_INPUT_STATE old_pad = {}, new_pad = {};
+  old_pad.packet_number = 5000;
+  new_pad.packet_number = 1;
+  X_INPUT_STATE before = old_pad;
+  MergeInto(before, new_pad);
+  new_pad.packet_number = 2;
+  X_INPUT_STATE after = old_pad;
+  MergeInto(after, new_pad);
+  REQUIRE(static_cast<uint32_t>(before.packet_number) != static_cast<uint32_t>(after.packet_number));
+}
+
+TEST_CASE("Drivers learn each controller's player from the assignment", "[input]") {
+  FakeDriver* driver = nullptr;
+  auto shared = SharedSystem(&driver);
+  driver->Add(1);
+  driver->Add(2);
+  X_INPUT_STATE state = {};
+  REQUIRE(shared->GetState(0, &state) == X_ERROR_SUCCESS);
+  REQUIRE(driver->players == std::map<DeviceId, uint32_t>{{DeviceId(1), 0}, {DeviceId(2), 0}});
+
+  auto slots = SharedSystem(&driver);
+  slots->SetDeviceAssignment(std::make_unique<SlotAssignment>());
+  driver->Add(1);
+  driver->Add(2);
+  REQUIRE(slots->GetState(0, &state) == X_ERROR_SUCCESS);
+  REQUIRE(driver->players == std::map<DeviceId, uint32_t>{{DeviceId(1), 0}, {DeviceId(2), 1}});
 }
 
 TEST_CASE("Unplugging one controller leaves the other working", "[input]") {
