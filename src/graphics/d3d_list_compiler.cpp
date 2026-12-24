@@ -689,8 +689,13 @@ bool IsPlainKeptRegister(uint32_t reg) {
          (reg < XE_GPU_REG_SHADER_CONSTANT_000_X || reg > XE_GPU_REG_SHADER_CONSTANT_511_W);
 }
 
-bool IsScratchRegister(uint32_t reg) {
-  return reg >= XE_GPU_REG_SCRATCH_REG0 && reg <= XE_GPU_REG_SCRATCH_REG7;
+// Whether all of [first, first + count) are scratch registers of `mask`.
+bool InScratchMask(uint32_t first, uint32_t count, uint32_t mask) {
+  if (first < XE_GPU_REG_SCRATCH_REG0 || uint64_t(first) + count > XE_GPU_REG_SCRATCH_REG7 + 1u) {
+    return false;
+  }
+  const uint32_t run = ((UINT32_C(1) << count) - 1) << (first - XE_GPU_REG_SCRATCH_REG0);
+  return (run & ~mask) == 0;
 }
 
 bool WritesScratchControl(uint32_t first, uint32_t count) {
@@ -700,9 +705,10 @@ bool WritesScratchControl(uint32_t first, uint32_t count) {
 }
 
 // List::skip3_fast from skip3_steps and the contents. Lists that write the window registers or a
-// copy's RB_MODECONTROL in an unusual way keep the steps and their guards.
+// copy's RB_MODECONTROL in an unusual way keep the steps and their guards. `scratch_mask`: the scratch
+// registers that are not written back.
 template <typename Compiler>
-void BuildSkip3Fast(typename Compiler::List& list, const uint32_t* words, bool coalesce_scratch) {
+void BuildSkip3Fast(typename Compiler::List& list, const uint32_t* words, uint32_t scratch_mask) {
   using List = typename Compiler::List;
   using Step = typename List::Skip3Step;
   using Guard = typename List::Skip3Guard;
@@ -765,7 +771,7 @@ void BuildSkip3Fast(typename Compiler::List& list, const uint32_t* words, bool c
     close();
     if (step.kind == Step::kRegLive && !step.predicated && IsPlainKeptRegister(reg)) {
       kept[reg] = Swap(words[step.word_or_addr]);
-    } else if (step.kind == Step::kRegLive && coalesce_scratch && IsScratchRegister(reg)) {
+    } else if (step.kind == Step::kRegLive && InScratchMask(reg, 1, scratch_mask)) {
       scratch[reg] = Swap(words[step.word_or_addr]);
       list.skip3_fast_scratch_mask |= UINT32_C(1) << (reg - XE_GPU_REG_SCRATCH_REG0);
     } else {
@@ -936,6 +942,10 @@ bool DecodePlanDrawRecord(const Op& op, const uint32_t* words, DrawRec& out) {
     return fallback(D3dListCompiler::kUncompilable);
   }
 
+  // The scratch registers whose writes only change the register (PacketWriteRegister).
+  auto quiet_scratch_mask = [&]() -> uint32_t {
+    return coalesce_scratch_ ? ~decode_register_file_->values[XE_GPU_REG_SCRATCH_UMSK] & 0xFFu : 0;
+  };
   using TileState = D3dListCompiler::List::TileState;
   // What `state` leaves behind under the current bin select, or null if it has to be replayed.
   auto eval_tile_state = [&](TileState& state) -> const TileState::Eval* {
@@ -1047,7 +1057,7 @@ bool DecodePlanDrawRecord(const Op& op, const uint32_t* words, DrawRec& out) {
     bool skip3_fast = false;
     if (record_split_ && skip3_same_swap_clean && list.last_clean_was_crc && list.stable_runs >= 4u) {
       if (list.skip3_fast_hash != list.content_hash) {
-        BuildSkip3Fast<D3dListCompiler>(list, words, coalesce_scratch_);
+        BuildSkip3Fast<D3dListCompiler>(list, words, quiet_scratch_mask());
       }
       skip3_fast = list.skip3_fast_valid &&
                    !(list.skip3_fast_scratch_mask &
@@ -2198,13 +2208,13 @@ bool DecodePlanDrawRecord(const Op& op, const uint32_t* words, DrawRec& out) {
       D3dListCompiler::TileStateBuilder tile_states;
       // Scratch registers that are not written back are markers of D3D's: a chunk leaves their
       // last values pending, as PacketWriteRegister would.
-      bool fold_scratch = coalesce_scratch_;
+      uint32_t fold_scratch = quiet_scratch_mask();
       for (const Op& op : ops) {
         const uint32_t written = op.kind == D3dListCompiler::kOpRegsOne ? 1 : op.count;
         if ((op.kind == D3dListCompiler::kOpHost || op.kind == D3dListCompiler::kOpRegs ||
              op.kind == D3dListCompiler::kOpRegsOne || op.kind == D3dListCompiler::kOpRegsMem) &&
             WritesScratchControl(op.first, written)) {
-          fold_scratch = false;
+          fold_scratch = 0;
         }
       }
       constexpr uint32_t kRegisters = RegisterFile::kRegisterCount;
@@ -2421,8 +2431,7 @@ bool DecodePlanDrawRecord(const Op& op, const uint32_t* words, DrawRec& out) {
                 op.first < 0x2000 || uint64_t(op.first) + op.count > kRegisters ||
                 (op.first <= XE_GPU_REG_SHADER_CONSTANT_511_W &&
                  uint64_t(op.first) + op.count > XE_GPU_REG_SHADER_CONSTANT_000_X);
-            if (fold_scratch && IsScratchRegister(op.first) &&
-                IsScratchRegister(op.first + op.count - 1u)) {
+            if (InScratchMask(op.first, op.count, fold_scratch)) {
               for (uint32_t i = 0; i < op.count; ++i) {
                 fold_scratch_write(op_idx, op.first + i, vals[i]);
               }
@@ -2552,7 +2561,7 @@ bool DecodePlanDrawRecord(const Op& op, const uint32_t* words, DrawRec& out) {
               if (chunk_open) cur_chunk.plan_op_end = op_idx + 1u;
               break;
             }
-            if (fold_scratch && IsScratchRegister(op.first)) {
+            if (InScratchMask(op.first, 1, fold_scratch)) {
               fold_scratch_write(op_idx, op.first, Swap(words[op.payload + op.count - 1u]));
               break;
             }
