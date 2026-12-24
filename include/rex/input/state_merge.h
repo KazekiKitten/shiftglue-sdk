@@ -22,7 +22,7 @@ constexpr int32_t kThumbDeadzone = 7849;
 constexpr uint8_t kTriggerThreshold = 30;
 
 /// Folds src into dst: buttons OR, triggers max, stick axes larger magnitude,
-/// packet number newest.
+/// packet numbers added up, so a change on any device changes the merged one.
 void MergeInto(X_INPUT_STATE& dst, const X_INPUT_STATE& src);
 
 bool IsNeutral(const X_INPUT_GAMEPAD& gamepad);

@@ -163,6 +163,18 @@ TEST_CASE("Both controllers reach one guest user", "[input]") {
   REQUIRE(static_cast<uint16_t>(state.gamepad.buttons) == (X_INPUT_GAMEPAD_A | X_INPUT_GAMEPAD_B));
 }
 
+TEST_CASE("A press on either controller changes the merged packet number", "[input]") {
+  X_INPUT_STATE old_pad = {}, new_pad = {};
+  old_pad.packet_number = 5000;
+  new_pad.packet_number = 1;
+  X_INPUT_STATE before = old_pad;
+  MergeInto(before, new_pad);
+  new_pad.packet_number = 2;
+  X_INPUT_STATE after = old_pad;
+  MergeInto(after, new_pad);
+  REQUIRE(static_cast<uint32_t>(before.packet_number) != static_cast<uint32_t>(after.packet_number));
+}
+
 TEST_CASE("Drivers learn each controller's player from the assignment", "[input]") {
   FakeDriver* driver = nullptr;
   auto shared = SharedSystem(&driver);
