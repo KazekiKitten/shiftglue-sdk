@@ -682,6 +682,104 @@ void BuildPlan(Compiler& c, typename Compiler::List& list, const uint32_t* words
   ++c.stats.plan_builds;
 }
 
+// Kept registers a later tile's replay writes with nothing but their value to it.
+bool IsPlainKeptRegister(uint32_t reg) {
+  return reg >= 0x2000 && reg < RegisterFile::kRegisterCount &&
+         (reg < XE_GPU_REG_VGT_EVENT_INITIATOR || reg > XE_GPU_REG_VGT_DRAW_INITIATOR) &&
+         (reg < XE_GPU_REG_SHADER_CONSTANT_000_X || reg > XE_GPU_REG_SHADER_CONSTANT_511_W);
+}
+
+bool IsScratchRegister(uint32_t reg) {
+  return reg >= XE_GPU_REG_SCRATCH_REG0 && reg <= XE_GPU_REG_SCRATCH_REG7;
+}
+
+bool WritesScratchControl(uint32_t first, uint32_t count) {
+  return first <= std::max<uint32_t>(XE_GPU_REG_SCRATCH_UMSK, XE_GPU_REG_SCRATCH_ADDR) &&
+         uint64_t(first) + count >
+             std::min<uint32_t>(XE_GPU_REG_SCRATCH_UMSK, XE_GPU_REG_SCRATCH_ADDR);
+}
+
+// List::skip3_fast from skip3_steps and the contents. Lists that write the window registers or a
+// copy's RB_MODECONTROL in an unusual way keep the steps and their guards.
+template <typename Compiler>
+void BuildSkip3Fast(typename Compiler::List& list, const uint32_t* words, bool coalesce_scratch) {
+  using List = typename Compiler::List;
+  using Step = typename List::Skip3Step;
+  using Guard = typename List::Skip3Guard;
+  using Fast = typename List::Skip3Fast;
+  using Builder = typename Compiler::TileStateBuilder;
+  list.skip3_fast_hash = list.content_hash;
+  list.skip3_fast_valid = false;
+  list.skip3_fast_scratch_mask = 0;
+  list.skip3_fast.clear();
+  list.skip3_fast_values.clear();
+  list.skip3_tile_states.clear();
+  for (const Guard& guard : list.skip3_guards) {
+    if (guard.kind == Guard::kMemWinYNonZero || guard.kind == Guard::kMemRbNotCopy) return;
+    if (guard.kind == Guard::kWinYNonZero && !guard.predicated) return;
+    if (guard.kind == Guard::kRbNotCopy && (Swap(words[guard.offset_or_addr]) & 0x7u) == 6u) return;
+  }
+  for (const Step& step : list.skip3_steps) {
+    const uint32_t count = step.kind == Step::kRegsMem ? step.count_or_pkt : 1;
+    if (step.kind != Step::kRegLive && step.kind != Step::kRegsMem) continue;
+    if (WritesScratchControl(step.reg_or_first, count)) return;
+    if (Builder::Window(step.reg_or_first, count) &&
+        !(step.kind == Step::kRegLive && step.predicated)) {
+      return;
+    }
+  }
+  Builder builder;
+  std::map<uint32_t, uint32_t> kept;  // since the last step
+  auto put_kept = [&] {
+    for (const auto& [reg, value] : kept) {
+      Fast* const last = list.skip3_fast.empty() ? nullptr : &list.skip3_fast.back();
+      if (last && last->reg < Fast::kTileState && last->reg + last->count == reg) {
+        ++last->count;
+      } else {
+        list.skip3_fast.push_back({reg, 1});
+      }
+      list.skip3_fast_values.push_back(value);
+    }
+    kept.clear();
+  };
+  auto close = [&] {
+    typename List::TileState state;
+    if (builder.open() && builder.Close(state)) {
+      list.skip3_fast.push_back({Fast::kTileState, uint32_t(list.skip3_tile_states.size())});
+      list.skip3_tile_states.push_back(std::move(state));
+    }
+  };
+  std::map<uint32_t, uint32_t> scratch;
+  for (uint32_t i = 0; i < list.skip3_steps.size(); ++i) {
+    const Step& step = list.skip3_steps[i];
+    const uint32_t reg = step.reg_or_first;
+    if (step.kind == Step::kBinMask) {
+      builder.Mask(reg, Swap(words[step.word_or_addr]),
+                   reg == PM4_SET_BIN_MASK ? Swap(words[step.word_or_addr + 1]) : 0, i);
+      continue;
+    }
+    if (step.kind == Step::kRegLive && Builder::Window(reg, 1)) {
+      builder.Predicated(reg, Swap(words[step.word_or_addr]), i);
+      continue;
+    }
+    close();
+    if (step.kind == Step::kRegLive && !step.predicated && IsPlainKeptRegister(reg)) {
+      kept[reg] = Swap(words[step.word_or_addr]);
+    } else if (step.kind == Step::kRegLive && coalesce_scratch && IsScratchRegister(reg)) {
+      scratch[reg] = Swap(words[step.word_or_addr]);
+      list.skip3_fast_scratch_mask |= UINT32_C(1) << (reg - XE_GPU_REG_SCRATCH_REG0);
+    } else {
+      put_kept();
+      list.skip3_fast.push_back({Fast::kStep, i});
+    }
+  }
+  close();
+  put_kept();
+  kept = std::move(scratch);
+  put_kept();
+  list.skip3_fast_valid = true;
+}
+
 // Pre-decodes a validated display-list draw op (predicated or unpredicated) into a
 // template DrawRecord so replay emits kRecordDraw directly without constructing a
 // RingBuffer or re-swapping/parsing packet words. tiling_pass is filled at replay time.
@@ -838,6 +936,42 @@ bool DecodePlanDrawRecord(const Op& op, const uint32_t* words, DrawRec& out) {
     return fallback(D3dListCompiler::kUncompilable);
   }
 
+  using TileState = D3dListCompiler::List::TileState;
+  // What `state` leaves behind under the current bin select, or null if it has to be replayed.
+  auto eval_tile_state = [&](TileState& state) -> const TileState::Eval* {
+    if (!state.known) return nullptr;
+    TileState::Eval& eval = state.evals[TilingPassOfSelect() & 1];
+    const uint8_t key = untile_select_all_ ? 3 : 1;
+    if (eval.key == key && eval.select == bin_select_) [[likely]] return &eval;
+    eval = TileState::Eval{};
+    eval.key = key;
+    eval.select = bin_select_;
+    const uint64_t entry_mask = bin_mask_;
+    for (const TileState::Write& write : state.writes) {
+      bin_mask_ = write.bin_mask;
+      if (PredicatedOut(1u, PM4_SET_CONSTANT)) continue;
+      const uint8_t bit = uint8_t(1u << write.reg);
+      if ((eval.written & bit) && eval.values[write.reg] != write.value) eval.mixed = true;
+      eval.written |= bit;
+      eval.values[write.reg] = write.value;
+      if (write.reg == 0 && !((write.value >> 16) & 0x7FFF)) eval.window_y_zero = true;
+    }
+    bin_mask_ = entry_mask;
+    return &eval;
+  };
+  // Whether replaying it would record nothing: the registers hold its values already.
+  auto tile_state_holds = [&](const TileState::Eval& eval) {
+    if (eval.mixed || !elide_unchanged_registers_) return false;
+    const uint32_t* const values = decode_register_file_->values + TileState::kFirstReg;
+    for (uint32_t i = 0; i < TileState::kRegs; ++i) {
+      if (((eval.written >> i) & 1) &&
+          (values[i] != eval.values[i] || RegShadowDirty(TileState::kFirstReg + i))) {
+        return false;
+      }
+    }
+    return true;
+  };
+
   // O(1) later-tile fast path (skip_mode >= 3): a compiled list whose ops are all safe under
   // mode 3 needs only its header/control check words validated — zero full-buffer CRC32C hash
   // and zero skippable op loop. Only the compact non-skippable steps (kept registers >= 0x2000,
@@ -909,12 +1043,29 @@ bool DecodePlanDrawRecord(const Op& op, const uint32_t* words, DrawRec& out) {
         return fallback(D3dListCompiler::kChanged);
       }
     }
+    // The contents are those of content_hash: the steps with their values worked out.
+    bool skip3_fast = false;
+    if (record_split_ && skip3_same_swap_clean && list.last_clean_was_crc && list.stable_runs >= 4u) {
+      if (list.skip3_fast_hash != list.content_hash) {
+        BuildSkip3Fast<D3dListCompiler>(list, words, coalesce_scratch_);
+      }
+      skip3_fast = list.skip3_fast_valid &&
+                   !(list.skip3_fast_scratch_mask &
+                     decode_register_file_->values[XE_GPU_REG_SCRATCH_UMSK]);
+      for (TileState& state : list.skip3_tile_states) {
+        if (!skip3_fast) break;
+        const TileState::Eval* const eval = eval_tile_state(state);
+        // As the guards: a window at the top may be the first tile's.
+        if (!eval || eval->window_y_zero) skip3_fast = false;
+      }
+    }
     bool skip3_ok = true;
     uint32_t guard_fail_kind = 0;
     uint64_t sim_bin_mask = bin_mask_;
     const uint64_t sel = bin_select_;
     using Guard = D3dListCompiler::List::Skip3Guard;
     for (const Guard& g : list.skip3_guards) {
+      if (skip3_fast) break;
       if (g.kind >= Guard::kBinMaskLo) {
         const uint64_t v = Swap(words[g.offset_or_addr]);
         if (g.kind == Guard::kBinMaskLo) {
@@ -972,31 +1123,32 @@ bool DecodePlanDrawRecord(const Op& op, const uint32_t* words, DrawRec& out) {
       }
       using Step = D3dListCompiler::List::Skip3Step;
       uint32_t* const skip3_shadow = record_split_ ? decode_register_file_->values : nullptr;
-      for (const Step& step : list.skip3_steps) {
+      auto write_kept_reg = [&](uint32_t reg, uint32_t val) {
+        uint32_t& slot = skip3_shadow[reg];
+        const bool shadow_dirty = RegShadowDirty(reg);
+        if (!elide_unchanged_registers_ || shadow_dirty || slot != val) {
+          slot = val;
+          if (shadow_dirty) ClearRegShadowDirty(reg);
+          last_constant_run_batch_ = nullptr;
+          RecordWords& dst_w = record_batch_->words;
+          uint32_t* dst = dst_w.Alloc(3);
+          dst[0] = kRecordOne;
+          dst[1] = reg;
+          dst[2] = val;
+          if (dst_w.size() >= 65536) {
+            PublishRecordBatch();
+          }
+        }
+      };
+      // False: a bad packet ends the buffer.
+      auto run_step = [&](const Step& step) -> bool {
         switch (step.kind) {
           case Step::kRegLive: {
             if (step.predicated && PredicatedOut(1u, step.opcode)) break;
             const uint32_t val = Swap(words[step.word_or_addr]);
             const uint32_t reg = step.reg_or_first;
-            if (skip3_shadow && reg >= 0x2000 && reg < RegisterFile::kRegisterCount &&
-                (reg < XE_GPU_REG_VGT_EVENT_INITIATOR || reg > XE_GPU_REG_VGT_DRAW_INITIATOR) &&
-                (reg < XE_GPU_REG_SHADER_CONSTANT_000_X ||
-                 reg > XE_GPU_REG_SHADER_CONSTANT_511_W)) [[likely]] {
-              uint32_t& slot = skip3_shadow[reg];
-              const bool shadow_dirty = RegShadowDirty(reg);
-              if (!elide_unchanged_registers_ || shadow_dirty || slot != val) {
-                slot = val;
-                if (shadow_dirty) ClearRegShadowDirty(reg);
-                last_constant_run_batch_ = nullptr;
-                RecordWords& dst_w = record_batch_->words;
-                uint32_t* dst = dst_w.Alloc(3);
-                dst[0] = kRecordOne;
-                dst[1] = reg;
-                dst[2] = val;
-                if (dst_w.size() >= 65536) {
-                  PublishRecordBatch();
-                }
-              }
+            if (skip3_shadow && IsPlainKeptRegister(reg)) [[likely]] {
+              write_kept_reg(reg, val);
             } else if (reg >= 0x2000 && reg != XE_GPU_REG_VGT_EVENT_INITIATOR) {
               PacketWriteRegistersHost(reg, &val, 1);
             } else {
@@ -1034,7 +1186,7 @@ bool DecodePlanDrawRecord(const Op& op, const uint32_t* words, DrawRec& out) {
               reader.set_write_offset(6 * sizeof(uint32_t));
               if (!ExecutePacket(&reader)) {
                 REXGPU_ERROR("**** INDIRECT RINGBUFFER: Failed to execute skip3 wait packet.");
-                return true;
+                return false;
               }
             }
           } break;
@@ -1048,9 +1200,44 @@ bool DecodePlanDrawRecord(const Op& op, const uint32_t* words, DrawRec& out) {
             reader.set_write_offset(size * sizeof(uint32_t));
             if (!ExecutePacket(&reader)) {
               REXGPU_ERROR("**** INDIRECT RINGBUFFER: Failed to execute skip3 packet.");
-              return true;
+              return false;
             }
           } break;
+        }
+        return true;
+      };
+      if (skip3_fast) {
+        using Fast = D3dListCompiler::List::Skip3Fast;
+        const uint32_t* values = list.skip3_fast_values.data();
+        for (const Fast& fast : list.skip3_fast) {
+          if (fast.reg == Fast::kTileState) {
+            TileState& state = list.skip3_tile_states[fast.count];
+            if (tile_state_holds(*eval_tile_state(state))) [[likely]] {
+              bin_mask_ = state.bin_mask;
+              continue;
+            }
+            for (uint32_t i = state.op_begin; i < state.op_end; ++i) {
+              if (!run_step(list.skip3_steps[i])) return true;
+            }
+          } else if (fast.reg == Fast::kStep) {
+            if (!run_step(list.skip3_steps[fast.count])) return true;
+          } else if (fast.reg <= XE_GPU_REG_SCRATCH_REG7) {
+            // As PacketWriteRegister: recorded at the next flush.
+            std::copy_n(values, fast.count, skip3_shadow + fast.reg);
+            values += fast.count;
+          } else {
+            uint32_t diff = 0;
+            for (uint32_t i = 0; i < fast.count; ++i) diff |= skip3_shadow[fast.reg + i] ^ values[i];
+            if (diff || !elide_unchanged_registers_ || RangeShadowDirty(fast.reg, fast.count)) {
+              for (uint32_t i = 0; i < fast.count; ++i) write_kept_reg(fast.reg + i, values[i]);
+            }
+            values += fast.count;
+          }
+        }
+        decode_pending_scratch_ |= list.skip3_fast_scratch_mask;
+      } else {
+        for (const Step& step : list.skip3_steps) {
+          if (!run_step(step)) return true;
         }
       }
     auto apply_skip3_shader = [&](uint32_t op_idx) {
@@ -2005,7 +2192,21 @@ bool DecodePlanDrawRecord(const Op& op, const uint32_t* words, DrawRec& out) {
       list.packed_draw_word_offsets.clear();
       list.packed_end_regs.clear();
       list.packed_dirty_words.clear();
+      list.packed_tile_states.clear();
+      list.packed_scratch_mask = 0;
       const int32_t build_tiling_pass = TilingPassOfSelect();
+      D3dListCompiler::TileStateBuilder tile_states;
+      // Scratch registers that are not written back are markers of D3D's: a chunk leaves their
+      // last values pending, as PacketWriteRegister would.
+      bool fold_scratch = coalesce_scratch_;
+      for (const Op& op : ops) {
+        const uint32_t written = op.kind == D3dListCompiler::kOpRegsOne ? 1 : op.count;
+        if ((op.kind == D3dListCompiler::kOpHost || op.kind == D3dListCompiler::kOpRegs ||
+             op.kind == D3dListCompiler::kOpRegsOne || op.kind == D3dListCompiler::kOpRegsMem) &&
+            WritesScratchControl(op.first, written)) {
+          fold_scratch = false;
+        }
+      }
       constexpr uint32_t kRegisters = RegisterFile::kRegisterCount;
       std::array<uint64_t, kShadowDirtyWords> chunk_dirty_bits{};
       uint16_t chunk_dirty_touched[kShadowDirtyWords];
@@ -2096,7 +2297,7 @@ bool DecodePlanDrawRecord(const Op& op, const uint32_t* words, DrawRec& out) {
       auto flush_words_chunk = [&]() {
         if (chunk_open) {
           cur_chunk.word_count = uint32_t(list.packed_words.size()) - cur_chunk.word_offset;
-          if (cur_chunk.word_count) {
+          if (cur_chunk.word_count || cur_chunk.scratch_mask) {
             cur_chunk.tiling_offset_end = uint32_t(list.packed_draw_word_offsets.size());
             cur_chunk.dirty_word_begin = uint32_t(list.packed_dirty_words.size());
             for (uint32_t ti = 0; ti < chunk_dirty_touched_n; ++ti) {
@@ -2139,8 +2340,46 @@ bool DecodePlanDrawRecord(const Op& op, const uint32_t* words, DrawRec& out) {
                uint64_t(first) + cnt > XE_GPU_REG_PA_SC_WINDOW_OFFSET;
       };
       uint32_t total_draws = 0;
+      auto close_tile_state = [&]() {
+        TileState state;
+        if (!tile_states.open() || !tile_states.Close(state)) return;
+        flush_words_chunk();
+        Chunk tc{};
+        tc.kind = Chunk::kTileState;
+        tc.plan_op_index = uint32_t(list.packed_tile_states.size());
+        list.packed_chunks.push_back(tc);
+        list.packed_tile_states.push_back(std::move(state));
+      };
+      auto fold_scratch_write = [&](uint32_t op_idx, uint32_t reg, uint32_t value) {
+        ensure_words_chunk(op_idx);
+        cur_chunk.plan_op_end = op_idx + 1u;
+        cur_chunk.scratch_mask |= uint8_t(1u << (reg - XE_GPU_REG_SCRATCH_REG0));
+        list.packed_scratch_mask |= cur_chunk.scratch_mask;
+        touch_end_reg(reg, value);
+      };
       for (uint32_t op_idx = 0; op_idx < ops.size() && !pack_aborted; ++op_idx) {
         const Op& op = ops[op_idx];
+        if (op.kind == D3dListCompiler::kOpBin &&
+            (op.first == PM4_SET_BIN_MASK_LO || op.first == PM4_SET_BIN_MASK_HI ||
+             op.first == PM4_SET_BIN_MASK)) {
+          tile_states.Mask(op.first, Swap(words[op.payload]),
+                           op.first == PM4_SET_BIN_MASK ? Swap(words[op.payload + 1]) : 0, op_idx);
+          continue;
+        }
+        if (op.kind == D3dListCompiler::kOpRegs && op.count &&
+            D3dListCompiler::Predicated(op.packet) && op.first >= TileState::kFirstReg &&
+            uint64_t(op.first) + op.count <= TileState::kFirstReg + TileState::kRegs) {
+          writes_window_offset |= touches_window_offset(op.first, op.count);
+          for (uint32_t i = 0; i < op.count; ++i) {
+            tile_states.Predicated(op.first + i, Swap(words[op.payload + i]), op_idx);
+          }
+          continue;
+        }
+        close_tile_state();
+        if (op.kind == D3dListCompiler::kOpHost || op.kind == D3dListCompiler::kOpRegs ||
+            op.kind == D3dListCompiler::kOpRegsOne || op.kind == D3dListCompiler::kOpRegsMem) {
+          if (D3dListCompiler::TileStateBuilder::Window(op.first, op.count)) tile_states.Forget();
+        }
         switch (op.kind) {
           case D3dListCompiler::kOpHost: {
             if (!op.count) {
@@ -2182,6 +2421,13 @@ bool DecodePlanDrawRecord(const Op& op, const uint32_t* words, DrawRec& out) {
                 op.first < 0x2000 || uint64_t(op.first) + op.count > kRegisters ||
                 (op.first <= XE_GPU_REG_SHADER_CONSTANT_511_W &&
                  uint64_t(op.first) + op.count > XE_GPU_REG_SHADER_CONSTANT_000_X);
+            if (fold_scratch && IsScratchRegister(op.first) &&
+                IsScratchRegister(op.first + op.count - 1u)) {
+              for (uint32_t i = 0; i < op.count; ++i) {
+                fold_scratch_write(op_idx, op.first + i, vals[i]);
+              }
+              break;
+            }
             if (use_host_chunk) {
               flush_words_chunk();
               Chunk fc{};
@@ -2304,6 +2550,10 @@ bool DecodePlanDrawRecord(const Op& op, const uint32_t* words, DrawRec& out) {
           case D3dListCompiler::kOpRegsOne: {
             if (!op.count) {
               if (chunk_open) cur_chunk.plan_op_end = op_idx + 1u;
+              break;
+            }
+            if (fold_scratch && IsScratchRegister(op.first)) {
+              fold_scratch_write(op_idx, op.first, Swap(words[op.payload + op.count - 1u]));
               break;
             }
             if (op.first == XE_GPU_REG_PA_SC_WINDOW_OFFSET) {
@@ -2429,7 +2679,16 @@ bool DecodePlanDrawRecord(const Op& op, const uint32_t* words, DrawRec& out) {
                   }
                 }
                 // Always record the guard BEFORE deduplicating consecutive identical Shader* loads.
-                list.packed_guest_shaders.push_back(guard);
+                // A chunk checks its guards together: one per microcode is enough.
+                const bool guarded = std::any_of(
+                    list.packed_guest_shaders.begin() + cur_chunk.guest_shader_begin,
+                    list.packed_guest_shaders.end(), [&](const auto& other) {
+                      return other.guest_addr == guard.guest_addr &&
+                             other.dword_count == guard.dword_count &&
+                             other.shader_type == guard.shader_type &&
+                             other.shader_ptr == guard.shader_ptr;
+                    });
+                if (!guarded) list.packed_guest_shaders.push_back(guard);
                 cur_chunk.guest_shader_end = uint32_t(list.packed_guest_shaders.size());
                 cur_chunk.plan_op_end = op_idx + 1u;
                 const uint8_t sh_bit = uint8_t(is_ps ? 2u : 1u);
@@ -2462,19 +2721,9 @@ bool DecodePlanDrawRecord(const Op& op, const uint32_t* words, DrawRec& out) {
             list.packed_chunks.push_back(sc);
           } break;
           case D3dListCompiler::kOpBin: {
-            if (op.first == PM4_SET_BIN_MASK_LO || op.first == PM4_SET_BIN_MASK_HI ||
-                op.first == PM4_SET_BIN_MASK) {
-              flush_words_chunk();
-              Chunk bc{};
-              bc.kind = Chunk::kBinMask;
-              bc.guest_addr = op.first;
-              bc.word_offset = op.payload;
-              list.packed_chunks.push_back(bc);
-            } else {
-              // PM4_SET_BIN_SELECT_LO/HI can change skip_mode / tiling pass.
-              pack_abort_reason = 3;
-              pack_aborted = true;
-            }
+            // PM4_SET_BIN_SELECT_LO/HI can change skip_mode / tiling pass.
+            pack_abort_reason = 3;
+            pack_aborted = true;
           } break;
           case D3dListCompiler::kOpDraw: {
             if (op.aux == UINT32_MAX) {
@@ -2581,6 +2830,7 @@ bool DecodePlanDrawRecord(const Op& op, const uint32_t* words, DrawRec& out) {
         }
       }
       if (!pack_aborted) {
+        close_tile_state();
         flush_words_chunk();
       }
       if (!pack_aborted && !list.packed_chunks.empty() &&
@@ -2610,6 +2860,7 @@ bool DecodePlanDrawRecord(const Op& op, const uint32_t* words, DrawRec& out) {
     }
     const int32_t current_pass = TilingPassOfSelect();
     if (list.packed_valid &&
+        !(list.packed_scratch_mask & decode_register_file_->values[XE_GPU_REG_SCRATCH_UMSK]) &&
         (!list.packed_writes_window_offset || (!d3d_skip_visible_ && current_pass <= 0))) {
       if (decode_pending_scratch_) {
         FlushPendingScratchWrites();
@@ -2805,6 +3056,7 @@ bool DecodePlanDrawRecord(const Op& op, const uint32_t* words, DrawRec& out) {
               shadow[ridx] = end_regs[e].value;
               ClearRegShadowDirty(ridx);
             }
+            decode_pending_scratch_ |= chunk.scratch_mask;
             if (record_batch_draws_ >= kRecordBatchDraws || dst_words.size() >= 65536) {
               PublishRecordBatch();
             }
@@ -2848,14 +3100,15 @@ bool DecodePlanDrawRecord(const Op& op, const uint32_t* words, DrawRec& out) {
               PacketWriteRegister(chunk.guest_addr, Swap(words[chunk.word_offset + i]));
             }
             break;
-          case Chunk::kBinMask: {
-            const uint64_t value = Swap(words[chunk.word_offset]);
-            if (chunk.guest_addr == PM4_SET_BIN_MASK_LO) {
-              bin_mask_ = (bin_mask_ & 0xFFFFFFFF00000000ull) | value;
-            } else if (chunk.guest_addr == PM4_SET_BIN_MASK_HI) {
-              bin_mask_ = (bin_mask_ & 0xFFFFFFFFull) | (value << 32);
-            } else {  // PM4_SET_BIN_MASK
-              bin_mask_ = (value << 32) | Swap(words[chunk.word_offset + 1]);
+          case Chunk::kTileState: {
+            TileState& state = list.packed_tile_states[chunk.plan_op_index];
+            const TileState::Eval* const eval = eval_tile_state(state);
+            if (eval && tile_state_holds(*eval)) [[likely]] {
+              bin_mask_ = state.bin_mask;
+              break;
+            }
+            for (uint32_t oi = state.op_begin; oi < state.op_end; ++oi) {
+              replay_plan_op(ops[oi]);
             }
           } break;
           case Chunk::kPredDraw: {
