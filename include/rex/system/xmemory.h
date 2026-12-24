@@ -52,7 +52,20 @@ namespace rex::memory::detail {
 ///                     distributions and devices) do. A build with
 ///                     REX_PHYSICAL_HEAP_4K_PAGES assumes 4KB and refuses to
 ///                     run on anything else.
-#if REX_PLATFORM_WIN32 || REX_PLATFORM_MAC || REX_PLATFORM_SWITCH || defined(REX_PHYSICAL_HEAP_4K_PAGES)
+///   - Switch 2 (FH1-nx): one memory cannot be seen at two addresses, so
+///                     there is one host copy of physical memory, at
+///                     membase + 0xA0000000, and the windows at 0xC0000000
+///                     and 0xE0000000 (4KB into it) are moved onto it here.
+///                     The offset is "negative": add it in 64 bits.
+#if REX_PLATFORM_SWITCH2
+constexpr u64 PhysicalHostOffset(u32 guest_addr) noexcept {
+  return guest_addr >= 0xE0000000u   ? 0ull - 0x40000000ull + 0x1000ull
+         : guest_addr >= 0xC0000000u ? 0ull - 0x20000000ull
+                                     : 0ull;
+}
+/// Host bytes of the guest space: up to the end of physical memory seen from 0xE0000000.
+constexpr u64 kFoldedGuestSize = 0xC0001000ull;
+#elif REX_PLATFORM_WIN32 || REX_PLATFORM_MAC || REX_PLATFORM_SWITCH || defined(REX_PHYSICAL_HEAP_4K_PAGES)
 constexpr u32 PhysicalHostOffset([[maybe_unused]] u32 guest_addr) noexcept {
 #if REX_PLATFORM_MAC && defined(__aarch64__)
   return (guest_addr >= 0xE0000000u) ? 0x1000u : 0u;
@@ -64,6 +77,13 @@ constexpr u32 PhysicalHostOffset([[maybe_unused]] u32 guest_addr) noexcept {
 inline u32 PhysicalHostOffset(u32 guest_addr) noexcept {
   return (guest_addr >= 0xE0000000u) ? rex_physical_host_offset_e0 : 0u;
 }
+#endif
+
+/// Guest addresses below this are at membase + address on every host.
+#if REX_PLATFORM_SWITCH2
+inline constexpr u32 kPlainGuestEnd = 0xC0000000u;
+#else
+inline constexpr u32 kPlainGuestEnd = 0xE0000000u;
 #endif
 
 }  // namespace rex::memory::detail
@@ -108,7 +128,9 @@ inline void MarkStoreCardsHost(const void* host, size_t length) noexcept {
   const uint64_t offset = uint64_t(reinterpret_cast<const u8*>(host) - cards);
   if (offset >= 0x100000000ull) return;
   u32 guest = u32(offset);
+#if !REX_PLATFORM_SWITCH2  // (there a physical page's host pointer is in the 0xA0000000 window)
   if (detail::PhysicalHostOffset(guest) && guest >= 0xE0001000u) guest -= 0x1000u;
+#endif
   MarkStoreCards(guest, length > 0xFFFFFFFFull ? 0xFFFFFFFFu : u32(length));
 }
 
@@ -477,6 +499,8 @@ class Memory {
       host_address += heap->host_address_offset();
     }
     return reinterpret_cast<T>(host_address);
+#elif REX_PLATFORM_SWITCH2
+    return GuestPtr<T>(virtual_membase_, guest_address);
 #else
     // sa2-nx (2026-10-12): no heap has a host offset on this platform (detail::PhysicalHostOffset, the constant the
     // recompiled code adds for the same translation, is 0; PhysicalHeap::Initialize checks that every heap agrees

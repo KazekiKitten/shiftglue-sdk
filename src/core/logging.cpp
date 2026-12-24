@@ -679,12 +679,12 @@ void InitLogging(const LogConfig& config) {
     const size_t max_files = static_cast<size_t>(REXCVAR_GET(log_max_files));
     spdlog::sink_ptr sink;
     if (REXCVAR_GET(log_file_writer)) {
-      g_file_writer = WriterFileSink::Open(resolved_path, max_size, max_files,
+      g_file_writer = WriterFileSink::Open(resolved_path.string(), max_size, max_files,
                                            static_cast<size_t>(REXCVAR_GET(log_file_writer_buffer_kb)) * 1024);
       sink = g_file_writer;
     }
     if (!sink)
-      sink = std::make_shared<spdlog::sinks::rotating_file_sink_mt>(resolved_path, max_size, max_files, false);
+      sink = std::make_shared<spdlog::sinks::rotating_file_sink_mt>(resolved_path.string(), max_size, max_files, false);
     sink->set_level(spdlog::level::trace);
     sink->set_pattern(config.file_pattern);
     g_file_sink = sink;

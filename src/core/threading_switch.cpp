@@ -86,6 +86,18 @@ REXCVAR_DEFINE_INT32(switch_nv_map_retry_ms, 500, "Switch",
 
 namespace {
 
+// FH1-nx: the cores a process can have. The Switch 2 gives an application six of its eight.
+#if REX_PLATFORM_SWITCH2
+constexpr int kMaxCores = 6;
+constexpr u32 kDefaultCores = 0x3F;
+constexpr u64 kApplicationCores = 0x3F;
+#else
+constexpr int kMaxCores = 4;
+constexpr u32 kDefaultCores = 0x7;
+constexpr u64 kApplicationCores = 0x7;
+#endif
+constexpr u64 kAllCores = (u64(1) << kMaxCores) - 1;
+
 /*
  * Registry pthread_t -> Horizon Handle.
  *
@@ -170,7 +182,7 @@ int pthread_setaffinity_np(pthread_t thread, size_t size, const cpu_set_t* set) 
    * POSIX API being imitated asks for.
    */
   s32 preferred = -1;
-  for (int i = 0; i < 4; i++) {
+  for (int i = 0; i < kMaxCores; i++) {
     if (set->bits & (1ull << i)) { preferred = i; break; }
   }
   if (preferred < 0)
@@ -180,7 +192,7 @@ int pthread_setaffinity_np(pthread_t thread, size_t size, const cpu_set_t* set) 
    * Only 4 cores exist. Asking for more is not a caller error (the SDK
    * passes 64-bit masks), so it is trimmed silently.
    */
-  const u32 mask = static_cast<u32>(set->bits & 0xF);
+  const u32 mask = static_cast<u32>(set->bits & kAllCores);
 
   if (R_FAILED(svcSetThreadCoreMask(h, preferred, mask)))
     return EPERM;
@@ -365,7 +377,7 @@ bool RexSwitchSetThreadMaskOf(void* native_handle, int preferred, unsigned long 
   static_assert(sizeof(thread) == sizeof(native_handle));
   std::memcpy(&thread, &native_handle, sizeof(thread));
   const RexSwitchHandle h = RexSwitchHandleFor(thread);
-  const u64 m = u64(mask) & 0x7;
+  const u64 m = u64(mask) & kApplicationCores;
   if (h == REX_SWITCH_INVALID_HANDLE || m == 0 || preferred < 0 || !(m & (u64(1) << preferred))) return false;
   return R_SUCCEEDED(svcSetThreadCoreMask(h, preferred, m));
 }
@@ -382,7 +394,7 @@ bool RexSwitchSetCurrentThreadMask(int preferred, unsigned long long mask) {
     }
     h = CUR_THREAD_HANDLE;
   }
-  const u64 m = u64(mask) & 0x7;  // the process's three cores
+  const u64 m = u64(mask) & kApplicationCores;  // the process's cores
   if (m == 0 || preferred < 0 || !(m & (u64(1) << preferred))) {
     return false;
   }
@@ -441,9 +453,16 @@ void RexSwitchDescribeThreadFailure(size_t stack_size, char* out, size_t out_len
   void* probe = memalign(0x1000, block);
   const bool heap_ok = probe != nullptr;
   free(probe);
+#if REX_PLATFORM_SWITCH2
+  // mimalloc: mallinfo is all zeros there.
+  struct mallinfo mi = {};
+  const size_t heap_total = heapGetTotalSize(), heap_free = heapGetFreeSize();
+#else
   const struct mallinfo mi = mallinfo();
   // With a loader (hbloader) the heap is the loader's, whatever __nx_heap_size says.
   const size_t heap_total = envHasHeapOverride() ? size_t(envGetHeapOverrideSize()) : __nx_heap_size;
+  const size_t heap_free = size_t(mi.fordblks);
+#endif
   // 2. Room for the stack's mirror in the stack region (then svcMapMemory).
   virtmemLock();
   void* const mirror = virtmemFindStack(block, 0x4000);
@@ -451,17 +470,19 @@ void RexSwitchDescribeThreadFailure(size_t stack_size, char* out, size_t out_len
   // 3. A kernel thread slot (svcCreateThread).
   s64 threads_now = -1;
   s64 threads_cap = -1;
+#if !REX_PLATFORM_SWITCH2  // not among a Switch 2 homebrew's system calls
   u64 limit = 0;
   if (R_SUCCEEDED(svcGetInfo(&limit, InfoType_ResourceLimit, CUR_PROCESS_HANDLE, 0)) && limit != 0) {
     svcGetResourceLimitCurrentValue(&threads_now, Handle(limit), LimitableResource_Threads);
     svcGetResourceLimitLimitValue(&threads_cap, Handle(limit), LimitableResource_Threads);
     svcCloseHandle(Handle(limit));
   }
+#endif
   snprintf(out, out_len,
            "heap %s a %zu KB block (heap %zu MB, arena %zu MB, in use %zu MB, free %zu MB in %zu chunks); "
            "stack region %s; kernel threads %lld of %lld",
            heap_ok ? "has" : "has NO", block >> 10, heap_total >> 20, size_t(mi.arena) >> 20,
-           size_t(mi.uordblks) >> 20, size_t(mi.fordblks) >> 20, size_t(mi.ordblks),
+           size_t(mi.uordblks) >> 20, heap_free >> 20, size_t(mi.ordblks),
            mirror != nullptr ? "has room" : "is FULL", (long long)threads_now, (long long)threads_cap);
 }
 
@@ -479,7 +500,7 @@ void RexSwitchDescribeThreadFailure(size_t stack_size, char* out, size_t out_len
  */
 namespace {
 std::atomic<int> g_sys_state{0};  // 0: not read yet, 1: read
-std::atomic<unsigned> g_process_mask{0x7};
+std::atomic<unsigned> g_process_mask{kDefaultCores};
 std::atomic<int> g_system_core{-1};     // 3 when granted and switch_system_core >= 1
 std::atomic<int> g_system_mode{0};
 std::atomic<unsigned> g_strip_mask{0};  // bits taken out of multi-core masks
@@ -489,11 +510,15 @@ std::mutex g_sys_mutex;
 void ReadSystemCore(bool with_cvar) {
   u64 mask = 0;
   if (R_FAILED(svcGetInfo(&mask, InfoType_CoreMask, CUR_PROCESS_HANDLE, 0)) || mask == 0) {
-    mask = 0x7;  // NetherSX2_nx's fallback: an application's usual three cores
+    mask = kDefaultCores;  // NetherSX2_nx's fallback: an application's usual three cores
   }
-  mask &= 0xF;
+  mask &= kAllCores;
   // The top core, when four are granted (NetherSX2_nx: core_count >= 4 -> bg_core = the last of the list).
+#if REX_PLATFORM_SWITCH2
+  const int top = -1;  // six cores of the application's own: none is kept apart
+#else
   const int top = __builtin_popcountll(mask) >= 4 ? 63 - __builtin_clzll(mask) : -1;
+#endif
   // Before the cvars are parsed (a thread made before main): the default layout.
   const int mode = top < 0 ? 0 : (with_cvar ? int(REXCVAR_GET(switch_system_core)) : 1);
   g_process_mask.store(unsigned(mask), std::memory_order_relaxed);
@@ -518,7 +543,7 @@ std::string g_npdm_status = "not checked";
 struct IdleSample {
   std::atomic<u64> idle{0}, at{0};
 };
-IdleSample g_idle[4];
+IdleSample g_idle[kMaxCores];
 }  // namespace
 
 Result __real_svcSetThreadCoreMask(Handle handle, s32 preferred_core, u32 affinity_mask);
@@ -589,7 +614,7 @@ void RexSwitchSampleCoreIdle(void) {
   if (now - last_try < armNsToTicks(100000000ull)) return;  // 100 ms
   last_try = now;
   const int core = int(svcGetCurrentProcessorNumber());
-  if (core < 0 || core >= 4) return;
+  if (core < 0 || core >= kMaxCores) return;
   IdleSample& s = g_idle[core];
   u64 idle = 0;
   // Only the calling thread's own core can be asked (no handle; sub-type: that core).
@@ -623,6 +648,10 @@ static bool SphairaForwarderOfThisNro(u64 program) {
 }
 
 int RexSwitchEnsureForwarderNpdm(void) {
+#if REX_PLATFORM_SWITCH2
+  g_npdm_status = "none (Switch 2)";
+  return 0;
+#endif
   const std::string want_text = REXCVAR_GET(switch_forwarder_program_id);
   if (!REXCVAR_GET(switch_forwarder_npdm)) {
     g_npdm_status = "off (switch_forwarder_npdm)";
@@ -762,7 +791,7 @@ void RexSwitchSystemCoreDescribe(char* out, size_t out_len) {
 }
 
 bool RexSwitchCoreIdleSample(int core, unsigned long long* idle_ticks, unsigned long long* at_ticks) {
-  if (core < 0 || core >= 4) return false;
+  if (core < 0 || core >= kMaxCores) return false;
   const IdleSample& s = g_idle[core];
   const u64 at = s.at.load(std::memory_order_acquire);
   if (at == 0) return false;

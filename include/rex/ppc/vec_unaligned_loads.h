@@ -19,6 +19,10 @@ namespace rex::ppc {
 [[gnu::always_inline]] inline const uint8_t* VecHost(const uint8_t* base, uint32_t ea) {
 #if defined(_WIN32)
   return base + ea + (ea >= 0xE0000000u ? 0x1000u : 0u);
+#elif defined(__SWITCH2__)
+  // FH1-nx: one copy of physical memory (rex::memory::detail::PhysicalHostOffset).
+  return base + ea +
+         (ea >= 0xE0000000u ? 0ull - 0x40000000ull + 0x1000ull : ea >= 0xC0000000u ? 0ull - 0x20000000ull : 0ull);
 #else
   return base + ea;
 #endif
@@ -26,7 +30,7 @@ namespace rex::ppc {
 
 // The 16 bytes at guest address ea as they lie in memory: the bytes lvlx at ea and lvrx at ea + 16 read between them.
 [[gnu::always_inline]] inline simde__m128i LoadBlockUnaligned(const uint8_t* base, uint32_t ea) {
-#if defined(_WIN32)
+#if defined(_WIN32) || defined(__SWITCH2__)
   if (((ea ^ (ea + 15u)) >> 29) != 0) [[unlikely]] {  // across the view's border (or the address space's end)
     uint8_t b[16];
     for (uint32_t k = 0; k < 16; ++k) b[k] = *VecHost(base, ea + k);

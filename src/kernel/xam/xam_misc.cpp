@@ -812,7 +812,7 @@ REX_HOOK_RAW(__imp__XamXStudioRequest) {
   const uint32_t data_ptr = ctx.r4.u32;
   if (ShouldTraceXStudioRequest(request)) {
     if (data_ptr) {
-      const uint8_t* data = base + data_ptr;
+      const uint8_t* data = rex::memory::GuestPtr<const uint8_t*>(base, data_ptr);
       REXKRNL_INFO(
           "M4_TRACE xstudio.request id={} data={:08X} lr={:08X} "
           "words={:08X},{:08X},{:08X},{:08X}",

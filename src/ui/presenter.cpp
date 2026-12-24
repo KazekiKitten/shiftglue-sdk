@@ -1701,8 +1701,13 @@ Presenter::PaintResult Presenter::PaintAndPresent(bool execute_ui_drawers) {
         execute_ui_drawers && now_ns - last_refresh_change_ns_ >= kStalledTitleNs;
     if (!erase_overlay && !repaint_stalled) return PaintResult::kNotPresented;
   }
-  const auto pacing = presentation_deadline_scheduler_.Plan(
-      now_ns, uint32_t(REXCVAR_GET(host_present_fps_limit)));
+  uint32_t present_fps_limit = uint32_t(REXCVAR_GET(host_present_fps_limit));
+#if REX_PLATFORM_SWITCH2
+  // Game frames come at the game's own pace (its FPS cap and vblanks) and the screen's refresh follows them: a fixed grid
+  // here held them at 60, on the thread that feeds the GPU. Only the UI's repaints need a limit.
+  if (!execute_ui_drawers) present_fps_limit = 0;
+#endif
+  const auto pacing = presentation_deadline_scheduler_.Plan(now_ns, present_fps_limit);
   if (pacing.missed_deadlines) {
     PROFILE_PRESENT_DEADLINE_MISS(int64_t(pacing.missed_deadlines));
   }

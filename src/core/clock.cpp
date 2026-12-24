@@ -177,7 +177,7 @@ inline uint64_t ScaleTicks(uint64_t delta, uint64_t num, uint64_t den, uint64_t 
   if (delta <= max_safe_delta) [[likely]] {
     return (delta * num) / den;
   }
-#if defined(__SIZEOF_INT128__)
+#if defined(__SIZEOF_INT128__) && !defined(_WIN32)  // clang on Windows links no __udivti3
   return static_cast<uint64_t>((static_cast<unsigned __int128>(delta) * num) / den);
 #else
   return (delta / den) * num + ((delta % den) * num) / den;

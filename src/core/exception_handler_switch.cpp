@@ -82,9 +82,13 @@
 
 #include <switch.h>
 
+#if !REX_PLATFORM_SWITCH2
 #include "guest_memory_switch.h"
 #include "resume_ctx.h"
 #include "rex_decode.h"
+#else
+#include <rex/memory/utils.h>
+#endif
 
 /* Provided by seh_switch.cpp. Returns true if it redirected execution. */
 extern "C" bool RexSwitchSehHandleFault(ThreadExceptionDump* ctx);
@@ -94,6 +98,10 @@ extern "C" void RexSwitchPerfCount(unsigned id);
 // rexglue log folder, ending in '/' (switch_crash_hooks.c).
 extern "C" const char* RexSwitchLogDir(void);
 extern "C" size_t RexLogUnwrittenTail(char* out, size_t cap);  // logging.cpp (log_file_writer)
+
+// FH1-nx: on Switch 2 no fault can be resumed and nothing in the runtime makes one on purpose, so only the crash log
+// and a handler that writes it are built: from here to the crash log, and from it to the end, is the first Switch's.
+#if !REX_PLATFORM_SWITCH2
 
 /*
  * The exception slots: one stack and one dump per thread faulting at the same time. See the header.
@@ -427,6 +435,8 @@ __asm__(".pushsection .text.unlikely.rex_exception_entry, \"ax\", %progbits\n"
         ".size RexExceptionReturnEntry, .-RexExceptionReturnEntry\n"
         ".popsection\n");
 
+#endif  // !REX_PLATFORM_SWITCH2
+
 /*
  * A first boot went back to the HOME menu right after creating the GPU threads: no error on
  * screen, no Atmosphere report and the log cut off abruptly. The previous stop (a brk inside the
@@ -585,8 +595,14 @@ extern "C" void RexSwitchCrashLog(const char* reason, const ThreadExceptionDump*
              "far in region 0x%016" PRIx64 "+0x%" PRIx64 " type 0x%x permissions 0x%x\n",
              fm.addr, fm.size, fm.type, fm.perm);
     }
+#if REX_PLATFORM_SWITCH2
+    const uint64_t gm = reinterpret_cast<uint64_t>(rex::memory::GetFileMappingBase(0));
+    const uint64_t gm_size = 0xC0010000ull;
+#else
     const uint64_t gm = reinterpret_cast<uint64_t>(RexGmBase());
-    if (gm && ctx->far.x >= gm && ctx->far.x < gm + RexGmSize()) {
+    const uint64_t gm_size = RexGmSize();
+#endif
+    if (gm && ctx->far.x >= gm && ctx->far.x < gm + gm_size) {
       Append(b, "far inside the guest memory: 0x%08" PRIx64 "\n", ctx->far.x - gm);
     }
     for (int i = 0; i < 29; ++i) {
@@ -628,6 +644,29 @@ extern "C" void RexSwitchCrashLog(const char* reason, const ThreadExceptionDump*
   }
   busy.clear();
 }
+
+#if REX_PLATFORM_SWITCH2
+
+// One exception stack for the whole process (libounce's design); two threads that fault together share it.
+extern "C" {
+alignas(16) uint8_t __nx_exception_stack[0x10000];
+uint64_t __nx_exception_stack_size = sizeof(__nx_exception_stack);
+void RexSwitchNeonProbe(void) {}
+void RexSpecLoadReport(FILE*) {}  // no guess can fault: the whole guest space is there (memory_switch2.cpp)
+}
+
+namespace rex::arch {
+// The SDK's handlers answer watched pages and registers, which are never protected here: they are not called.
+void ExceptionHandler::Install(Handler, void*) {}
+void ExceptionHandler::Uninstall(Handler, void*) {}
+}  // namespace rex::arch
+
+extern "C" void __libnx_exception_handler(ThreadExceptionDump* ctx) {
+  RexSwitchCrashLog("unhandled CPU exception", ctx, ctx->sp.x, ctx->pc.x);
+  // Returning lets libounce end the process.
+}
+
+#else  // !REX_PLATFORM_SWITCH2
 
 namespace rex::arch {
 
@@ -1255,5 +1294,7 @@ extern "C" void RexSwitchNeonProbe(void) {
 extern "C" void __libnx_exception_handler(ThreadExceptionDump* ctx) {
   rex::arch::HandleSwitchException(ctx);
 }
+
+#endif  // !REX_PLATFORM_SWITCH2
 
 #endif  // REX_PLATFORM_SWITCH
