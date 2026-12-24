@@ -64,7 +64,7 @@ struct CommandProcessor::D3dListCompiler {
         kShaderGuest = 2,
         kFallbackOp = 3,
         kFloatConst = 4,
-        kBinMask = 5,
+        kTileState = 5,  // plan_op_index: into packed_tile_states
         kPredDraw = 6,
         kPredRegs = 7,
         kRegsMem = 8,
@@ -77,6 +77,7 @@ struct CommandProcessor::D3dListCompiler {
       uint8_t shader_type = 0;
       uint8_t shader_load_mask = 0;  // bit 0 = VS loaded inline in kWords, bit 1 = PS loaded inline in kWords
       bool has_predicated = false;
+      uint8_t scratch_mask = 0;  // scratch registers in the end registers, left pending
       uint32_t word_offset = 0;
       uint32_t word_count = 0;
       uint32_t draw_count = 0;
@@ -105,6 +106,34 @@ struct CommandProcessor::D3dListCompiler {
       uint32_t guest_first_word = 0;
       uint32_t guest_mid_word = 0;
       uint32_t guest_last_word = 0;
+    };
+    // D3D surrounds every object with the tiles' window offset and scissors, each predicated on
+    // its tile (mask 3, three registers, mask C, three registers, ...). A run of bin masks and
+    // such writes: what it leaves behind depends only on the bin select, so it is worked out once
+    // per select, and a run that repeats the one before it is dropped (TileStateBuilder).
+    struct TileState {
+      static constexpr uint32_t kFirstReg = 0x2080;  // PA_SC_WINDOW_OFFSET, _SCISSOR_TL, _SCISSOR_BR
+      static constexpr uint32_t kRegs = 3;
+      struct Write {
+        uint64_t bin_mask;
+        uint32_t reg;  // from kFirstReg
+        uint32_t value;
+        bool operator==(const Write&) const = default;
+      };
+      struct Eval {
+        uint64_t select = 0;
+        uint8_t key = 0;      // 0: not worked out
+        uint8_t written = 0;  // registers, from kFirstReg
+        bool mixed = false;   // writes different values to one register
+        bool window_y_zero = false;
+        uint32_t values[kRegs] = {};
+      };
+      Eval evals[2];
+      uint64_t bin_mask = 0;  // left behind
+      bool known = false;     // false: a mask half comes from before the list; replay the ops
+      uint32_t op_begin = 0;
+      uint32_t op_end = 0;
+      std::vector<Write> writes;
     };
     struct DirtyMaskWord {
       uint16_t word;
@@ -167,6 +196,14 @@ struct CommandProcessor::D3dListCompiler {
       uint8_t predicated = 0;
       uint32_t offset_or_addr = 0;
     };
+    // skip3_steps for contents that validated as unchanged: values in host order, writes that a
+    // later one replaces dropped. Later tiles draw nothing, so only the values left behind count.
+    struct Skip3Fast {
+      static constexpr uint32_t kTileState = 0x10000;  // count: into skip3_tile_states
+      static constexpr uint32_t kStep = 0x10001;       // count: into skip3_steps
+      uint32_t reg;    // the first of a run
+      uint32_t count;  // the next values in skip3_fast_values
+    };
     // Line 0: every run.
     uint64_t key = 0;          // of `lists`
     List* next = nullptr;      // the list that ran after this one the last time; alive while next_epoch == table_epoch
@@ -208,6 +245,7 @@ struct CommandProcessor::D3dListCompiler {
     uint64_t content_hash = 0;
     int32_t packed_tiling_pass = 0;
     uint32_t packed_draws = 0;
+    uint32_t packed_scratch_mask = 0;  // of all chunks
     std::vector<PackedChunk> packed_chunks;
     // Host plan (gpu_d3d_list_host_regs), valid while watched: the ops with
     // register runs precomputed in host order, split by register class, and
@@ -222,6 +260,12 @@ struct CommandProcessor::D3dListCompiler {
     // Lines 5 and 6: the skip3 replay (later tiles).
     std::vector<Skip3Step> skip3_steps;
     std::vector<Skip3Guard> skip3_guards;
+    std::vector<Skip3Fast> skip3_fast;
+    std::vector<uint32_t> skip3_fast_values;
+    std::vector<TileState> skip3_tile_states;
+    uint64_t skip3_fast_hash = 0;  // the content_hash skip3_fast was made from
+    uint32_t skip3_fast_scratch_mask = 0;
+    bool skip3_fast_valid = false;
     uint32_t skip3_last_vs_op = UINT32_MAX;
     uint32_t skip3_last_ps_op = UINT32_MAX;
     uint32_t skip3_shader_swap = UINT32_MAX;
@@ -230,6 +274,7 @@ struct CommandProcessor::D3dListCompiler {
     Shader* skip3_last_ps_shader = nullptr;
     uint64_t skip3_shader_mem_epoch = 0;
     // The rest.
+    std::vector<TileState> packed_tile_states;
     std::vector<uint32_t> packed_draw_word_offsets;  // word offset of DrawRecord start in packed_words
     std::vector<DrawRecord> plan_draws;
     std::vector<Shader*> plan_inline_shaders;
@@ -240,6 +285,73 @@ struct CommandProcessor::D3dListCompiler {
     uint32_t page_first = 0;
     uint32_t page_count = 0;
     std::vector<uint32_t> page_gens;
+  };
+
+  // Collects the bin masks and predicated window register writes of a list into TileStates.
+  class TileStateBuilder {
+   public:
+    using TileState = List::TileState;
+    using Write = TileState::Write;
+    static bool Window(uint32_t first, uint32_t count) {
+      return first < TileState::kFirstReg + TileState::kRegs &&
+             uint64_t(first) + count > TileState::kFirstReg;
+    }
+    bool open() const { return open_; }
+    // SET_BIN_MASK (value: high word first), _LO or _HI.
+    void Mask(uint32_t opcode, uint32_t value, uint32_t value2, uint32_t index) {
+      Begin(index);
+      if (opcode != xenos::PM4_SET_BIN_MASK_HI) {
+        const uint32_t low = opcode == xenos::PM4_SET_BIN_MASK ? value2 : value;
+        mask_ = (mask_ & 0xFFFFFFFF00000000ull) | low;
+        known_ |= 1;
+      }
+      if (opcode != xenos::PM4_SET_BIN_MASK_LO) {
+        mask_ = (mask_ & 0xFFFFFFFFull) | (uint64_t(value) << 32);
+        known_ |= 2;
+      }
+    }
+    void Predicated(uint32_t reg, uint32_t value, uint32_t index) {
+      Begin(index);
+      if (known_ != 3) resolved_ = false;
+      // Of equal writes only the last matters: none of a later one's values survive it.
+      const Write write{mask_, reg - TileState::kFirstReg, value};
+      std::erase(cur_.writes, write);
+      cur_.writes.push_back(write);
+    }
+    // Another packet: false if the run changes nothing after the ones before it.
+    bool Close(TileState& out) {
+      open_ = false;
+      cur_.known = resolved_ && known_ == 3;
+      cur_.bin_mask = mask_;
+      const bool same_writes = cur_.writes.empty() || (last_valid_ && cur_.writes == last_writes_);
+      if (cur_.known && same_writes && last_mask_known_ && last_mask_ == mask_) return false;
+      if (!cur_.writes.empty()) {
+        last_writes_ = cur_.writes;
+        last_valid_ = cur_.known;
+      }
+      last_mask_ = mask_;
+      last_mask_known_ = known_ == 3;
+      out = std::move(cur_);
+      return true;
+    }
+    // The window registers were written some other way.
+    void Forget() { last_valid_ = false; }
+
+   private:
+    void Begin(uint32_t index) {
+      if (!open_) {
+        open_ = true;
+        resolved_ = true;
+        cur_ = TileState{};
+        cur_.op_begin = index;
+      }
+      cur_.op_end = index + 1;
+    }
+    TileState cur_;
+    std::vector<Write> last_writes_;
+    uint64_t mask_ = 0, last_mask_ = 0;
+    uint32_t known_ = 0;  // bit 0 the low word of mask_, bit 1 the high one
+    bool open_ = false, resolved_ = true, last_valid_ = false, last_mask_known_ = false;
   };
 
   struct FastSet {
@@ -272,8 +384,14 @@ struct CommandProcessor::D3dListCompiler {
       __builtin_prefetch(n.checks.data() + n_ck - 1);
     }
     if (later_tile) {
-      __builtin_prefetch(n.skip3_steps.data());
-      __builtin_prefetch(n.skip3_guards.data());
+      if (n.skip3_fast_valid) {
+        __builtin_prefetch(n.skip3_fast.data());
+        __builtin_prefetch(n.skip3_fast_values.data());
+        __builtin_prefetch(n.skip3_tile_states.data());
+      } else {
+        __builtin_prefetch(n.skip3_steps.data());
+        __builtin_prefetch(n.skip3_guards.data());
+      }
     } else {
       __builtin_prefetch(n.packed_chunks.data());
       __builtin_prefetch(n.packed_dirty_words.data());
@@ -324,6 +442,12 @@ struct CommandProcessor::D3dListCompiler {
     std::vector<List::DirtyMaskWord>().swap(list.packed_dirty_words);
     std::vector<List::Skip3Step>().swap(list.skip3_steps);
     std::vector<List::Skip3Guard>().swap(list.skip3_guards);
+    std::vector<List::Skip3Fast>().swap(list.skip3_fast);
+    std::vector<uint32_t>().swap(list.skip3_fast_values);
+    std::vector<List::TileState>().swap(list.skip3_tile_states);
+    std::vector<List::TileState>().swap(list.packed_tile_states);
+    list.skip3_fast_valid = false;
+    list.skip3_fast_hash = 0;
   }
   List* FindList(uint64_t key) {
     if (last_run && last_run_epoch == table_epoch && last_run->next &&

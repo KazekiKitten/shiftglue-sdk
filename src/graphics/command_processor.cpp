@@ -3862,20 +3862,21 @@ void CommandProcessor::ResetDecoderShaderCaches() {
               }
               break;
             }
-            if (coalesce_scratch_ && base_index >= XE_GPU_REG_SCRATCH_REG0 &&
-                base_index <= XE_GPU_REG_SCRATCH_REG7) {
-              const uint32_t scratch = base_index - XE_GPU_REG_SCRATCH_REG0;
-              if (!((shadow_vals[XE_GPU_REG_SCRATCH_UMSK] >> scratch) & 1)) {
-                shadow_vals[base_index] = rex::byte_swap(p[0]);
-                decode_pending_scratch_ |= UINT32_C(1) << scratch;
-                break;
-              }
-            }
           } else if (base_index >= 0x2000 &&
                      uint64_t(base_index) + cnt <= RegisterFile::kRegisterCount &&
                      (base_index + cnt <= XE_GPU_REG_VGT_EVENT_INITIATOR ||
                       base_index > XE_GPU_REG_VGT_DRAW_INITIATOR)) {
             PacketWriteRegistersFromMemFast(base_index, p, cnt);
+            break;
+          }
+        }
+        // D3D's draw markers are count values into one of them; the last one stays.
+        if ((write_one_reg || cnt == 1) && coalesce_scratch_ &&
+            base_index >= XE_GPU_REG_SCRATCH_REG0 && base_index <= XE_GPU_REG_SCRATCH_REG7) {
+          const uint32_t scratch = base_index - XE_GPU_REG_SCRATCH_REG0;
+          if (!((shadow_vals[XE_GPU_REG_SCRATCH_UMSK] >> scratch) & 1)) {
+            shadow_vals[base_index] = rex::byte_swap(p[cnt - 1]);
+            decode_pending_scratch_ |= UINT32_C(1) << scratch;
             break;
           }
         }
@@ -4621,15 +4622,6 @@ void CommandProcessor::ExecuteIndirectBuffer(uint32_t ptr, uint32_t count) {
               }
               continue;
             }
-            if (coalesce_scratch_ && base_index >= XE_GPU_REG_SCRATCH_REG0 &&
-                base_index <= XE_GPU_REG_SCRATCH_REG7) {
-              const uint32_t scratch = base_index - XE_GPU_REG_SCRATCH_REG0;
-              if (!((shadow_vals[XE_GPU_REG_SCRATCH_UMSK] >> scratch) & 1)) {
-                shadow_vals[base_index] = rex::byte_swap(*p++);
-                decode_pending_scratch_ |= UINT32_C(1) << scratch;
-                continue;
-              }
-            }
           } else if (base_index >= 0x2000 &&
                      uint64_t(base_index) + cnt <= RegisterFile::kRegisterCount &&
                      (base_index + cnt <= XE_GPU_REG_VGT_EVENT_INITIATOR ||
@@ -4639,6 +4631,17 @@ void CommandProcessor::ExecuteIndirectBuffer(uint32_t ptr, uint32_t count) {
                 base_index + cnt > XE_GPU_REG_PA_SC_WINDOW_OFFSET) {
               skip_mode = SkipModeFast();
             }
+            p += cnt;
+            continue;
+          }
+        }
+        // D3D's draw markers are count values into one of them; the last one stays.
+        if ((write_one_reg || cnt == 1) && coalesce_scratch_ &&
+            base_index >= XE_GPU_REG_SCRATCH_REG0 && base_index <= XE_GPU_REG_SCRATCH_REG7) {
+          const uint32_t scratch = base_index - XE_GPU_REG_SCRATCH_REG0;
+          if (!((shadow_vals[XE_GPU_REG_SCRATCH_UMSK] >> scratch) & 1)) {
+            shadow_vals[base_index] = rex::byte_swap(p[cnt - 1]);
+            decode_pending_scratch_ |= UINT32_C(1) << scratch;
             p += cnt;
             continue;
           }
@@ -5406,12 +5409,13 @@ void CommandProcessor::ExecuteIndirectBuffer(uint32_t ptr, uint32_t count) {
           p += cnt;
           continue;
         }
-        if (cnt == 1 && !write_one_reg && record_split_ && coalesce_scratch_ &&
+        if ((write_one_reg || cnt == 1) && record_split_ && coalesce_scratch_ &&
             base_index >= XE_GPU_REG_SCRATCH_REG0 && base_index <= XE_GPU_REG_SCRATCH_REG7) {
           const uint32_t scratch = base_index - XE_GPU_REG_SCRATCH_REG0;
           if (!((decode_register_file_->values[XE_GPU_REG_SCRATCH_UMSK] >> scratch) & 1)) {
-            decode_register_file_->values[base_index] = rex::byte_swap(*p++);
+            decode_register_file_->values[base_index] = rex::byte_swap(p[cnt - 1]);
             decode_pending_scratch_ |= UINT32_C(1) << scratch;
+            p += cnt;
             continue;
           }
         }
