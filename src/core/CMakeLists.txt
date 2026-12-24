@@ -79,12 +79,17 @@ elseif(REXGLUE_PLATFORM_SWITCH)
         dynlib_switch.cpp             # an NRO has no dlopen
         exception_handler_switch.cpp  # a single __libnx_exception_handler
         fiber_switch.cpp              # context switch in assembly, without ucontext
-        guest_memory_switch.cpp       # core: window, mirrors and protection by unmapping
         mapped_memory_switch.cpp      # no file mmap: read into RAM with a cap
-        memory_switch.cpp             # rex::memory API on top of the core
         seh_switch.cpp                # SEH interface; faults inside SEH scopes are fatal
         switch_libc_supplement.c      # pread, pwrite and friends: newlib declares them, libnx does not
     )
+    if(REXGLUE_PLATFORM_SWITCH2)
+        target_sources(rexcore PRIVATE memory_switch2.cpp)  # FH1-nx: one block, no mirrors, no protection
+    else()
+        target_sources(rexcore PRIVATE
+            guest_memory_switch.cpp   # core: window, mirrors and protection by unmapping
+            memory_switch.cpp)        # rex::memory API on top of the core
+    endif()
 elseif(UNIX)
     # Linux and macOS/Darwin share the POSIX sources; Darwin-specific behavior
     # is selected inside them with #if defined(__APPLE__).

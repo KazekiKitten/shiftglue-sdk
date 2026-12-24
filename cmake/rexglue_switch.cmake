@@ -76,23 +76,32 @@ if(NOT TARGET rexglue_switch_startup)
     add_library(rexglue_switch_startup OBJECT
         "${CMAKE_CURRENT_LIST_DIR}/../src/ui/runtime_switch.cpp"
         "${_rexglue_switch_driver_stubs}"
-        "${CMAKE_CURRENT_LIST_DIR}/../src/ui/switch_crash_hooks.c"
-        "${CMAKE_CURRENT_LIST_DIR}/../src/ui/switch_perf.cpp"
-        # FPS and resolution for the console overlays (SaltyNX) and Reverse-NX reading.
-        "${CMAKE_CURRENT_LIST_DIR}/../src/ui/switch_saltynx.cpp"
-        "${CMAKE_CURRENT_LIST_DIR}/../src/ui/switch_sysclk.cpp"
-        "${CMAKE_CURRENT_LIST_DIR}/../src/ui/switch_apm.cpp")
-    # switch_perf.cpp registers every thread (the profiler needs their handles)
-    # by wrapping libnx's threadCreate/threadClose, which pthread goes through.
-    # It also counts the libnx calls that cost IPC or walk memory (fences,
-    # submissions, NvMap, GPU addresses and mappings, armDCacheClean, the window
-    # queue and svcSleepThread) and the time the calling threads spend inside.
-    target_link_options(rexglue_switch_startup INTERFACE
-        "LINKER:--wrap=threadCreate,--wrap=threadClose"
-        "LINKER:--wrap=nvFenceWait,--wrap=nvGpuChannelKickoff,--wrap=nvMapCreate"
-        "LINKER:--wrap=nvAddressSpaceAllocFixed,--wrap=nvioctlNvhostAsGpu_MapBufferEx"
-        "LINKER:--wrap=armDCacheClean,--wrap=nwindowQueueBuffer,--wrap=nwindowDequeueBuffer,--wrap=bqDequeueBuffer"
-        "LINKER:--wrap=svcSleepThread,--wrap=svcSetThreadCoreMask")
+        "${CMAKE_CURRENT_LIST_DIR}/../src/ui/switch_crash_hooks.c")
+    if(REXGLUE_PLATFORM_SWITCH2)
+        # FH1-nx: the profiler, the overlays' data and the clocks reach services and system calls a Switch 2 homebrew
+        # does not have; switch2_support.cpp answers their functions.
+        target_sources(rexglue_switch_startup PRIVATE "${CMAKE_CURRENT_LIST_DIR}/../src/ui/switch2_support.cpp")
+        target_link_options(rexglue_switch_startup INTERFACE
+            "LINKER:--wrap=svcSetThreadCoreMask,--wrap=pthread_detach")
+    else()
+        target_sources(rexglue_switch_startup PRIVATE
+            "${CMAKE_CURRENT_LIST_DIR}/../src/ui/switch_perf.cpp"
+            # FPS and resolution for the console overlays (SaltyNX) and Reverse-NX reading.
+            "${CMAKE_CURRENT_LIST_DIR}/../src/ui/switch_saltynx.cpp"
+            "${CMAKE_CURRENT_LIST_DIR}/../src/ui/switch_sysclk.cpp"
+            "${CMAKE_CURRENT_LIST_DIR}/../src/ui/switch_apm.cpp")
+        # switch_perf.cpp registers every thread (the profiler needs their handles)
+        # by wrapping libnx's threadCreate/threadClose, which pthread goes through.
+        # It also counts the libnx calls that cost IPC or walk memory (fences,
+        # submissions, NvMap, GPU addresses and mappings, armDCacheClean, the window
+        # queue and svcSleepThread) and the time the calling threads spend inside.
+        target_link_options(rexglue_switch_startup INTERFACE
+            "LINKER:--wrap=threadCreate,--wrap=threadClose"
+            "LINKER:--wrap=nvFenceWait,--wrap=nvGpuChannelKickoff,--wrap=nvMapCreate"
+            "LINKER:--wrap=nvAddressSpaceAllocFixed,--wrap=nvioctlNvhostAsGpu_MapBufferEx"
+            "LINKER:--wrap=armDCacheClean,--wrap=nwindowQueueBuffer,--wrap=nwindowDequeueBuffer,--wrap=bqDequeueBuffer"
+            "LINKER:--wrap=svcSleepThread,--wrap=svcSetThreadCoreMask")
+    endif()
 endif()
 
 function(rexglue_switch_configure_target target_name)
@@ -156,6 +165,9 @@ function(rexglue_switch_add_nro target_name)
     endif()
     if(NOT ARG_ICON)
         set(ARG_ICON "${DEVKITPRO}/libnx/default_icon.jpg")
+        if(REXGLUE_PLATFORM_SWITCH2)
+            set(ARG_ICON "${DEVKITPRO}/libounce/default_icon.jpg")
+        endif()
     endif()
 
     find_program(REXGLUE_NACPTOOL nacptool HINTS "${DEVKITPRO}/tools/bin" NO_DEFAULT_PATH REQUIRED)

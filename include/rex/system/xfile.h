@@ -42,7 +42,7 @@ class X_FILE_DIRECTORY_INFORMATION {
   char file_name[1];               // 0x40
 
   void Write(uint8_t* base, uint32_t p) {
-    uint8_t* dst = base + p;
+    uint8_t* dst = rex::memory::GuestPtr<uint8_t*>(base, p);
     uint8_t* src = reinterpret_cast<uint8_t*>(this);
     X_FILE_DIRECTORY_INFORMATION* right;
     do {

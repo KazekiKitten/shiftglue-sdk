@@ -21,6 +21,10 @@
 #include <cerrno>
 #endif
 
+#if REX_PLATFORM_SWITCH2
+#include "../core/guest_arena_switch2.h"
+#endif
+
 #include <fmt/format.h>
 
 #include <rex/assert.h>
@@ -62,7 +66,7 @@ REXCVAR_DEFINE_BOOL(memory_physical_one_lock, true, "Memory",
                     "update parent and base under one lock")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 
-#if REX_PLATFORM_SWITCH
+#if REX_PLATFORM_SWITCH && !REX_PLATFORM_SWITCH2
 extern "C" bool RexGmIsMapped(uint64_t window_address);
 #endif
 
@@ -154,13 +158,17 @@ Memory::~Memory() {
     mapping_base_ = nullptr;
     mapping_ = rex::memory::kFileMappingHandleInvalid;
   }
+#if REX_PLATFORM_SWITCH2
+  rex::memory::FreeGuestArena();
+  mapping_base_ = nullptr;
+#endif
 
   virtual_membase_ = nullptr;
   physical_membase_ = nullptr;
 }
 
 
-#if REX_PLATFORM_SWITCH
+#if REX_PLATFORM_SWITCH && !REX_PLATFORM_SWITCH2
 extern "C" bool (*g_rex_hot_read_hook)(uint64_t host_address);
 namespace {
 Memory* g_hot_read_memory = nullptr;
@@ -189,6 +197,24 @@ u8* g_store_cards = nullptr;  // sa2-nx (2026-10-20, banjo-nx): the store cards 
 bool Memory::Initialize() {
   file_name_ = fmt::format("xenia_memory_{}", chrono::Clock::QueryHostTickCount());
 
+#if REX_PLATFORM_SWITCH2
+  // FH1-nx: no mappings and no mirrors. One block of the heap is the guest space, with the only copy of physical
+  // memory at +0xA0000000; detail::PhysicalHostOffset moves the 0xC0000000 and 0xE0000000 windows onto it, for the
+  // heaps too (their membase is that much lower, and the 4 KB of 0xE0000000 are its host_address_offset).
+  // 0x7F000000 and 0x90000000 are memory of their own here: FH1 reaches the first only as registers (MMIO) and its
+  // image is at 0x82000000.
+  mapping_base_ = static_cast<uint8_t*>(rex::memory::AllocateGuestArena(size_t(detail::kFoldedGuestSize)));
+  if (!mapping_base_) {
+    REXSYS_ERROR("No memory for the guest space ({} MB): start the NRO with the full memory (hold R on a game), not "
+                 "from the album",
+                 detail::kFoldedGuestSize >> 20);
+    return false;
+  }
+  virtual_membase_ = mapping_base_;
+  physical_membase_ = mapping_base_ + 0xA0000000ull;
+  uint8_t* const membase_vC0000000 = virtual_membase_ - 0x20000000ull;
+  uint8_t* const membase_vE0000000 = virtual_membase_ - 0x40000000ull;
+#else
   // Create main page file-backed mapping. This is all reserved but
   // uncommitted (so it shouldn't expand page file).
   // Round up to allocation granularity to accommodate platforms with large pages.
@@ -266,6 +292,9 @@ bool Memory::Initialize() {
 #endif
   virtual_membase_ = mapping_base_;
   physical_membase_ = mapping_base_ + 0x100000000ull;
+  uint8_t* const membase_vC0000000 = virtual_membase_;
+  uint8_t* const membase_vE0000000 = virtual_membase_;
+#endif  // REX_PLATFORM_SWITCH2
 
   REXSYS_INFO("Guest memory arena mapped: virtual base 0x{:016X}, physical base 0x{:016X}",
               reinterpret_cast<uintptr_t>(virtual_membase_),
@@ -286,9 +315,9 @@ bool Memory::Initialize() {
                              0x20000000, 4096);
   heaps_.vA0000000.Initialize(this, virtual_membase_, memory::HeapType::kGuestPhysical, 0xA0000000,
                               0x20000000, 64 * 1024, &heaps_.physical);
-  heaps_.vC0000000.Initialize(this, virtual_membase_, memory::HeapType::kGuestPhysical, 0xC0000000,
+  heaps_.vC0000000.Initialize(this, membase_vC0000000, memory::HeapType::kGuestPhysical, 0xC0000000,
                               0x20000000, 16 * 1024 * 1024, &heaps_.physical);
-  heaps_.vE0000000.Initialize(this, virtual_membase_, memory::HeapType::kGuestPhysical, 0xE0000000,
+  heaps_.vE0000000.Initialize(this, membase_vE0000000, memory::HeapType::kGuestPhysical, 0xE0000000,
                               0x1FD00000, 4096, &heaps_.physical);
 
   // Protect the first and last 64kb of memory.
@@ -552,6 +581,14 @@ VirtualHeap* Memory::GetPhysicalHeap() {
 uint32_t Memory::HostToGuestVirtual(const void* host_address) const {
   size_t virtual_address =
       reinterpret_cast<size_t>(host_address) - reinterpret_cast<size_t>(virtual_membase_);
+#if REX_PLATFORM_SWITCH2
+  // One copy of physical memory, at 0xA0000000: that window's address names it. Only its last page has no address
+  // there (0xE0000000's window starts a page late).
+  if (virtual_address >= 0xC0000000ull && virtual_address < detail::kFoldedGuestSize) {
+    virtual_address += 0x40000000ull - 0x1000ull;
+  }
+  return uint32_t(virtual_address);
+#endif
   uint32_t vE0000000_host_offset = heaps_.vE0000000.host_address_offset();
   size_t vE0000000_host_base = size_t(heaps_.vE0000000.heap_base()) + vE0000000_host_offset;
   if (virtual_address >= vE0000000_host_base &&
@@ -675,7 +712,9 @@ runtime::MMIORange* Memory::LookupVirtualMappedRange(uint32_t virtual_address) {
 }
 
 #if REX_PLATFORM_SWITCH
+#if !REX_PLATFORM_SWITCH2
 extern "C" void* RexGmShadowFor(uint64_t window_address);
+#endif
 
 namespace {
 /*
@@ -688,8 +727,13 @@ namespace {
  * report itself can never fault on a watched or not yet faulted-in page.
  */
 bool ReadGuest32(uint8_t* virtual_membase, uint32_t address, uint32_t* out) {
+#if REX_PLATFORM_SWITCH2
+  // Everything is mapped, always.
+  const uint8_t* p = address < 0x10000u || address > 0xFFFFFFF8u ? nullptr : GuestPtr(virtual_membase, address);
+#else
   const auto* p = static_cast<const uint8_t*>(
       RexGmShadowFor(reinterpret_cast<uint64_t>(virtual_membase + address)));
+#endif
   if (!p) {
     return false;
   }
@@ -891,7 +935,7 @@ bool Memory::AccessViolationCallback(std::unique_lock<std::recursive_mutex> glob
         }
       }
     }
-#if REX_PLATFORM_SWITCH
+#if REX_PLATFORM_SWITCH && !REX_PLATFORM_SWITCH2
     // On Switch, RexGmProtect(..., kReadWrite) returns true when a page has no logical
     // protection entry even if its chunk failed to map into this view (e.g. 0xD401).
     // Never claim recovery on an unmapped view page or the faulting store loops forever.
@@ -1001,6 +1045,15 @@ void Memory::EnablePhysicalMemoryAccessCallbacks(uint32_t physical_address, uint
                                                  bool enable_invalidation_notifications,
                                                  bool enable_data_providers,
                                                  bool enable_access_notifications) {
+#if REX_PLATFORM_SWITCH2
+  // A watch is a protected page and the fault its next access raises, and there is neither: nothing is armed, and
+  // whoever asks must not wait for a callback (FH1-nx's renderer compares hashes instead).
+  static std::once_flag warned;
+  std::call_once(warned, [] {
+    REXSYS_WARN("Watches on guest physical memory were asked for: there are none on the Switch 2");
+  });
+  return;
+#endif
   heaps_.vA0000000.EnableAccessCallbacks(physical_address, length,
                                          enable_invalidation_notifications, enable_data_providers,
                                          enable_access_notifications);
@@ -2315,7 +2368,7 @@ void VirtualHeap::Initialize(memory::Memory* memory, uint8_t* membase, HeapType 
 
 extern "C" uint32_t rex_physical_host_offset_e0 = 0;
 
-#if REX_PLATFORM_SWITCH
+#if REX_PLATFORM_SWITCH && !REX_PLATFORM_SWITCH2
 extern "C" bool RexGmIsMapped(uint64_t window_address);
 #endif
 
@@ -2336,7 +2389,7 @@ void PhysicalHeap::Initialize(memory::Memory* memory, uint8_t* membase, HeapType
     host_address_offset = 0;
   }
   if (heap_base >= 0xE0000000) {
-#if REX_PLATFORM_SWITCH
+#if REX_PLATFORM_SWITCH && !REX_PLATFORM_SWITCH2
     // The generated code compiles REX_PHYS_HOST_OFFSET as 0 on the Switch (pch_h.inja).
     if (host_address_offset != 0) {
       REX_FATAL("physical heap needs host offset {:#x}; the generated code assumes 0", host_address_offset);

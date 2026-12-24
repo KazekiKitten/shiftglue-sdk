@@ -21,6 +21,10 @@ namespace rex::ppc {
 [[gnu::always_inline]] inline const uint8_t* ByteHost(const uint8_t* base, uint32_t ea) {
 #if defined(_WIN32)
   return base + ea + (ea >= 0xE0000000u ? 0x1000u : 0u);
+#elif defined(__SWITCH2__)
+  // FH1-nx: one copy of physical memory (rex::memory::detail::PhysicalHostOffset).
+  return base + ea +
+         (ea >= 0xE0000000u ? 0ull - 0x40000000ull + 0x1000ull : ea >= 0xC0000000u ? 0ull - 0x20000000ull : 0ull);
 #else
   return base + ea;
 #endif

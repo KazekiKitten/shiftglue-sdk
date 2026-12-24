@@ -94,6 +94,10 @@ u32 __nx_applet_type = AppletType_Application;
  * asks for) and leave the rest free for the mappings. What the GPU uses
  * (textures, buffers and compiled shaders) does not come from here.
  */
+#if defined(__SWITCH2__)
+/* FH1-nx: nothing is mapped again here, so the heap takes everything, as libounce does it (its own __libnx_initheap). */
+size_t __nx_heap_size = 0;
+#else
 size_t __nx_heap_size = 1024ull * 1024 * 1024;  /* see below */
 
 /*
@@ -127,6 +131,7 @@ void __libnx_initheap(void) {
   fake_heap_start = static_cast<char*>(addr);
   fake_heap_end = static_cast<char*>(addr) + size;
 }
+#endif  // !__SWITCH2__
 
 /*
  * The exception handler stack is no longer declared here.
