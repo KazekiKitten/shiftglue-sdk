@@ -70,6 +70,33 @@ constexpr u64 kPumpIntervalNs = 1'000'000'000ull * SwitchAudioDriver::kChannelSa
 constexpr size_t kTargetQueuedFrames = 6;
 constexpr size_t kMinQueuedFrames = 2;
 
+// The title's ambient loop (RexSwitchSetAmbientLoop): 48 kHz stereo floats that live as long as the program.
+std::atomic<const float*> g_ambient_loop{nullptr};
+std::atomic<uint32_t> g_ambient_frames{0};
+std::atomic<float> g_ambient_volume{0.0f};
+std::atomic<uint32_t> g_ambient_age{0};           // samples mixed since the title's last call
+constexpr uint32_t kAmbientHold = 48000 / 4;      // it goes quiet when the calls stop: loading, a video, a pause
+constexpr float kAmbientRamp = 1.0f / 24000.0f;   // volume a sample, 0 to 1 in half a second
+
+void MixAmbientInto(float* out, size_t frames, float gain) {
+  static size_t position = 0;  // the output thread's own
+  static float volume = 0.0f;
+  const float* loop = g_ambient_loop.load(std::memory_order_acquire);
+  if (!loop) return;
+  const uint32_t age = g_ambient_age.fetch_add(uint32_t(frames), std::memory_order_relaxed);
+  const float target = age < kAmbientHold ? g_ambient_volume.load(std::memory_order_relaxed) : 0.0f;
+  if (age >= kAmbientHold) g_ambient_age.store(kAmbientHold, std::memory_order_relaxed);
+  if (target == 0.0f && volume == 0.0f) return;
+  const size_t length = g_ambient_frames.load(std::memory_order_relaxed);
+  for (size_t i = 0; i < frames; ++i) {
+    volume += std::clamp(target - volume, -kAmbientRamp, kAmbientRamp);
+    if (position >= length) position = 0;
+    out[i * 2] += loop[position * 2] * volume * gain;
+    out[i * 2 + 1] += loop[position * 2 + 1] * volume * gain;
+    ++position;
+  }
+}
+
 }  // namespace
 
 /* --- driver ------------------------------------------------------------------ */
@@ -344,6 +371,7 @@ void SwitchAudioSystem::FillAndAppend(size_t buffer_index) {
   // The host music player's own 48 kHz stereo stream shares the device: added after the guest mix, with the
   // same master gain, and before audio_mute (which silences both). Lock-free on the output thread.
   MixHostMusicInto(output.mix.data(), kBufferSamples, gain);
+  MixAmbientInto(output.mix.data(), kBufferSamples, gain);
   s16* samples = output.samples[buffer_index];
   bool pcm_nonzero = false;
   // How much the mix saturates before it is clipped (the crackling in handheld mode). Counting only.
@@ -438,3 +466,13 @@ bool EnsureOutputForHostMusic() {
 }
 
 }  // namespace rex::audio::nx
+
+// One looped sound of the title's own over the game's (FH1-nx: rain). Call it every frame with the volume wanted now; the
+// volume moves smoothly, and the sound fades out by itself when the calls stop. The samples must stay valid for good.
+extern "C" void RexSwitchSetAmbientLoop(const float* stereo_48k, uint32_t frames, float volume) {
+  using namespace rex::audio::nx;
+  g_ambient_frames.store(frames, std::memory_order_relaxed);
+  g_ambient_volume.store(volume, std::memory_order_relaxed);
+  g_ambient_age.store(0, std::memory_order_relaxed);
+  g_ambient_loop.store(frames ? stereo_48k : nullptr, std::memory_order_release);
+}
