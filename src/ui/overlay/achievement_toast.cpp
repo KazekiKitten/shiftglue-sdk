@@ -25,8 +25,11 @@ AchievementToastDialog::AchievementToastDialog(ImGuiDrawer* drawer,
 AchievementToastDialog::~AchievementToastDialog() {}
 
 void AchievementToastDialog::Push(const rex::system::AchievementEvent& event) {
-  std::lock_guard<std::mutex> lock(mutex_);
-  queue_.push_back({event, std::chrono::steady_clock::now()});
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    queue_.push_back({event, std::chrono::steady_clock::now()});
+  }
+  imgui_drawer()->AddDialog(this);  // no effect while it is still registered
 }
 
 void AchievementToastDialog::OnDraw(ImGuiIO& io) {
@@ -48,6 +51,9 @@ void AchievementToastDialog::OnDraw(ImGuiIO& io) {
       }
     }
     if (queue_.empty()) {
+      // A registered dialog keeps the presenter painting from the UI thread, even when it draws
+      // nothing: leave the drawer until the next Push.
+      imgui_drawer()->RemoveDialog(this);
       return;
     }
     toast = queue_.front();

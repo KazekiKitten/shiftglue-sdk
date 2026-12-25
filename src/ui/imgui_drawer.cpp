@@ -23,6 +23,8 @@
 #include <rex/ui/ui_event.h>
 #include <rex/ui/window.h>
 #if REX_PLATFORM_SWITCH
+#include <switch.h>
+
 #include <rex/ui/switch_imgui_input.h>
 #endif
 
@@ -220,6 +222,22 @@ void ImGuiDrawer::Initialize() {
                                  io.Fonts->GetGlyphRangesJapanese());
   } else {
     REXLOG_WARN("Unable to load Japanese font; JP characters will be boxes");
+  }
+#elif REX_PLATFORM_SWITCH
+  // Titles in Russian: the console's own font has the Cyrillic letters ProggyTiny lacks. The atlas
+  // reads the shared memory in place, so pl:u stays open.
+  PlFontData system_font;
+  if (R_SUCCEEDED(plInitialize(PlServiceType_User)) &&
+      R_SUCCEEDED(plGetSharedFontByType(&system_font, PlSharedFontType_Standard))) {
+    ImFontConfig system_font_config;
+    system_font_config.MergeMode = true;
+    system_font_config.OversampleH = system_font_config.OversampleV = 1;
+    system_font_config.PixelSnapH = true;
+    system_font_config.FontDataOwnedByAtlas = false;
+    io.Fonts->AddFontFromMemoryTTF(system_font.address, int(system_font.size), 12.0f,
+                                   &system_font_config, io.Fonts->GetGlyphRangesCyrillic());
+  } else {
+    REXLOG_WARN("Unable to load the system font; Cyrillic characters will be boxes");
   }
 #endif
 

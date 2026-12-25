@@ -32,7 +32,8 @@ class AchievementToastDialog : public AchievementNotificationDialog {
                          rex::Runtime* runtime);
   ~AchievementToastDialog() override;
 
-  // Thread-safe: safe to call from any thread, including guest threads.
+  // UI thread only: it registers the dialog in the drawer again, which OnDraw leaves when the
+  // queue is empty.
   void Push(const rex::system::AchievementEvent& event) override;
 
  protected:
