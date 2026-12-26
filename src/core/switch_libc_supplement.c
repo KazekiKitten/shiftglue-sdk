@@ -39,6 +39,12 @@
  * Known limitation: it only protects against other pread/pwrite calls. A direct
  * read() or lseek() on the same descriptor from another thread at the same time
  * could still clobber it. The SDK does not mix both styles on one file.
+ *
+ * A read never asks for bytes past the end of the file. When the file system
+ * refuses the destination (0xD401: guest memory with a page that is not mapped
+ * yet), libnx reads in 4 KB steps through a buffer of its own, and that loop
+ * (fsdev_read_safe) does not stop on a read of 0 bytes: past the end it goes on
+ * for ever and keeps the file system's core busy until the console stops.
  */
 
 #define REX_BANDS 64
@@ -57,8 +63,14 @@ ssize_t pread(int fd, void* buf, size_t nbytes, off_t offset) {
     mutexLock(m);
     ssize_t r = -1;
     const off_t before = lseek(fd, 0, SEEK_CUR);
-    if (before >= 0 && lseek(fd, offset, SEEK_SET) == offset) {
-        r = read(fd, buf, nbytes);
+    const off_t size = before >= 0 ? lseek(fd, 0, SEEK_END) : -1;
+    if (size >= 0) {
+        if (offset >= size) {
+            r = 0;
+        } else if (lseek(fd, offset, SEEK_SET) == offset) {
+            const size_t left = (size_t)(size - offset);
+            r = read(fd, buf, nbytes < left ? nbytes : left);
+        }
         const int e = errno;
         lseek(fd, before, SEEK_SET);
         errno = e;
