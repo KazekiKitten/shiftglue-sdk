@@ -25,6 +25,7 @@ add_executable(unit_tests
     system/d3d_program_test.cpp
     input/input_assignment_test.cpp
     input/stick_triggers_test.cpp
+    input/analog_triggers_test.cpp
     input/joystick_mapping_test.cpp
     input/wheel_test.cpp
     input/wheel_mapping_test.cpp

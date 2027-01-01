@@ -6,7 +6,8 @@
  *              See LICENSE file in the project root for full license text.
  */
 
-#include <rex/input/switch/stick_triggers.h>
+#include <rex/input/switch/analog_trigger_provider.h>
+#include <rex/input/switch/analog_triggers.h>
 #include <rex/input/switch/switch_input_driver.h>
 
 #include <algorithm>
@@ -36,8 +37,9 @@ REXCVAR_DEFINE_BOOL(input_xbox_layout, true, "Input",
                     "Face buttons by position, as on an Xbox 360 pad (the bottom button, B, acts as A). "
                     "false = by letter: the Switch's A acts as A");
 
-// ZL and ZR are digital: with this the right stick's vertical axis is the triggers, with everything in between. It
-// applies at once; L + R + right stick click presses F8, which the application binds to the toggle.
+// ZL and ZR are digital (analog only with a provider, see analog_trigger_provider.h): with this the right stick's
+// vertical axis is the triggers, with everything in between. It applies at once; L + R + right stick click presses F8,
+// which the application binds to the toggle.
 REXCVAR_DEFINE_BOOL(input_right_stick_triggers, false, "Input",
                     "The right stick gives analog triggers: up the right one, down the left one. ZL and ZR still work; "
                     "the stick's vertical axis then does nothing else");
@@ -115,6 +117,9 @@ struct ButtonTable {
   uint64_t left_trigger = 0, right_trigger = 0;
 };
 std::array<std::array<ButtonTable, 2>, 2> g_tables;  // [player 1 / 2][0 by letter, 1 by position]
+
+// SetAnalogTriggerProvider: set by the application on any thread, read in Poll.
+std::atomic<AnalogTriggerProvider> g_analog_trigger_provider{nullptr};
 
 constexpr int BitIndex(uint16_t bit) { return std::countr_zero(bit); }
 
@@ -362,6 +367,10 @@ uint64_t AnalogToKeyfield(const X_INPUT_GAMEPAD& gamepad) {
 
 }  // namespace
 
+void SetAnalogTriggerProvider(AnalogTriggerProvider provider) {
+  g_analog_trigger_provider.store(provider, std::memory_order_release);
+}
+
 struct SwitchInputDriver::Slot {
   HidNpadIdType npad_id = HidNpadIdType_No1;
   PadState pad{};
@@ -586,6 +595,7 @@ void SwitchInputDriver::Poll(size_t index) {
   uint64_t held = padGetButtons(&slot.pad);
   HidAnalogStickState left = padGetStickPos(&slot.pad, 0);
   HidAnalogStickState right = padGetStickPos(&slot.pad, 1);
+  bool sideways_remapped = false;
   // A single Joy-Con held sideways (input_joycon_sideways): its presses as a two-handed controller's, and its one
   // stick as the left stick (the right Joy-Con reports its stick as stick 1). The system already turned the stick.
   if (index != 0 && REXCVAR_GET(input_joycon_sideways)) {
@@ -593,9 +603,11 @@ void SwitchInputDriver::Poll(size_t index) {
     const uint32_t whole = HidNpadStyleTag_NpadJoyDual | HidNpadStyleTag_NpadFullKey | HidNpadStyleTag_NpadHandheld;
     if (!(style & whole) && (style & HidNpadStyleTag_NpadJoyLeft)) {
       held = SidewaysLeftJoyCon(held);
+      sideways_remapped = true;
       right = HidAnalogStickState{};
     } else if (!(style & whole) && (style & HidNpadStyleTag_NpadJoyRight)) {
       held = SidewaysRightJoyCon(held);
+      sideways_remapped = true;
       left = right;
       right = HidAnalogStickState{};
     }
@@ -618,9 +630,18 @@ void SwitchInputDriver::Poll(size_t index) {
     }
   }
   gamepad.buttons = buttons;
-  // ZL and ZR are digital.
-  gamepad.left_trigger = (held & table.left_trigger) ? 0xFF : 0;
-  gamepad.right_trigger = (held & table.right_trigger) ? 0xFF : 0;
+  // ZL and ZR are digital; a provider may know how far they are pulled. Not for a sideways Joy-Con, whose ZL and ZR
+  // are its SL and SR, nor when neither trigger uses ZL or ZR.
+  AnalogTriggerSample analog;
+  const AnalogTriggerProvider provider = g_analog_trigger_provider.load(std::memory_order_acquire);
+  if (provider && !sideways_remapped &&
+      ((table.left_trigger | table.right_trigger) & (HidNpadButton_ZL | HidNpadButton_ZR))) {
+    analog.valid = provider(static_cast<uint32_t>(slot.npad_id), &analog.left, &analog.right);
+  }
+  const TriggerValues pressed = MergeTriggers(held, table.left_trigger, table.right_trigger, HidNpadButton_ZL,
+                                              HidNpadButton_ZR, analog);
+  gamepad.left_trigger = pressed.left;
+  gamepad.right_trigger = pressed.right;
   // HID reports up as positive Y, like XInput, so no inversion is needed.
   gamepad.thumb_lx = ClampStickAxis(left.x);
   gamepad.thumb_ly = ClampStickAxis(left.y);
@@ -639,12 +660,12 @@ void SwitchInputDriver::Poll(size_t index) {
     gamepad.thumb_rx = static_cast<int16_t>(0);
     gamepad.thumb_ry = static_cast<int16_t>(0);
   }
-  if (REXCVAR_GET(input_right_stick_triggers)) {
-    const StickTriggers stick = TriggersFromStick(static_cast<int16_t>(gamepad.thumb_ry));
-    gamepad.left_trigger = std::max(gamepad.left_trigger, stick.left);
-    gamepad.right_trigger = std::max(gamepad.right_trigger, stick.right);
-    gamepad.thumb_ry = static_cast<int16_t>(0);
-  }
+  TriggerValues triggers{gamepad.left_trigger, gamepad.right_trigger};
+  int16_t thumb_ry = static_cast<int16_t>(gamepad.thumb_ry);
+  ApplyStickTriggers(REXCVAR_GET(input_right_stick_triggers), triggers, thumb_ry);
+  gamepad.left_trigger = triggers.left;
+  gamepad.right_trigger = triggers.right;
+  gamepad.thumb_ry = thumb_ry;
 
   if (std::memcmp(&gamepad, &slot.state.gamepad, sizeof(gamepad)) != 0) {
     slot.state.gamepad = gamepad;
